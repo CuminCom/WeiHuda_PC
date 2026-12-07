@@ -1,0 +1,46 @@
+// Windows/offline: node src/services/services.browser.mjs (uses installed Edge, no server or account).
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {build} from 'esbuild';
+import {chromium,expect} from '@playwright/test';
+
+const css = await readFile(new URL('./services.css',import.meta.url),'utf8');
+const {outputFiles} = await build({stdin:{contents:`import {createRoot} from 'react-dom/client';import {Services} from './src/services/Services';import {StrictMode} from 'react';
+ const root=createRoot(document.getElementById('root'));window.calls=[];window.answers={};window.writes=[];
+ Storage.prototype.setItem=(k)=>window.writes.push(k);
+ const call=async(op,args)=>{window.calls.push([op,args]); if(op==='restricted') throw new Error('restricted');const a=window.answers[op]; if (typeof a==='function')return a(args); if(a===undefined)throw new Error('unexpected operation: '+op);return a};
+ window.mountServices=(page,key='session')=>root.render(<StrictMode><Services key={key} page={page} call={call}/></StrictMode>);window.mountServices('academic');`,loader:'tsx',resolveDir:process.cwd()},bundle:true,format:'iife',jsx:'automatic',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
+const browser=await chromium.launch({channel:process.env.WH_TEST_BROWSER||'msedge',headless:true});
+try {
+  const page=await browser.newPage({viewport:{width:1366,height:768}});page.setDefaultTimeout(4500);
+  const errors=[];page.on('pageerror',e=>errors.push(String(e)));
+  await page.setContent('<html lang="zh"><head><meta charset="utf-8"></head><body style="margin:0"><main id="root" style="padding:16px;margin-left:18%"></main></body></html>');
+  await page.addStyleTag({content:`* {box-sizing:border-box} ${css}`});await page.addScriptTag({content:outputFiles[0].text});
+  const btn=n=>page.getByRole('button',{name:n,exact:true});const activeQuery=()=>btn('查询').click();
+  const calls=()=>page.evaluate(()=>window.calls);const answer=(op,a)=>page.evaluate(([op,a])=>{window.answers[op]=a},[op,a]);
+  // Test fixtures are constructed only in this test harness; the production component is unchanged.
+  const course='浏览器测试 · 长名称'.repeat(12);
+  await answer('grades',[{course_name:course,score:0,credit:2,gpa:null,grade_tag:null,course_id:'test-A',jx0404id:'opaque-A'},{course_name:'另一条记录',score:83,jx0404id:null}]);
+  await answer('grade_detail',[{name:'测试项',score:'0',percentage:'50%'}]);
+  await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
+  assert.deepEqual((await calls())[0],['grades',{xn:2025,xq:1}]);
+  await page.getByRole('searchbox').fill('test-A');await expect(page.getByRole('cell',{name:'另一条记录'})).toHaveCount(0);
+  const details=btn(`详情：${course}`);await details.focus();await page.keyboard.press('Enter');await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);await expect(details).toBeFocused();
+  await btn('成绩构成').click();await expect(page.getByRole('cell',{name:'测试项',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['grade_detail',{jx0404id:'opaque-A'}]);await page.getByRole('navigation',{name:'查询路径'}).getByRole('button',{name:'课程成绩'}).click();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
+  for(const [w,h,zoom] of [[1366,768,1],[1366,768,1.25],[1920,1080,1.25]]){await page.setViewportSize({width:w,height:h});await page.evaluate(z=>{document.body.style.zoom=String(z)},zoom);assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),`document overflow at ${w}/${zoom}`)}
+  await page.evaluate(()=>{document.body.style.zoom='1'});
+  await btn('教务排名').click();await answer('rank',{all:null,must:null,core:null});await page.getByLabel('学期范围').selectOption('selected');await page.getByLabel('学年起始年',{exact:true}).fill('2024');await btn('加入学期').click();await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1)[1].selection,[[2024,1],[2025,1]]);
+  await btn('考试与教室').click();await btn('空教室').click();await answer('empty_classrooms',[]);await page.getByLabel('学年起始年',{exact:true}).fill('2025');await page.getByLabel('教学楼').selectOption('106');await page.getByLabel('教学周').fill('8');await page.getByLabel('1–2 节',{exact:true}).check();await page.getByLabel('9–11 节',{exact:true}).check();await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['empty_classrooms',{xn:2025,xq:1,building_id:'106',week:8,day:1,time:[1,5]}]);
+  await btn('大物实验').click();await page.evaluate(()=>{window.answers.lab_schedule=()=>Promise.reject('restricted: 大物实验平台使用独立认证')});await activeQuery();await expect(page.getByText('实验平台需独立认证',{exact:true})).toBeVisible();
+  await btn('实验成绩').click();await answer('lab_semesters',[{xn:2024,xq:1,id:'term-id'}]);await answer('lab_courses',[{id:'course-id',name:'实验查询测试',score:null}]);await answer('lab_grades',[{lab_name:'测试实验',score:'未出',details:[]}]);await activeQuery();await btn('查看课程').click();await page.getByRole('row').filter({has:page.getByRole('cell',{name:'实验查询测试',exact:true})}).getByRole('button',{name:'实验成绩',exact:true}).click();await expect(page.getByRole('cell',{name:'测试实验',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['lab_grades',{semester_id:'term-id',course_id:'course-id'}]);
+  await btn('体育测试').click();await btn('体测标准').click();await expect(page.getByRole('link',{name:/教育部发布通知/})).toHaveAttribute('href',/^https:\/\/www\.moe\.gov\.cn\//);
+  await page.evaluate(()=>window.mountServices('life'));await btn('校园卡流水').click();await answer('card_history',{total:0,count:0,items:[]});await page.getByLabel('查询月份').fill('2026-03');await page.getByLabel('流水类型').selectOption('Recharge');await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['card_history',{year:2026,month:3,history_type:'Recharge'}]);
+  // Changing an input invalidates the pending query. A delayed result must neither overwrite nor flash.
+  await page.evaluate(()=>{window.answers.card_history=()=>new Promise(r=>window.finishOld=r)});await activeQuery();await expect(page.getByText('正在查询校园卡流水…',{exact:true})).toBeVisible();await page.getByLabel('查询月份').fill('2026-04');await page.evaluate(()=>window.finishOld({total:999,count:1,items:[{name:'旧记录不可见',date_time:'date',amount:999}]}));await expect(page.getByText('旧记录不可见')).toHaveCount(0);
+  await btn('校园邮箱').click();await answer('email_unread',0);await activeQuery();await expect(page.getByText('0 封',{exact:true})).toBeVisible();await answer('email_unread',null);await activeQuery();await expect(page.getByText('未返回数量',{exact:true})).toBeVisible();
+  await btn('宿舍水电').click();await page.evaluate(()=>{window.answers.electricity=()=>Promise.reject(new Error('network: private diagnostics'))});await activeQuery();await expect(page.getByRole('alert')).toContainText('无法连接学校系统');await expect(page.getByText(/private diagnostics/)).toHaveCount(0);
+  await answer('electricity','仅测试的电量单位');await btn('重试本次查询').click();await expect(page.getByText('仅测试的电量单位',{exact:true})).toBeVisible();await page.evaluate(()=>window.mountServices('life','new-session'));await expect(page.getByText('仅测试的电量单位')).toHaveCount(0);await expect(page.getByRole('heading',{name:'校园卡余额'})).toBeVisible();
+  assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.writes),[]);console.log('PASS: args, drilldowns, table filter, focus/Escape, read-only restriction, sources, empty/zero/error, retry, stale responses, account remount, three layouts.');
+} finally {await browser.close()}
+
+

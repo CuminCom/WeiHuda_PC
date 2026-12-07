@@ -1,0 +1,48 @@
+import {useEffect, useRef, useState} from 'react';
+import type {Call} from './model';
+export const ops = {term:'get_term_info',courses:'get_class_table',extra:'get_class_table_extra',exams:'get_exam_schedule',labs:'get_lab_schedule'} as const;
+export type Result<T> = {state:'idle'|'loading'|'error'|'ready'; value?:T; error?:string; retry?:()=>void};
+function errorCode(error: unknown) {
+  const o = error && typeof error === 'object' ? error as Record<string,unknown> : {};
+  const text = [typeof error === 'string' ? error : '',o.code,o.kind,o.message].filter(x=>typeof x==='string').join(' ');
+  return text;
+}
+export function errorText(error: unknown, op:string) {
+  const text=errorCode(error);
+  if(/service-expired/i.test(text)) return '此项服务的票据已失效，可单独重试此项查询。';
+  if(/restricted/i.test(text)) return op===ops.labs ? '本版不能读取独立认证的实验平台，请到学校官方实验平台查看。' : '此来源或版本尚未核实，请到教务处查阅。';
+  if(/no-record/i.test(text)) return '来源未提供此记录。';
+  if(/invalid-args/i.test(text)) return '查询条件无效，请检查日期、学期或周次。';
+  if(/expired|invalid.session|过期|失效|重新登录/i.test(text)) return '学校会话已失效，请重新登录。';
+  if(/not.logged|unauthenticated|not.authenticated|未登录|尚未登录/i.test(text)) return '尚未登录学校账号，请先登录。';
+  if(/network|offline|unreachable|timeout|connect|dns|网络|断网|超时/i.test(text)) return '学校网络不可达，请检查校园网或学校 VPN 后重试。';
+  if(/INVALID_RESPONSE|parse|schema|格式|解析/i.test(text)) return '来源返回的数据格式或日期不符，暂不能安全展示。';
+  return '学校服务暂不可用，请稍后重试。';
+}
+// Requests live only in this account-scoped component. A mismatching result is hidden
+// synchronously during render, not merely cleared after an effect (important on term switches).
+export function useQuery<T>(call:Call, op:string, args:Record<string,unknown>|undefined, enabled:boolean, read:(v:unknown)=>T): Result<T> {
+  const [attempt,setAttempt]=useState(0);
+  const key=enabled ? JSON.stringify([op,args,attempt]) : '';
+  const latest=useRef({args,read,call});
+  useEffect(()=>{latest.current={args,read,call};});
+  const [settled,setSettled]=useState<{key:string; value?:T; error?:string; permanent?:boolean}>();
+  useEffect(()=>{
+    if(!key){setSettled(undefined); return;}
+    let live=true;
+    const request=latest.current;
+    // Defer one microtask so a StrictMode effect probe need not hit the school's server twice.
+    void Promise.resolve().then(async()=>{
+      if(!live) return;
+      try {
+        const value=request.read(await request.call(op,request.args));
+        if(live) setSettled({key,value});
+      } catch(e) {if(live) setSettled({key,error:errorText(e,op),permanent:/restricted|invalid-args|not-logged-in/i.test(errorCode(e))});}
+    });
+    return ()=>{live=false;};
+  },[key,op]);
+  const retry=()=>setAttempt(a=>a+1);
+  if(!enabled) return {state:'idle',retry};
+  if(settled?.key !== key) return {state:'loading',retry};
+  return {...settled,state:settled.error ? 'error' : 'ready',retry:settled.permanent ? undefined : retry};
+}

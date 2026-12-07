@@ -1,0 +1,167 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index de7c797..9ba5b50 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -19,8 +19,8 @@ reqwest = { version = "0.12.2", default-features = false, features = [
+     "multipart",
+ ] } # 开启gzip可信电子凭证才能正常解析
+ reqwest-middleware = { version = "0.4", features = ["json", "multipart"] }
+-async-trait = { version = "0.1", optional = true }
+-http = { version = "1", optional = true }
++async-trait = "0.1"
++http = "1"
+ aes = "0.8.4"
+ ecb = { version = "0.1.2", features = ["alloc", "std"] }
+ base64 = "0.22.1"
+@@ -38,7 +38,7 @@ tracing = { version = "0.1", optional = true }
+ hnu_query_macros = { path = "macros", version = "0.0.1" }
+ 
+ [features]
+-tracing = ["dep:tracing", "dep:async-trait", "dep:http"]
++tracing = ["dep:tracing"]
+ 
+ [dev-dependencies]
+ md5 = "0.7"
+diff --git a/build.rs b/build.rs
+index 3d77a08..82ba39d 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,16 +1,2 @@
+-use dotenvy::dotenv_iter;
+-
+-fn main() {
+-    load_dotenv();
+-}
+-
+-/// 加载.env文件到环境变量
+-fn load_dotenv() {
+-    let Ok(dotenv_items) = dotenv_iter() else {
+-        return;
+-    };
+-    for item in dotenv_items {
+-        let Ok((k, v)) = item else { continue };
+-        println!("cargo:rustc-env={k}={v}")
+-    }
+-}
++// Desktop build: never embed local dotenv values or credentials into the binary.
++fn main() {}
+diff --git a/src/cas/login.rs b/src/cas/login.rs
+index f74bbda..0da8b8b 100644
+--- a/src/cas/login.rs
++++ b/src/cas/login.rs
+@@ -205,7 +205,7 @@ impl CasToken {
+         }
+         if login_result.contains("双因子认证") {
+             obs::debug!("tfa_required");
+-            let tfa_token = TFAToken::new(&login_result, &cookies.join("; "), stu_id, password)?;
++            let tfa_token = TFAToken::new(&login_result, &cookies.join("; "), stu_id)?;
+             return Err(crate::Error::Other(AccountIssue::TFARequired(tfa_token)));
+         }
+         let location = location
+@@ -244,7 +244,7 @@ impl CasToken {
+         feature = "tracing",
+         tracing::instrument(skip(self), fields(subsystem = "cas", stu_id = %self.stu_id), err)
+     )]
+-    pub(crate) async fn get_ticket_url(
++    pub async fn get_ticket_url(
+         &self,
+         service_url: &str,
+     ) -> Result<String, crate::Error<TokenExpired>> {
+@@ -257,7 +257,7 @@ impl CasToken {
+         let status = res.status();
+         // 状态码为 4xx 和 5xx，都保守地认为是令牌过期了
+         // 后续可能还要再验证一下有没有必要这么保守
+-        if status.is_client_error() || status.is_server_error() || status == StatusCode::OK {
++        if status == StatusCode::UNAUTHORIZED || status == StatusCode::OK {
+             #[cfg(feature = "tracing")]
+             {
+                 let body = res.text().await.unwrap_or_default();
+diff --git a/src/cas/tfa.rs b/src/cas/tfa.rs
+index 82af491..5860801 100644
+--- a/src/cas/tfa.rs
++++ b/src/cas/tfa.rs
+@@ -18,8 +18,6 @@ pub struct TFAToken {
+     cookie: String,
+     /// 用于构造新的 CasToken 的学号
+     stu_id: String,
+-    /// 用于构造新的 CasToken 的密码
+-    password: String,
+ }
+ 
+ /// 发送短信验证码结果
+@@ -51,7 +49,6 @@ impl TFAToken {
+         html: &str,
+         cookie: &str,
+         stu_id: &str,
+-        password: &str,
+     ) -> Result<Self, crate::Error<AccountIssue>> {
+         let regex_execution = RegexBuilder::new(r#"name="execution".*?value="(.*?)""#)
+             .dot_matches_new_line(true)
+@@ -80,7 +77,6 @@ impl TFAToken {
+             execution,
+             cookie: cookie.to_string(),
+             stu_id: stu_id.to_string(),
+-            password: password.to_string(),
+         })
+     }
+ 
+@@ -176,7 +172,6 @@ impl TFAToken {
+                     html.as_str(),
+                     &self.cookie,
+                     &self.stu_id,
+-                    &self.password,
+                 )?))
+             } else {
+                 obs::debug!(body = %html, "tfa_expired");
+@@ -194,7 +189,7 @@ mod tests {
+     #[test]
+     fn test_new_tfa_token() {
+         let html = include_str!("test_data/tfa.html");
+-        let tfa_token = TFAToken::new(html, "test_cookie", "114514", "1919810")
++        let tfa_token = TFAToken::new(html, "test_cookie", "114514")
+             .unwrap_or_else(|e| panic!("failed to parse TFA token from test HTML: {e}"));
+         assert_eq!(tfa_token.phone, "114514");
+         assert_eq!(
+diff --git a/src/utils/request/mod.rs b/src/utils/request/mod.rs
+index 98b1c0a..6db9e0f 100644
+--- a/src/utils/request/mod.rs
++++ b/src/utils/request/mod.rs
+@@ -11,8 +11,8 @@ use std::{sync::LazyLock, time::Duration};
+ 
+ pub static CLIENT: LazyLock<reqwest_middleware::ClientWithMiddleware> = LazyLock::new(|| {
+     let inner = Client::builder()
+-        // 需要忽略无效证书，因为图书馆的https证书是寄的，而采用http请求的话cas下发的ticket不被图书系统接受
+-        .danger_accept_invalid_certs(true)
++        // Desktop: never disable server certificate validation.
++        .danger_accept_invalid_certs(false)
+         .connection_verbose(false)
+         // 设置超时是重要的，避免超时中间件触发后任务仍在进行
+         .timeout(Duration::from_secs(60))
+@@ -27,7 +27,7 @@ pub static CLIENT: LazyLock<reqwest_middleware::ClientWithMiddleware> = LazyLock
+         .build()
+         .expect("构建client失败");
+ 
+-    let builder = ClientBuilder::new(inner);
++    let builder = ClientBuilder::new(inner).with(SchoolTransport);
+     #[cfg(feature = "tracing")]
+     let builder = builder.with(http_tracing::HttpTracing);
+     builder.build()
+@@ -72,3 +72,18 @@ mod tests {
+         Ok(())
+     }
+ }
++
++// Desktop edition: upgrade the transport only (preserve registered SSO service IDs).
++// Never forward school credentials to arbitrary redirect targets or silently fall back to HTTP.
++struct SchoolTransport;
++#[async_trait::async_trait]
++impl reqwest_middleware::Middleware for SchoolTransport {
++    async fn handle(&self, mut req: reqwest::Request, ext: &mut http::Extensions, next: reqwest_middleware::Next<'_>) -> reqwest_middleware::Result<reqwest::Response> {
++        let u=req.url_mut();
++        if !u.host_str().is_some_and(|h| h.ends_with(".hnu.edu.cn")) || !matches!(u.scheme(), "https"|"http") || u.port().is_some() || !u.username().is_empty() || u.password().is_some() {
++            return Err(reqwest_middleware::Error::middleware(std::io::Error::other("unapproved school destination")));
++        }
++        if u.scheme()=="http" { u.set_scheme("https").map_err(|_|reqwest_middleware::Error::middleware(std::io::Error::other("HTTPS unavailable")))?; }
++        next.run(req,ext).await
++    }
++}

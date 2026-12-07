@@ -1,0 +1,23 @@
+node_modules/
+dist/
+.tools/
+src-tauri/target/
+src-tauri/gen/
+release/
+test-results/
+playwright-report/
+# The pinned third-party checkout is restored from scripts/prepare-upstream.ps1 + the tracked patch.
+/vendor/hnu_query/
+# User sessions, dotenv overrides, and accidental personal exports never belong in Git.
+.env
+.env.*
+!.env.example
+*.dpapi
+*.pending
+*.log
+/artifacts/
+**/.browser-tmp/
+**/.browser-cache/
+**/.auth/
+**/test-results/
+/docs/corresponding-source.zip

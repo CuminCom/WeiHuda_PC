@@ -1,0 +1,7 @@
+# 第三方来源与分发
+微湖大是独立的非官方 Windows 客户端，采用 AGPL-3.0-only。课表、成绩和余额来自用户本人账号的学校系统，不由本项目发布。
+
+- 校园查询：易千工作室 `qnxg/hnu_query` 5.2.2，提交 `7892da98ff37d57d941e0f47ad3ea0c97e6873b0`，AGPL-3.0-only（含内部宏），https://github.com/qnxg/hnu_query 。附带的 `scripts/hnu-query-desktop.patch` 修改传输、认证与构建：仅访问学校域名的 HTTPS 且校验证书，不降低到 HTTP；保留学校注册的 CAS service 标识；验证码挑战不再持有密码；不会把 dotenv 注入编译环境；暂时的服务端故障不自动注销。系统仅支持 HTTP 或证书有问题时，查询可能不可用。
+- 功能参考：易千工作室的 `weihuda-hana`、`weihuda_weapp_next`；窗口、界面、图标为本项目实现，不使用小程序的商标、UI 资源或运营账号服务。
+- 客户端：Tauri（MIT/Apache-2.0）、React 与 React DOM（MIT）。依赖版本锁定在 package-lock.json 与 src-tauri/Cargo.lock。第三方许可保留在相应源码及依赖包中。
+- 安装包内 source/WeiHuda_PC-source.zip 提供本项目源码、可编译的上游代码、许可证及构建脚本。原始测试夹具可从上游固定提交获取。私有版本仓库：https://github.com/CuminCom/WeiHuda_PC 。从随附源码开始构建无需访问此私有仓库。

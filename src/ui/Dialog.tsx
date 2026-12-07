@@ -1,0 +1,59 @@
+import {useEffect, useRef, useState, type FormEvent, type ReactNode} from 'react';
+import {Icon} from './Icon';
+
+export function Dialog({title, onClose, busy = false, children}: {title: string; onClose: () => void; busy?: boolean; children: ReactNode}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = ref.current!;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    el.showModal();
+    return () => {
+      el.close();
+      if (trigger?.isConnected && !trigger.matches(':disabled')) trigger.focus({preventScroll: true});
+    };
+  }, []);
+  return <dialog className="wh-dialog" ref={ref} aria-label={title} onCancel={e => {e.preventDefault(); if (!busy) onClose();}}>
+    <div className="wh-dialog-top"><span className="wh-chip wh-chip-green"><Icon name="gate" size={23}/></span><button type="button" className="wh-icon-btn" aria-label="关闭对话框" disabled={busy} onClick={onClose}><Icon name="close"/></button></div>
+    <h2>{title}</h2>{children}
+  </dialog>;
+}
+
+type Props = {
+  challenge: boolean; message?: string; busy: boolean; error: string;
+  onClose: () => void; onLogin: (account: string, password: string, remember: boolean) => void; onVerify: (code: string) => void;
+};
+export function AuthDialog({challenge, message, busy, error, onClose, onLogin, onVerify}: Props) {
+  const [account, setAccount] = useState('');
+  const [remember, setRemember] = useState(false);
+  const first = useRef<HTMLInputElement>(null);
+  const isDevice = !!message && /短码|设备(?:绑定|验证)?码|device[\s_-]*code|short[\s_-]*code/i.test(message);
+  useEffect(() => { first.current?.focus(); }, [challenge]);
+  function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (busy) return;
+    const data = new FormData(e.currentTarget);
+    if (challenge) {
+      const code = String(data.get('code') ?? '').trim();
+      if (code) { e.currentTarget.reset(); onVerify(code); }
+    } else {
+      const secret = e.currentTarget.elements.namedItem('password') as HTMLInputElement;
+      const password = secret.value;
+      secret.value = '';
+      if (account.trim() && password) onLogin(account.trim(), password, remember);
+    }
+  }
+  return <Dialog title={challenge ? (isDevice ? '设备短码验证' : '验证学校账号') : '登录学校账号'} busy={busy} onClose={onClose}>
+    <p className="wh-dialog-intro">{challenge ? (message || '请按学校认证提示，输入本次收到的验证码。') : '使用学校统一身份认证账号。请先连接校园网或学校 VPN。'}</p>
+    <form onSubmit={submit} autoComplete="off" key={challenge ? 'challenge' : 'credentials'}>
+      {challenge ? <label className="wh-field">{isDevice ? '设备短码' : '验证码'}<input ref={first} name="code" autoComplete="one-time-code" spellCheck={false} autoCapitalize="off" required pattern={'.*\\S.*'} placeholder={isDevice ? '输入本次设备短码' : '输入本次验证码'} disabled={busy}/></label> : <>
+        <label className="wh-field">学校账号<input ref={first} name="account" value={account} onChange={e => setAccount(e.target.value)} required pattern={'.*\\S.*'} spellCheck={false} autoCapitalize="off" placeholder="请输入学号" disabled={busy}/></label>
+        <label className="wh-field">密码<input name="password" type="password" autoComplete="off" required placeholder="请输入统一认证密码" disabled={busy}/></label>
+        <label className="wh-check"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} disabled={busy}/>在这台电脑保留有效会话</label>
+        <p className="wh-form-note">公用电脑请勿勾选。不保存密码或验证码。</p>
+      </>}
+      {error && <p className="wh-form-error" role="alert">{error}</p>}
+      <button className="wh-btn wh-primary wh-wide" type="submit" disabled={busy}>{busy ? '正在处理…' : challenge ? '提交验证' : '登录'}{!busy && <Icon name="arrow" size={17}/>}</button>
+      {challenge && <button className="wh-text-btn wh-wide" type="button" disabled={busy} onClick={onClose}>取消本次验证</button>}
+    </form>
+  </Dialog>;
+}

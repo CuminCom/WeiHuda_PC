@@ -1,0 +1,126 @@
+import {Component, useEffect, useRef, useState, type ReactNode} from 'react';
+import {Planner, type LocalEvent} from './planner/Planner';
+import {Services} from './services/Services';
+import {Icon} from './ui/Icon';
+import {Landscape} from './ui/Landscape';
+import {AuthDialog, Dialog} from './ui/Dialog';
+import {clearAllProfiles, clearProfile, emptyProfile, readProfile, writeProfile, type Prefs, type Profile} from './ui/profile';
+import {useSession, type Session} from './ui/useSession';
+
+type Page = 'today' | 'week' | 'academic' | 'life' | 'settings';
+const pages = {
+  today: {title: '今日总览', en: 'DAILY OVERVIEW', no: '01', lead: '从这里开始，安排你的校园一天。'},
+  week: {title: '周课表', en: 'WEEKLY PLANNER', no: '02', lead: '按学期与周次查看课程，整理自己的安排。'},
+  academic: {title: '学业中心', en: 'ACADEMIC DESK', no: '03', lead: '课程成绩、考试与实验，集中查询。'},
+  life: {title: '校园生活', en: 'CAMPUS LIFE', no: '04', lead: '校园卡、电量与网络服务，一处查看。'},
+  settings: {title: '设置', en: 'PREFERENCES', no: '05', lead: '管理学校账号、首页偏好与本机记录。'},
+} as const;
+const workPages: Page[] = ['today', 'week', 'academic', 'life'];
+const shortcuts = [
+  {page: 'week', title: '周课表', en: 'PLANNER', icon: 'week', detail: '查看一周课程与本机日程', tone: 'green'},
+  {page: 'academic', title: '学业中心', en: 'ACADEMICS', icon: 'academic', detail: '查询成绩、考试与大物实验', tone: 'gold'},
+  {page: 'life', title: '校园生活', en: 'CAMPUS LIFE', icon: 'life', detail: '查看校园卡、电量与网络用量', tone: 'blue'},
+] as const;
+const actionLabel = (s: Session) => s.busy ? '正在处理…' : '登录学校账号';
+function LoginButton({s}: {s: Session}) {
+  return <button className="wh-btn wh-primary" onClick={s.open} disabled={s.busy || s.retryExit}>{actionLabel(s)}<Icon name="arrow" size={17}/></button>;
+}
+function ClockDate() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {const t = window.setInterval(() => setNow(new Date()), 60_000); return () => clearInterval(t);}, []);
+  return <span className="wh-date" title="校园日期 · 北京时间"><Icon name="week" size={15}/>{new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', year:'numeric', month:'long', day:'numeric', weekday:'long'}).format(now)}</span>;
+}
+function Sidebar({page, navigate, s}: {page: Page; navigate: (p: Page) => void; s: Session}) {
+  const signed = s.auth.state === 'authenticated';
+  const tab = (p: Page) => <button key={p} type="button" className={`wh-nav-btn${p === page ? ' is-active' : ''}`} aria-current={page === p ? 'page' : undefined} onClick={() => navigate(p)}><Icon name={p}/><span>{pages[p].title}</span></button>;
+  return <aside className="wh-sidebar">
+    <div className="wh-brand"><span className="wh-mark"><Icon name="gate" size={32}/></span><div><strong>微湖大</strong><small>HNU CAMPUS DESK</small></div></div>
+    <nav aria-label="主导航"><div className="wh-nav-label">工作台</div><div className="wh-nav-group">{workPages.map(tab)}</div><div className="wh-nav-label wh-nav-second">个人空间</div><div className="wh-nav-group">{tab('settings')}</div></nav>
+    <div className="wh-side-bottom"><div className="wh-edition"><span/>本科生桌面版<span/></div><button className="wh-account" aria-label={signed ? `管理账号 ${s.auth.account}` : '登录学校账号'} disabled={!signed && (s.busy || s.retryExit)} onClick={() => signed ? navigate('settings') : s.open()}><span className="wh-avatar"><Icon name="person" size={19}/></span><span className="wh-account-copy"><strong>{signed ? s.auth.account : '访客模式'}</strong><small>{signed ? '管理学校账号' : '登录学校账号'}</small></span><Icon name="next" size={15}/></button></div>
+  </aside>;
+}
+function GuestHome({s, navigate}: {s: Session; navigate: (p: Page) => void}) {
+  return <div className="wh-guest-home">
+    <section className="wh-hero" aria-labelledby="wh-welcome"><Landscape/><div className="wh-hero-copy"><span className="wh-hero-kicker"><i/>岳麓 · 校园手记</span><h2 id="wh-welcome">你好，湖大人。</h2><p>登录学校账号，查看下一节课与今日安排。</p><LoginButton s={s}/></div><span className="wh-art-caption">YUELU &nbsp;/&nbsp; 岳麓山</span></section>
+    <section aria-labelledby="wh-shortcuts"><div className="wh-section-head"><h2 id="wh-shortcuts">常用入口</h2><span className="wh-rule"/><span className="wh-micro">QUICK ACCESS</span></div>
+      <div className="wh-tiles">{shortcuts.map(x => <button type="button" className="wh-tile" key={x.page} onClick={() => navigate(x.page)}><span className="wh-tile-top"><span className={`wh-chip wh-chip-${x.tone}`}><Icon name={x.icon} size={22}/></span><span className="wh-tile-arrow"><Icon name="arrow" size={17}/></span></span><strong>{x.title}</strong><span className="wh-tile-detail">{x.detail}</span></button>)}</div>
+    </section>
+    <section className="wh-summary" aria-labelledby="wh-my-day"><span className="wh-chip wh-chip-paper"><Icon name="book" size={21}/></span><div><h2 id="wh-my-day">今日安排</h2><p>登录后显示你的课程、实验与自定义日程。</p></div><span className="wh-private"><Icon name="lock" size={13}/>仅本人可见</span></section>
+  </div>;
+}
+function LockedPage({page, s}: {page: 'week'|'academic'|'life'; s: Session}) {
+  const x = shortcuts.find(i => i.page === page)!;
+  const descriptions = {week:'登录后可按学期与周次查看七天课表，添加只在本机保存的日程。',academic:'登录后可查询成绩、排名、考试、实验与体测记录。',life:'登录后可查询校园卡余额与流水、电量、网络账单及未读邮件。'};
+  return <section className="wh-locked"><div className={`wh-chip wh-chip-${x.tone}`}><Icon name={x.icon} size={28}/></div><span className="wh-micro">{x.en}</span><h2>登录后查看{page === 'week' ? '个人课表' : page === 'life' ? '生活服务' : '学业记录'}</h2><p>{descriptions[page]}</p><LoginButton s={s}/><div className="wh-locked-note"><Icon name="shield" size={15}/>仅在本机连接学校服务</div></section>;
+}
+const options: {key: keyof Prefs; title: string; caption: string}[] = [
+  {key:'tomorrow', title:'明日安排', caption:'在今日总览中预览次日的安排。'},
+  {key:'exams', title:'近期考试', caption:'在首页单独显示考试摘要。'},
+  {key:'labs', title:'大物实验', caption:'在首页单独显示实验安排。'},
+];
+function Settings({s, profile, onPrefs, onClear, blocked}: {s: Session; profile: Profile; onPrefs: (p: Prefs) => void; onClear: () => void; blocked: boolean}) {
+  const signed = s.auth.state === 'authenticated';
+  return <div className="wh-settings">
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="person"/><h2>学校账号</h2></div><div className="wh-setting-row"><div><strong>{signed ? s.auth.account : '尚未登录'}</strong><p>{signed ? '退出会清除会话，保留此账号的本机日程和偏好。' : '连接校园网或学校 VPN 后，使用学校账号登录。'}</p></div>{signed ? <button className="wh-btn wh-outline" disabled={s.busy} onClick={() => void s.end()}>退出登录</button> : <LoginButton s={s}/>}</div></section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="today"/><h2>首页偏好</h2><span className="wh-badge">{signed ? '仅当前账号' : '登录后可设置'}</span></div>{options.map(x => <label key={x.key} className="wh-setting-row wh-switch-row"><span><strong>{x.title}</strong><span className="wh-setting-note">{x.caption}</span></span><input aria-label={x.title} type="checkbox" role="switch" className="wh-switch" checked={profile.prefs[x.key]} disabled={!signed || blocked} onChange={e => onPrefs({...profile.prefs, [x.key]:e.target.checked})}/></label>)}</section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit} onClick={onClear}>清除本机记录</button></div></section>
+    <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>
+    <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。成绩和账单不写入本机记录；密码与验证码不保存。</p></div>
+  </div>;
+}
+class QueryBoundary extends Component<{children: ReactNode}, {failed: boolean}> {
+  state = {failed: false};
+  static getDerivedStateFromError() {return {failed:true};}
+  render() {return this.state.failed ? <div className="wh-panel wh-recover" role="alert"><h2>这个页面暂时无法显示</h2><p>其他入口仍可使用。</p><button className="wh-btn wh-outline" onClick={() => this.setState({failed:false})}>重新加载页面</button></div> : this.props.children;}
+}
+// Keyed by the auth generation: read the new owner's profile on the first render, never in a later effect.
+function Workspace({page, s, navigate}: {page: Page; s: Session; navigate: (p: Page) => void}) {
+  const signed = s.auth.state === 'authenticated';
+  const owner = signed ? s.auth.account : '';
+  const [initial] = useState(() => {
+    try {return {value: owner ? readProfile(owner) : emptyProfile(), blocked:false};}
+    catch {return {value:emptyProfile(), blocked:true};}
+  });
+  const [profile, setProfile] = useState(initial.value);
+  const latest = useRef(profile);
+  const [blocked, setBlocked] = useState(initial.blocked);
+  const [feedback, setFeedback] = useState(initial.blocked ? '本机记录无法读取。为避免覆盖，已暂停保存；可在设置中清除后重新开始。' : '');
+  const [confirm, setConfirm] = useState(false);
+  function update(patch: Partial<Profile>) {
+    if (!s.active() || blocked) return;
+    const next = {...latest.current, ...patch};
+    try {writeProfile(owner, next); latest.current = next; setProfile(next); setFeedback('');}
+    catch {setFeedback('本次更改未保存。请检查本机存储空间或访问权限后重试。');}
+  }
+  function clear() {
+    setConfirm(false);
+    if (signed && !s.active()) return;
+    try {
+      if (signed) clearProfile(owner); else clearAllProfiles();
+      latest.current = emptyProfile(); setProfile(latest.current); setBlocked(false);
+      setFeedback(signed ? '此账号的本机日程已清除，首页偏好已恢复默认。' : '本机所有账号的日程与偏好已清除。');
+    } catch {setFeedback('未能完成清除，请检查本机存储权限并重试。');}
+  }
+  return <>{feedback && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{feedback}</span></div>}
+    {page === 'settings' ? <Settings s={s} profile={profile} blocked={blocked} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call}/>}</QueryBoundary>}
+    {confirm && <Dialog title={signed ? '清除当前账号的本机记录？' : '清除本机所有账号的记录？'} onClose={() => setConfirm(false)}><p className="wh-dialog-intro">{signed ? `账号 ${owner} 的自定义日程将被删除，首页偏好将恢复默认。其他账号不会受到影响。` : '这台电脑上所有账号的自定义日程和首页偏好将被移除。'}此操作不可撤销，不影响学校记录。</p><div className="wh-dialog-actions"><button className="wh-btn wh-outline" autoFocus onClick={() => setConfirm(false)}>取消</button><button className="wh-btn wh-danger" onClick={clear}>确认清除</button></div></Dialog>}
+  </>;
+}
+export default function App() {
+  const s = useSession();
+  const [page, setPage] = useState<Page>('today');
+  const main = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const firstRender = useRef(true);
+  const signed = s.auth.state === 'authenticated';
+  useEffect(() => {if (firstRender.current) {firstRender.current = false; return;} main.current?.scrollTo(0,0); heading.current?.focus({preventScroll:true});}, [page, signed]);
+  return <div className="wh-shell"><a className="wh-skip" href="#wh-page-heading">跳到主要内容</a><Sidebar page={page} navigate={setPage} s={s}/>
+    <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i>/</i><b>{pages[page].title}</b></div><ClockDate/></header>
+      <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pages[page].en}<span>/</span>{pages[page].no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pages[page].title}</h1><p>{pages[page].lead}</p></div>
+        {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
+        <Workspace key={s.version} page={page} s={s} navigate={setPage}/>
+      </div>
+    </main>
+    {s.loginOpen && <AuthDialog challenge={s.auth.state === 'sms'} message={s.auth.message} busy={s.busy} error={s.authError} onClose={s.close} onLogin={s.login} onVerify={s.verify}/>}
+  </div>;
+}

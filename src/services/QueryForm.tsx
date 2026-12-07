@@ -1,0 +1,67 @@
+import {useState, type FormEvent, type ReactNode} from 'react';
+import {buildings} from './buildings';
+import type {Args, FormKind} from './catalog';
+
+const today = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+const days = ['一','二','三','四','五','六','日'];
+function Field({name,children}:{name:string;children:ReactNode}) {return <label className="sv-field"><span>{name}</span>{children}</label>;}
+export function QueryForm({kind,busy,onChange,onQuery}:{kind:FormKind;busy:boolean;onChange:()=>void;onQuery:(a:Args)=>void}) {
+  const [stamp] = useState(today);
+  const [xn,setXn] = useState(''), [xq,setXq] = useState('1'), [when,setWhen] = useState(kind === 'day' ? stamp : stamp.slice(0,7));
+  const [range,setRange] = useState('Major'), [source,setSource] = useState('Total'), [display,setDisplay] = useState('Max');
+  const [limit,setLimit] = useState(false), [terms,setTerms] = useState<[number,number][]>([]);
+  const [building,setBuilding] = useState(''), [week,setWeek] = useState(''), [day,setDay] = useState('1'), [slots,setSlots] = useState<number[]>([]);
+  const [history,setHistory] = useState('Consumption'), [error,setError] = useState('');
+  function changed() {setError(''); onChange();}
+  const validYear = /^\d{4}$/.test(xn) && +xn >= 1900 && +xn <= 9998;
+  function addTerm() {
+    if (!validYear) {setError('请填写四位学年起始年。');return;}
+    changed(); if (!terms.some(t=>t[0]===+xn && t[1]===+xq)) setTerms([...terms,[+xn,+xq]]);
+    setXn('');
+  }
+  function submit(e: FormEvent) {
+    e.preventDefault(); if(busy) return;
+    const term = {xn:+xn,xq:+xq}; let args: Args = {};
+    if (['term','rooms','year'].includes(kind) && !validYear) {setError('请填写四位学年起始年。');return;}
+    if(kind === 'term') args = term;
+    if(kind === 'year') args = {xn:+xn};
+    if(kind === 'rank') {
+      if(limit && xn && !validYear) {setError('请检查学年起始年。');return;}
+      const selection = !limit ? [] : validYear && !terms.some(t=>t[0]===+xn && t[1]===+xq) ? [...terms,[+xn,+xq]] : terms;
+      if(limit && !selection.length) {setError('请至少选择一个学期。');return;}
+      args = {selection,range,data_source:source,display};
+    }
+    if(kind === 'rooms') {
+      if (!building || !Number.isInteger(+week) || +week<1 || +week>53 || !slots.length) {setError('请选择楼栋、有效周次和至少一个大节次。');return;}
+      args = {...term,building_id:building, week:+week, day:+day, time:[...slots].sort((a,b)=>a-b)};
+    }
+    if(['day','month','card'].includes(kind)) {
+      const [year,month,d] = when.split('-').map(Number);
+      if(!year || !month || (kind==='day' && !d)) {setError('请选择有效的查询日期。');return;}
+      args = {year,month,...(kind==='day'?{day:d}:{}),...(kind==='card'?{history_type:history}:{})};
+    }
+    setError('');onQuery(args);
+  }
+  const withTerm = kind==='term' || kind==='rooms' || (kind==='rank' && limit);
+  return <form className="sv-form" onSubmit={submit} onChange={changed} autoComplete="off">
+    {kind==='rank' && <div className="sv-fields">
+      <Field name="学期范围"><select value={limit?'selected':'all'} onChange={e=>setLimit(e.target.value==='selected')}><option value="all">全部学期</option><option value="selected">指定学期</option></select></Field>
+      <Field name="方案类别"><select value={range} onChange={e=>setRange(e.target.value)}><option value="Major">主修</option><option value="Minor">辅修</option></select></Field>
+      <Field name="数据来源"><select value={source} onChange={e=>setSource(e.target.value)}><option value="Total">成绩总库</option><option value="Execution">执行方案</option></select></Field>
+      <Field name="成绩口径"><select value={display} onChange={e=>setDisplay(e.target.value)}><option value="Max">最大成绩</option><option value="Initial">初修成绩</option></select></Field>
+    </div>}
+    {(withTerm || kind==='year') && <div className="sv-fields"><Field name={kind==='year'?'测试学年起始年':'学年起始年'}><input type="number" placeholder="四位年份" min={1900} max={9998} required={kind!=='rank' || !terms.length} value={xn} onChange={e=>setXn(e.target.value)}/></Field>
+      {withTerm && <Field name="学期"><select value={xq} onChange={e=>setXq(e.target.value)}><option value="1">第一学期（秋）</option><option value="2">第二学期（春）</option><option value="3">第三学期</option></select></Field>}
+      {kind==='rank' && <button className="sv-btn" type="button" onClick={addTerm}>加入学期</button>}
+      {kind==='rooms' && <><Field name="教学楼"><select required value={building} onChange={e=>setBuilding(e.target.value)}><option value="">选择教学楼</option>{buildings.map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></Field>
+        <Field name="教学周"><input required min="1" max="53" type="number" placeholder="周次" value={week} onChange={e=>setWeek(e.target.value)}/></Field>
+        <Field name="星期"><select value={day} onChange={e=>setDay(e.target.value)}>{days.map((d,i)=><option key={d} value={i+1}>星期{d}</option>)}</select></Field></>}
+    </div>}
+    {kind==='rank' && limit && terms.length>0 && <div className="sv-inline">已加入：{terms.map(([y,t])=><button type="button" key={`${y}-${t}`} className="sv-chip" aria-label={`移除 ${y} 学年第 ${t} 学期`} onClick={()=>{changed();setTerms(terms.filter(([a,b])=>a!==y || b!==t));}}>{y}–{y+1} · 第 {t} 学期 ×</button>)}</div>}
+    {kind==='rooms' && <fieldset className="sv-slots"><legend>大节次（可多选）</legend>{['1–2','3–4','5–6','7–8','9–11'].map((name,i)=><label key={name}><input type="checkbox" checked={slots.includes(i+1)} onChange={e=>setSlots(e.target.checked?[...slots,i+1]:slots.filter(n=>n!==i+1))}/>{name} 节</label>)}</fieldset>}
+    {['day','month','card'].includes(kind) && <div className="sv-fields"><Field name={kind==='day'?'查询日期':'查询月份'}><input type={kind==='day'?'date':'month'} required value={when} onChange={e=>setWhen(e.target.value)}/></Field>
+      {kind==='card' && <Field name="流水类型"><select value={history} onChange={e=>setHistory(e.target.value)}><option value="Consumption">消费</option><option value="Recharge">充值</option></select></Field>}</div>}
+    {error && <p role="alert" className="sv-warn">{error}</p>}
+    <div className="sv-run"><button type="submit" className="sv-btn sv-primary" disabled={busy}>{busy?'正在查询…':'查询'}</button><span>仅读取学校数据，不保存查询结果。</span></div>
+  </form>;
+}
