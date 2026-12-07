@@ -1,7 +1,8 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {catalog, groups, query, viewTitle, type Args, type Call, type Page, type Op, type View} from './catalog';
 import {present, type Result, type Row} from './presentation';
 import {problem} from './errors';
+import {termLoader, type LoadTerm} from './termDefaults';
 import {QueryForm} from './QueryForm';
 import {Results, type Action} from './Results';
 import {Standards} from './Standards';
@@ -10,7 +11,7 @@ import './services.css';
 export type ServicesProps = {page:Page;call:Call};
 type Step = {op:Op;args:Args;context:string};
 type Frame = Step & ({state:'busy'} | {state:'done';data:Result} | {state:'error';issue:ReturnType<typeof problem>});
-function ServiceQuery({root,call}:{root:Op;call:Call}) {
+function ServiceQuery({root,call,loadTerm}:{root:Op;call:Call;loadTerm:LoadTerm}) {
   const [frames,setFrames] = useState<Frame[]>([]), seq=useRef(0);
   const current=frames.at(-1), op=current?.op ?? root, meta=catalog[op];
   const titleRef=useRef<HTMLHeadingElement>(null);
@@ -36,7 +37,7 @@ function ServiceQuery({root,call}:{root:Op;call:Call}) {
     {depth>1 && <nav className="sv-trail" aria-label="查询路径">{frames.slice(0,-1).map((f,i)=><span key={i}><button type="button" className="sv-link" onClick={()=>back(i)}>{catalog[f.op].title}</button> › </span>)}<span>{meta.title}</span></nav>}
     <div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2 ref={titleRef} tabIndex={-1}>{meta.title}</h2><p>{current?.context && <strong>{current.context} · </strong>}{meta.description}</p></div>
     {op.startsWith('lab_') && <div className="sv-lab-note"><strong>实验平台使用独立认证</strong><p>本版不接收实验平台口令。若查询受限，请在学校物理实验平台人工查看，或咨询<a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>。</p><details><summary>显示学校入口地址</summary>https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm</details></div>}
-    <div hidden={depth>1}><QueryForm kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} onChange={clear} onQuery={args=>void run({op:root,args,context:''},[])}/></div>
+    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} onChange={clear} onQuery={args=>void run({op:root,args,context:''},[])}/></div>
     {current?.state==='busy' && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong><p>正在等待学校系统返回结果。</p></div>}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong><p>{current.issue.help}</p>{!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
     {current?.state==='done' && <Results key={seq.current} op={op} data={current.data} actionFor={actionFor}/>}
@@ -44,11 +45,12 @@ function ServiceQuery({root,call}:{root:Op;call:Call}) {
 }
 function ServicePage({page,call}:ServicesProps) {
   const items=groups[page], [view,setView]=useState<View>(items[0].views[0]);
+  const loadTerm=useMemo(()=>termLoader(call),[call]);
   const active=items.find(g=>g.views.includes(view))!;
   return <section className="sv-root" aria-label={page==='academic'?'学业查询服务':'校园生活服务'}>
     <nav className="sv-groups" aria-label="服务分类">{items.map((g,i)=><button type="button" key={g.name} aria-pressed={g===active} onClick={()=>{if(g!==active)setView(g.views[0]);}}><span aria-hidden="true">0{i+1}</span>{g.name}</button>)}</nav>
     <nav className="sv-views" aria-label={`${active.name}查询项目`}>{active.views.map(v=><button type="button" key={v} aria-pressed={view===v} onClick={()=>setView(v)}>{viewTitle(v)}</button>)}</nav>
-    {view==='standards' ? <Standards/> : <ServiceQuery key={view} root={view} call={call}/>}
+    {view==='standards' ? <Standards/> : <ServiceQuery key={view} root={view} call={call} loadTerm={loadTerm}/>}
   </section>;
 }
 /** Caller must unmount or change the component key on logout/account switch. No data leaves component state. */

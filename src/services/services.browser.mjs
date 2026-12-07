@@ -8,11 +8,13 @@ const css = await readFile(new URL('./services.css',import.meta.url),'utf8');
 const {outputFiles} = await build({stdin:{contents:`import {createRoot} from 'react-dom/client';import {Services} from './src/services/Services';import {StrictMode} from 'react';
  const root=createRoot(document.getElementById('root'));window.calls=[];window.answers={};window.writes=[];
  Storage.prototype.setItem=(k)=>window.writes.push(k);
+ window.answers.get_term_info={year:'2026-2027',term:'Autumn',week:10,start_date:'2026-09-01T00:00:00',end_date:'2027-01-15T00:00:00'};
  const call=async(op,args)=>{window.calls.push([op,args]); if(op==='restricted') throw new Error('restricted');const a=window.answers[op]; if (typeof a==='function')return a(args); if(a===undefined)throw new Error('unexpected operation: '+op);return a};
  window.mountServices=(page,key='session')=>root.render(<StrictMode><Services key={key} page={page} call={call}/></StrictMode>);window.mountServices('academic');`,loader:'tsx',resolveDir:process.cwd()},bundle:true,format:'iife',jsx:'automatic',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
 const browser=await chromium.launch({channel:process.env.WH_TEST_BROWSER||'msedge',headless:true});
 try {
   const page=await browser.newPage({viewport:{width:1366,height:768}});page.setDefaultTimeout(4500);
+  await page.clock.setFixedTime(new Date('2026-12-07T04:00:00Z'));
   const errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.setContent('<html lang="zh"><head><meta charset="utf-8"></head><body style="margin:0"><main id="root" style="padding:16px;margin-left:18%"></main></body></html>');
   await page.addStyleTag({content:`* {box-sizing:border-box} ${css}`});await page.addScriptTag({content:outputFiles[0].text});
@@ -23,7 +25,7 @@ try {
   await answer('grades',[{course_name:course,score:0,credit:2,gpa:null,grade_tag:null,course_id:'test-A',jx0404id:'opaque-A'},{course_name:'另一条记录',score:83,jx0404id:null}]);
   await answer('grade_detail',[{name:'测试项',score:'0',percentage:'50%'}]);
   await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
-  assert.deepEqual((await calls())[0],['grades',{xn:2025,xq:1}]);
+  assert.deepEqual((await calls()).find(([op])=>op==='grades'),['grades',{xn:2025,xq:1}]);
   await page.getByRole('searchbox').fill('test-A');await expect(page.getByRole('cell',{name:'另一条记录'})).toHaveCount(0);
   const details=btn(`详情：${course}`);await details.focus();await page.keyboard.press('Enter');await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);await expect(details).toBeFocused();
   await btn('成绩构成').click();await expect(page.getByRole('cell',{name:'测试项',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['grade_detail',{jx0404id:'opaque-A'}]);await page.getByRole('navigation',{name:'查询路径'}).getByRole('button',{name:'课程成绩'}).click();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();

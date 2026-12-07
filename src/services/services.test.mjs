@@ -57,3 +57,19 @@ test('native error classifications are distinct and never expose upstream respon
   for(const [code,title] of Object.entries(cases)) assert.equal(problem(new Error(`${code}: private detail`)).title,title);
   assert.doesNotMatch(JSON.stringify(problem({message:'unexpected private detail'})),/private detail/);
 });
+
+// The date ranges here are synthetic, not a local calendar bundled in the product.
+test('current query semester follows campus calendar, including both vacations and cross-year start',async()=>{
+  const {termLoader}=await import('./termDefaults.ts');
+  for(const [date,term,xq] of [['2026-10-12','Autumn','1'],['2027-01-21','WinterVacation','1'],['2027-04-04','Spring','2'],['2027-08-03','SummerVacation','3']]) {
+    const calls=[];
+    const load=termLoader(async(op,args)=>{calls.push([op,args]);return {year:'2026-2027',term,week:0,start_date:`${date}T00:00:00`,end_date:`${date}T23:59:59`};});
+    const pair=await Promise.all([load(date),load(date)]);
+    assert.deepEqual(pair,[{xn:'2026',xq},{xn:'2026',xq}]);assert.deepEqual(calls,[['get_term_info',{date}]]);
+  }
+});
+test('invalid calendar date is not cached; new campus date triggers fresh lookup',async()=>{
+  const {termLoader}=await import('./termDefaults.ts'); let calls=0;
+  const load=termLoader(async(_op,{date})=>{calls++; const start=calls===1?'2030-01-01':date;return {year:'2026-2027',term:'Spring',week:1,start_date:`${start}T00:00:00`,end_date:`${start}T23:59:59`};});
+  await assert.rejects(load('2027-03-02'));assert.deepEqual(await load('2027-03-02'),{xn:'2026',xq:'2'});await load('2027-03-03');assert.equal(calls,3);
+});

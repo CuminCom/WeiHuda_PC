@@ -298,3 +298,32 @@ test('empty bill, upstream and service errors, global session expiry', async ({p
   await expect(account(p,A)).toHaveCount(0); await expect(results).toHaveCount(0);
   expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(1);
 });
+
+test('academic query dates: summer defaults on all three forms, no automatic business query',async({page:p,desktop:d})=>{
+  await d.open(A); await go(p,'设置');
+  // 16:05 UTC on the preceding day is already August 3 in Changsha.
+  await p.clock.setFixedTime(new Date('2027-08-02T16:05:00Z'));
+  d.hooks.set('get_term_info',()=>({year:'2026-2027',term:'SummerVacation',week:0,start_date:'2027-08-03T00:00:00',end_date:'2027-08-03T23:59:59'}));
+  d.hooks.set('grades',()=>[]); d.hooks.set('exams',()=>[]); d.hooks.set('empty_classrooms',()=>[]);
+  const start=d.seen.length; await go(p,'学业中心');
+  const year=p.getByLabel('学年起始年',{exact:true}), term=p.getByRole('combobox',{name:'学期',exact:true}), button=(s:string)=>p.getByRole('button',{name:s,exact:true});
+  for(const op of ['grades','exams','empty_classrooms']){
+    if(op==='exams')await button('考试与教室').click(); if(op==='empty_classrooms')await button('空教室').click();
+    await expect(year).toHaveValue('2026');await expect(term).toHaveValue('3');expect(d.seen.slice(start).some(x=>x.op===op)).toBe(false);
+    if(op==='empty_classrooms'){await p.getByLabel('教学楼').selectOption('106');await p.getByLabel('教学周').fill('2');await p.getByLabel('1–2 节',{exact:true}).check();}
+    await button('查询').click(); await expect.poll(()=>d.seen.findLast(x=>x.op===op)?.args).toMatchObject({xn:2026,xq:3});
+  }
+  expect(d.seen.slice(start).filter(x=>x.op==='get_term_info').map(x=>x.args)).toEqual([{date:'2027-08-03'}]);
+});
+
+test('academic query dates: offline manual fallback and a late calendar response respect user edits',async({page:p,desktop:d})=>{
+  await d.open(A); await go(p,'设置'); d.hooks.set('get_term_info',()=>{throw 'network: 校园网不可达';});d.hooks.set('grades',()=>[]);
+  await go(p,'学业中心'); const year=p.getByLabel('学年起始年',{exact:true}),term=p.getByRole('combobox',{name:'学期',exact:true});
+  await expect(p.getByText('暂时无法读取学校校历，请手动选择学年和学期。')).toBeVisible();await expect(year).toHaveValue('');await expect(term).toHaveValue('');
+  await year.fill('2024');await term.selectOption('2');await p.getByRole('button',{name:'查询',exact:true}).click();await expect.poll(()=>d.seen.findLast(x=>x.op==='grades')?.args).toEqual({xn:2024,xq:2});
+  const request=Promise.withResolvers<unknown>(); d.hooks.set('get_term_info',()=>request.promise);
+  await p.getByRole('button',{name:'考试与教室',exact:true}).click();await expect(p.getByText('正在读取今日校历，也可手动选择学年和学期。')).toBeVisible();await term.selectOption('3');
+  request.resolve({year:'2026-2027',term:'WinterVacation',week:0,start_date:`${DATE}T00:00:00`,end_date:`${DATE}T23:59:59`});
+  await expect(year).toHaveValue('2026');await expect(term).toHaveValue('3');
+  await p.getByRole('button',{name:'空教室',exact:true}).click();await expect(term).toHaveValue('1');await expect(year).toHaveValue('2026');
+});

@@ -1,13 +1,24 @@
-import {useState, type FormEvent, type ReactNode} from 'react';
+import {useEffect, useState, type FormEvent, type ReactNode} from 'react';
 import {buildings} from './buildings';
 import type {Args, FormKind} from './catalog';
+import type {LoadTerm, QueryTerm} from './termDefaults';
 
 const today = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const days = ['一','二','三','四','五','六','日'];
 function Field({name,children}:{name:string;children:ReactNode}) {return <label className="sv-field"><span>{name}</span>{children}</label>;}
-export function QueryForm({kind,busy,onChange,onQuery}:{kind:FormKind;busy:boolean;onChange:()=>void;onQuery:(a:Args)=>void}) {
+export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTerm;kind:FormKind;busy:boolean;onChange:()=>void;onQuery:(a:Args)=>void}) {
   const [stamp] = useState(today);
-  const [xn,setXn] = useState(''), [xq,setXq] = useState('1'), [when,setWhen] = useState(kind === 'day' ? stamp : stamp.slice(0,7));
+  const auto = kind==='term' || kind==='rooms';
+  const [calendar,setCalendar] = useState<QueryTerm | null>(); // undefined = loading, null = unavailable
+  const [customYear,setXn] = useState<string>(), [customTerm,setXq] = useState<string>();
+  const xn=customYear ?? calendar?.xn ?? '', xq=customTerm ?? calendar?.xq ?? (auto?'':'1');
+  useEffect(()=>{
+    if(!auto) return;
+    let live=true;
+    loadTerm(stamp).then(t=>{if(live)setCalendar(t);},()=>{if(live)setCalendar(null);});
+    return ()=>{live=false;};
+  },[auto,stamp,loadTerm]);
+  const [when,setWhen] = useState(kind === 'day' ? stamp : stamp.slice(0,7));
   const [range,setRange] = useState('Major'), [source,setSource] = useState('Total'), [display,setDisplay] = useState('Max');
   const [limit,setLimit] = useState(false), [terms,setTerms] = useState<[number,number][]>([]);
   const [building,setBuilding] = useState(''), [week,setWeek] = useState(''), [day,setDay] = useState('1'), [slots,setSlots] = useState<number[]>([]);
@@ -23,6 +34,7 @@ export function QueryForm({kind,busy,onChange,onQuery}:{kind:FormKind;busy:boole
     e.preventDefault(); if(busy) return;
     const term = {xn:+xn,xq:+xq}; let args: Args = {};
     if (['term','rooms','year'].includes(kind) && !validYear) {setError('请填写四位学年起始年。');return;}
+    if(auto && !['1','2','3'].includes(xq)){setError('请选择查询学期。');return;}
     if(kind === 'term') args = term;
     if(kind === 'year') args = {xn:+xn};
     if(kind === 'rank') {
@@ -51,7 +63,7 @@ export function QueryForm({kind,busy,onChange,onQuery}:{kind:FormKind;busy:boole
       <Field name="成绩口径"><select value={display} onChange={e=>setDisplay(e.target.value)}><option value="Max">最大成绩</option><option value="Initial">初修成绩</option></select></Field>
     </div>}
     {(withTerm || kind==='year') && <div className="sv-fields"><Field name={kind==='year'?'测试学年起始年':'学年起始年'}><input type="number" placeholder="四位年份" min={1900} max={9998} required={kind!=='rank' || !terms.length} value={xn} onChange={e=>setXn(e.target.value)}/></Field>
-      {withTerm && <Field name="学期"><select value={xq} onChange={e=>setXq(e.target.value)}><option value="1">第一学期（秋）</option><option value="2">第二学期（春）</option><option value="3">第三学期</option></select></Field>}
+      {withTerm && <Field name="学期"><select required={auto} value={xq} onChange={e=>setXq(e.target.value)}>{auto && !xq && <option value="">选择学期</option>}<option value="1">第一学期（秋）</option><option value="2">第二学期（春）</option><option value="3">第三学期</option></select></Field>}
       {kind==='rank' && <button className="sv-btn" type="button" onClick={addTerm}>加入学期</button>}
       {kind==='rooms' && <><Field name="教学楼"><select required value={building} onChange={e=>setBuilding(e.target.value)}><option value="">选择教学楼</option>{buildings.map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></Field>
         <Field name="教学周"><input required min="1" max="53" type="number" placeholder="周次" value={week} onChange={e=>setWeek(e.target.value)}/></Field>
@@ -61,6 +73,7 @@ export function QueryForm({kind,busy,onChange,onQuery}:{kind:FormKind;busy:boole
     {kind==='rooms' && <fieldset className="sv-slots"><legend>大节次（可多选）</legend>{['1–2','3–4','5–6','7–8','9–11'].map((name,i)=><label key={name}><input type="checkbox" checked={slots.includes(i+1)} onChange={e=>setSlots(e.target.checked?[...slots,i+1]:slots.filter(n=>n!==i+1))}/>{name} 节</label>)}</fieldset>}
     {['day','month','card'].includes(kind) && <div className="sv-fields"><Field name={kind==='day'?'查询日期':'查询月份'}><input type={kind==='day'?'date':'month'} required value={when} onChange={e=>setWhen(e.target.value)}/></Field>
       {kind==='card' && <Field name="流水类型"><select value={history} onChange={e=>setHistory(e.target.value)}><option value="Consumption">消费</option><option value="Recharge">充值</option></select></Field>}</div>}
+    {auto && !calendar && <p className="sv-inline" role="status">{calendar===null ? '暂时无法读取学校校历，请手动选择学年和学期。' : '正在读取今日校历，也可手动选择学年和学期。'}</p>}
     {error && <p role="alert" className="sv-warn">{error}</p>}
     <div className="sv-run"><button type="submit" className="sv-btn sv-primary" disabled={busy}>{busy?'正在查询…':'查询'}</button><span>仅读取学校数据，不保存查询结果。</span></div>
   </form>;
