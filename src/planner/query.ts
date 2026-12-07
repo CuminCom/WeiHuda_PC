@@ -1,7 +1,9 @@
 import {useEffect, useRef, useState} from 'react';
 import type {Call} from './model';
+import {diagnostics} from '../ui/diagnostics';
+import {cacheKey, previous, fetchOnce} from '../queryMemory';
 export const ops = {term:'get_term_info',courses:'get_class_table',extra:'get_class_table_extra',exams:'get_exam_schedule',labs:'get_lab_schedule'} as const;
-export type Result<T> = {state:'idle'|'loading'|'error'|'ready'; value?:T; error?:string; retry?:()=>void};
+export type Result<T> = {state:'idle'|'loading'|'error'|'ready'; value?:T; time?:number; error?:string; retry?:()=>void};
 function errorCode(error: unknown) {
   const o = error && typeof error === 'object' ? error as Record<string,unknown> : {};
   const text = [typeof error === 'string' ? error : '',o.code,o.kind,o.message].filter(x=>typeof x==='string').join(' ');
@@ -24,9 +26,10 @@ export function errorText(error: unknown, op:string) {
 export function useQuery<T>(call:Call, op:string, args:Record<string,unknown>|undefined, enabled:boolean, read:(v:unknown)=>T): Result<T> {
   const [attempt,setAttempt]=useState(0);
   const key=enabled ? JSON.stringify([op,args,attempt]) : '';
+  const ck=cacheKey('planner',op,args); const saved=enabled?previous<T>(call,ck):undefined;
   const latest=useRef({args,read,call});
   useEffect(()=>{latest.current={args,read,call};});
-  const [settled,setSettled]=useState<{key:string; value?:T; error?:string; permanent?:boolean}>();
+  const [settled,setSettled]=useState<{key:string; value?:T; time?:number; error?:string; permanent?:boolean}>();
   useEffect(()=>{
     if(!key){setSettled(undefined); return;}
     let live=true;
@@ -35,14 +38,14 @@ export function useQuery<T>(call:Call, op:string, args:Record<string,unknown>|un
     void Promise.resolve().then(async()=>{
       if(!live) return;
       try {
-        const value=request.read(await request.call(op,request.args));
-        if(live) setSettled({key,value});
+        const {value,time}=await fetchOnce(request.call,ck,async()=>{const raw=await request.call(op,request.args);try{return request.read(raw);}catch(e){if(live)diagnostics.resultFormat(op);throw e;}});
+        if(live) setSettled({key,value,time});
       } catch(e) {if(live) setSettled({key,error:errorText(e,op),permanent:/restricted|invalid-args|not-logged-in/i.test(errorCode(e))});}
     });
     return ()=>{live=false;};
-  },[key,op]);
+  },[key,op,call,ck]);
   const retry=()=>setAttempt(a=>a+1);
   if(!enabled) return {state:'idle',retry};
-  if(settled?.key !== key) return {state:'loading',retry};
-  return {...settled,state:settled.error ? 'error' : 'ready',retry:settled.permanent ? undefined : retry};
+  if(settled?.key !== key) return {state:'loading',retry,value:saved?.value,time:saved?.time};
+  return {value:saved?.value,time:saved?.time,...settled,state:settled.error ? 'error' : 'ready',retry:settled.permanent ? undefined : retry};
 }

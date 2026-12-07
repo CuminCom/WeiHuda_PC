@@ -2,16 +2,19 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import {catalog, groups, query, viewTitle, type Args, type Call, type Page, type Op, type View} from './catalog';
 import {present, type Result, type Row} from './presentation';
 import {queryProblem} from './errors';
-import {version} from '../../package.json';
+import manifest from '../../package.json' with {type:'json'};
+import {cacheKey,previous,fetchOnce,storedParams,rememberParams,timeLabel,type Snapshot} from '../queryMemory';
 import {termLoader, type LoadTerm} from './termDefaults';
 import {QueryForm} from './QueryForm';
+import {diagnostics} from '../ui/diagnostics';
+import {ElectricityCompatibility} from './ElectricityCompatibility';
 import {Results, type Action} from './Results';
 import {Standards} from './Standards';
 import './services.css';
 
 export type ServicesProps = {page:Page;call:Call};
 type Step = {op:Op;args:Args;context:string};
-type Frame = Step & ({state:'busy'} | {state:'done';data:Result} | {state:'error';issue:ReturnType<typeof queryProblem>});
+type Frame = Step & {snapshot?:Snapshot<Result>} & ({state:'busy'} | {state:'done'} | {state:'error';issue:ReturnType<typeof queryProblem>});
 function pageContext(op:Op){return groups.life.some(g=>g.views.includes(op));}
 function ServiceQuery({root,call,loadTerm,show}:{root:Op;call:Call;loadTerm:LoadTerm;show:(v:View)=>void}) {
   const [frames,setFrames] = useState<Frame[]>([]), seq=useRef(0);
@@ -22,10 +25,11 @@ function ServiceQuery({root,call,loadTerm,show}:{root:Op;call:Call;loadTerm:Load
   useEffect(()=>{if(depth>1) titleRef.current?.focus();},[depth]);
   function clear(){seq.current++;setFrames([]);}
   async function run(step:Step, parents:Frame[]) {
-    const id=++seq.current;setFrames([...parents,{...step,state:'busy'}]);
-    try {const raw=await query(call,step.op,step.args); if(id!==seq.current) return;
-      setFrames([...parents,{...step,state:'done',data:present(step.op,raw)}]);
-    } catch(e) {if(id===seq.current) setFrames([...parents,{...step,state:'error',issue:queryProblem(step.op,step.args.source,e)}]);}
+    const id=++seq.current,key=cacheKey('services',step.op,step.args),snapshot=previous<Result>(call,key);
+    setFrames([...parents,{...step,state:'busy',snapshot}]);
+    try {const fresh=await fetchOnce(call,key,async()=>{const raw=await query(call,step.op,step.args);try{return present(step.op,raw);}catch(e){if(id===seq.current)diagnostics.resultFormat(step.op);throw e;}});if(id!==seq.current)return;
+      setFrames([...parents,{...step,state:'done',snapshot:fresh}]);
+    } catch(e) {if(id===seq.current)setFrames([...parents,{...step,state:'error',snapshot,issue:queryProblem(step.op,step.args.source,e)}]);}
   }
   function actionFor(row:Row): Action|undefined {
     const id=(k:string)=>typeof row[k]==='string' && (row[k] as string).trim() ? row[k] as string : undefined;
@@ -39,17 +43,19 @@ function ServiceQuery({root,call,loadTerm,show}:{root:Op;call:Call;loadTerm:Load
     {depth>1 && <nav className="sv-trail" aria-label="查询路径">{frames.slice(0,-1).map((f,i)=><span key={i}><button type="button" className="sv-link" onClick={()=>back(i)}>{catalog[f.op].title}</button> › </span>)}<span>{meta.title}</span></nav>}
     <div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2 ref={titleRef} tabIndex={-1}>{meta.title}</h2><p>{current?.context && <strong>{current.context} · </strong>}{meta.description}</p></div>
     {op.startsWith('lab_') && <div className="sv-lab-note"><strong>实验平台使用独立认证</strong><p>本版不接收实验平台口令。若查询受限，请在学校物理实验平台人工查看，或咨询<a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>。</p><details><summary>显示学校入口地址</summary>https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm</details></div>}
-    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} onChange={clear} onQuery={args=>void run({op:root,args,context:''},[])}/></div>
+    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} last={storedParams(call,root)} hasResult={!!current?.snapshot} onEnter={args=>void run({op:root,args,context:''},[])} onChange={clear} onQuery={args=>{rememberParams(call,root,args);void run({op:root,args,context:''},[]);}}/></div>
     {current?.state==='busy' && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong><p>正在等待学校系统返回结果。</p></div>}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
       {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}
       <p>{current.issue.help}</p>
-      {pageContext(op) && <p>客户端 {version} · {meta.title}{op==='card_history' ? ` · ${current.args.source==='pt'?'校园门户（PT）':'学校个人门户（iPortal）'}` : ''}</p>}
+      {pageContext(op) && <p>客户端 {manifest.version} · {meta.title}{op==='card_history' ? ` · ${current.args.source==='pt'?'校园门户（PT）':'学校个人门户（iPortal）'}` : ''}</p>}
       {op==='electricity' && <p>可对照<a href="https://hqfw.hnu.edu.cn/info/1010/1129.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校后勤用电指南</a>中的官方入口，无需购电。</p>}
       {op.startsWith('net_') && op!=='net_portal_usage' && <p>独立流量平台不可用时，仍可在微湖大内查询门户提供的总量。<button type="button" className="sv-link" onClick={()=>show('net_portal_usage')}>查看门户已用流量</button></p>}
       {current.issue.diagnostic && <p>可回报代码：<code>{current.issue.diagnostic.code}</code></p>}
       {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
-    {current?.state==='done' && <Results key={seq.current} op={op} data={current.data} actionFor={actionFor}/>}
+    {op==='electricity' && current?.state==='error' && <ElectricityCompatibility call={call}/>}
+    {current?.snapshot && <><p className="sv-inline">{current.state==='done'?'最近更新':current.state==='error'?'刷新失败，保留上次成功结果':'刷新中，显示上次成功结果'} · {timeLabel(current.snapshot.time)}（北京时间）</p><Results key={`${op}:${current.snapshot.time}`} op={op} data={current.snapshot.value} actionFor={actionFor}/></>}
+    {depth>1 && current?.state==='done' && <button className="sv-btn" onClick={()=>void run(current,frames.slice(0,-1))}>手动刷新详情</button>}
   </article>;
 }
 function ServicePage({page,call}:ServicesProps) {

@@ -1,0 +1,258 @@
+diff --git a/src/wxpay/electricity/http_once.rs b/src/wxpay/electricity/http_once.rs
+new file mode 100644
+index 0000000..4bc0e65
+--- /dev/null
++++ b/src/wxpay/electricity/http_once.rs
+@@ -0,0 +1,229 @@
++//! One consented, unauthenticated GET. Never use the shared CAS/HTTPS client here,
++//! and never use this as a fallback for an unsuccessful HTTPS read.
++use super::parse;
++use crate::xgxt::personal_info::Dormitory;
++use reqwest::{Client, ClientBuilder, Request, Response, header::ACCEPT};
++use serde::Serialize;
++use std::{sync::LazyLock, time::Duration};
++
++const ENDPOINT: &str = "http://wxpay.hnu.edu.cn/api/appElectricCharge/checkRoomNo";
++const MAX_BODY: usize = 16 * 1024;
++
++/// Only fixed reasons and numeric status codes may cross the IPC boundary.
++/// Do not attach a source: transport errors can contain the entire room URL.
++#[derive(Debug, thiserror::Error, PartialEq, Eq)]
++pub enum ElectricityHttpError {
++    #[error("policy")]
++    UnmappableRoom,
++    #[error("timeout")]
++    Timeout,
++    #[error("connect")]
++    Connect,
++    #[error("network")]
++    Network,
++    #[error("redirect")]
++    Redirect,
++    #[error("http-{0}")]
++    Status(u16),
++    #[error("too-large")]
++    TooLarge,
++    #[error("rejected")]
++    Rejected,
++    #[error("html")]
++    Html,
++    #[error("format")]
++    Format,
++}
++use ElectricityHttpError as Failure;
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++struct RoomRead {
++    park_no: u8,
++    building_no: String,
++    recharge_type: u8,
++    room_no: String,
++}
++
++impl TryFrom<Dormitory> for RoomRead {
++    type Error = Failure;
++    fn try_from(dorm: Dormitory) -> Result<Self, Failure> {
++        if !dorm.successfully_parsed() || dorm.room().len() > 64 || dorm.room().chars().any(char::is_control) {
++            return Err(Failure::UnmappableRoom);
++        }
++        let (park_no, building_no, room_no) = parse::convert_dormitory(dorm).map_err(|_| Failure::UnmappableRoom)?;
++        // Unlike the HTTPS path, never probe both sides of an ambiguous building.
++        if building_no.starts_with('#') || room_no.trim().is_empty() {
++            return Err(Failure::UnmappableRoom);
++        }
++        Ok(Self { park_no, building_no, recharge_type: 2, room_no })
++    }
++}
++
++fn client_builder() -> ClientBuilder {
++    Client::builder()
++        .http1_only()
++        .no_proxy()
++        .redirect(reqwest::redirect::Policy::none())
++        .referer(false)
++        .retry(reqwest::retry::never())
++        .no_gzip().no_brotli().no_deflate().no_zstd()
++        .connect_timeout(Duration::from_secs(3))
++        .timeout(Duration::from_secs(8)) // total, including the response body
++}
++
++fn transport_error(err: reqwest::Error) -> Failure {
++    if err.is_timeout() { Failure::Timeout }
++    else if err.is_connect() { Failure::Connect }
++    else { Failure::Network }
++}
++
++impl RoomRead {
++    fn request(self, client: &Client) -> Result<Request, Failure> {
++        client.get(ENDPOINT).query(&self)
++            .header(ACCEPT, "application/json")
++            .header("X-Requested-With", "XMLHttpRequest")
++            .build().map_err(transport_error)
++    }
++}
++
++async fn read_balance(mut res: Response) -> Result<String, Failure> {
++    let status = res.status();
++    if status.is_redirection() { return Err(Failure::Redirect); }
++    if !status.is_success() { return Err(Failure::Status(status.as_u16())); }
++    if res.content_length().is_some_and(|len| len > MAX_BODY as u64) { return Err(Failure::TooLarge); }
++    let mut body = Vec::new();
++    while let Some(chunk) = res.chunk().await.map_err(transport_error)? {
++        if chunk.len() > MAX_BODY - body.len() { return Err(Failure::TooLarge); }
++        body.extend_from_slice(&chunk);
++    }
++    let balance = parse::electricity(std::str::from_utf8(&body).map_err(|_| Failure::Format)?)
++        .map_err(|e| match e {
++            crate::Error::Unexpected(e) if e.service_rejected() => Failure::Rejected,
++            crate::Error::Unexpected(e) if e.returned_html() => Failure::Html,
++            _ => Failure::Format,
++        })?;
++    // Plaintext replies are untrusted: even a successful Balance field must not
++    // be a reflected URL, markup or arbitrary server message. Preserve units/zeros.
++    static READING: LazyLock<regex::Regex> = LazyLock::new(|| {
++        regex::Regex::new(r"\A[+-]?[0-9]+(?:\.[0-9]+)? *(?:度|元|千瓦时|kWh)\z").unwrap()
++    });
++    if balance.len() > 64 || !READING.is_match(&balance) { return Err(Failure::Format); }
++    Ok(balance)
++}
++
++/// Read the mapped dorm once. The caller must obtain fresh consent and fetch
++/// this user's dorm over authenticated HTTPS first. No URI or credentials accepted.
++pub async fn get_electricity_http_once(dorm: Dormitory) -> Result<String, ElectricityHttpError> {
++    let room = RoomRead::try_from(dorm)?;
++    let client = client_builder().build().map_err(transport_error)?;
++    let req = room.request(&client)?;
++    read_balance(client.execute(req).await.map_err(transport_error)?).await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{collections::BTreeMap, io::ErrorKind, net::TcpListener};
++    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++
++    fn synthetic(room: &str) -> RoomRead {
++        RoomRead::try_from(Dormitory::from_parsed_value("财院校区", "12", room)).unwrap()
++    }
++
++    #[test]
++    fn request_has_a_fixed_origin_path_and_only_four_encoded_fields() {
++        let room = "A&roomNo=other?# +%2F";
++        let req = synthetic(room).request(&client_builder().build().unwrap()).unwrap();
++        let url = req.url();
++        assert_eq!(req.method(), reqwest::Method::GET);
++        assert!(req.body().is_none());
++        assert_eq!((url.scheme(), url.host_str(), url.port_or_known_default()), ("http", Some("wxpay.hnu.edu.cn"), Some(80)));
++        assert_eq!(url.path(), "/api/appElectricCharge/checkRoomNo");
++        assert!(url.username().is_empty() && url.password().is_none() && url.fragment().is_none());
++        assert_eq!(url.query_pairs().count(), 4);
++        let fields: BTreeMap<_,_> = url.query_pairs().into_owned().collect();
++        for (k,v) in [("parkNo","2"),("buildingNo","05"),("rechargeType","2"),("roomNo",room)] {
++            assert_eq!(fields.get(k).map(String::as_str), Some(v));
++        }
++        assert!(req.headers().keys().all(|k| matches!(k.as_str(), "accept" | "x-requested-with")));
++    }
++
++    #[test]
++    fn ambiguous_buildings_never_produce_a_plaintext_request() {
++        for building in ["2栋", "3栋"] {
++            assert!(matches!(RoomRead::try_from(Dormitory::from_parsed_value("望麓桥学生公寓", building, "101")), Err(Failure::UnmappableRoom)));
++        }
++    }
++
++    fn reply(status: u16, body: impl Into<reqwest::Body>) -> Response {
++        http::Response::builder().status(status).body(body.into()).unwrap().into()
++    }
++
++    #[tokio::test]
++    async fn parses_only_successful_bounded_readings_never_raw_errors() {
++        let ok = r#"{"res":"success","data":{"Balance":"-001.20元"}}"#;
++        assert_eq!(read_balance(reply(200, ok)).await.unwrap(), "-001.20元");
++        assert_eq!(read_balance(reply(200, r#"{"res":"no","data":{"Balance":"0度"}}"#)).await, Err(Failure::Rejected));
++        for bad in ["RAW_PRIVATE_TEXT", r#"{"data":{"Balance":"0度"}}"#, r#"{"res":"success","data":{"Balance":"http://example.invalid/?roomNo=synthetic"}}"#] {
++            assert_eq!(read_balance(reply(200,bad)).await, Err(Failure::Format));
++        }
++        assert_eq!(read_balance(reply(200, vec![b'x'; MAX_BODY+1])).await, Err(Failure::TooLarge));
++        assert_eq!(read_balance(reply(403, "PRIVATE")).await, Err(Failure::Status(403)));
++        for status in 300..400 {
++            assert_eq!(read_balance(reply(status, ok)).await, Err(Failure::Redirect));
++        }
++    }
++
++    // Override DNS only in the test. The request URI and all other policies are
++    // unchanged. Capture actual headers (including transport-inserted headers).
++    async fn loopback(response: String) -> Result<String, Failure> {
++        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let client = client_builder().resolve("wxpay.hnu.edu.cn", origin.local_addr().unwrap()).build().unwrap();
++        let req = synthetic("001").request(&client).unwrap();
++        assert_eq!(req.url().host_str(), Some("wxpay.hnu.edu.cn"));
++        assert_eq!(req.url().port(), None);
++        let peer = async {
++            let (mut socket, _) = origin.accept().await.unwrap();
++            let mut rd = BufReader::new(&mut socket);
++            let mut line = String::new();
++            rd.read_line(&mut line).await.unwrap();
++            assert_eq!(line.trim_end(), "GET /api/appElectricCharge/checkRoomNo?parkNo=2&buildingNo=05&rechargeType=2&roomNo=001 HTTP/1.1");
++            let mut host_seen = false;
++            loop {
++                line.clear();
++                assert!(rd.read_line(&mut line).await.unwrap() > 0);
++                if line == "\r\n" { break; }
++                let (name,value) = line.split_once(':').unwrap();
++                match name.to_ascii_lowercase().as_str() {
++                    "host" => { assert_eq!(value.trim(), "wxpay.hnu.edu.cn"); host_seen = true; }
++                    "accept" => assert_eq!(value.trim(), "application/json"),
++                    "x-requested-with" => assert_eq!(value.trim(), "XMLHttpRequest"),
++                    _ => panic!("unexpected wire header"),
++                }
++            }
++            assert!(host_seen);
++            socket.write_all(response.as_bytes()).await.unwrap();
++        };
++        tokio::time::timeout(Duration::from_secs(10), async {
++            let (result, ()) = tokio::join!(async { read_balance(client.execute(req).await.map_err(transport_error)?).await }, peer);
++            result
++        }).await.expect("loopback did not finish")
++    }
++
++    #[tokio::test]
++    async fn does_not_connect_to_redirect_destination() {
++        let trap = TcpListener::bind("127.0.0.1:0").unwrap();
++        trap.set_nonblocking(true).unwrap();
++        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: http://{}/trap\r\nContent-Length: 0\r\n\r\n", trap.local_addr().unwrap());
++        assert_eq!(loopback(redirect).await, Err(Failure::Redirect));
++        assert_eq!(trap.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
++    }
++
++    #[tokio::test]
++    async fn chunked_without_content_length_is_still_bounded() {
++        let chunk = "x".repeat(MAX_BODY);
++        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{MAX_BODY:x}\r\n{chunk}\r\n1\r\nx\r\n0\r\n\r\n");
++        assert_eq!(loopback(response).await, Err(Failure::TooLarge));
++    }
++}
+diff --git a/src/wxpay/electricity/mod.rs b/src/wxpay/electricity/mod.rs
+index 55908a6..3721047 100644
+--- a/src/wxpay/electricity/mod.rs
++++ b/src/wxpay/electricity/mod.rs
+@@ -1,6 +1,9 @@
+ mod fetch;
++mod http_once;
+ mod parse;
+ 
++pub use http_once::{ElectricityHttpError, get_electricity_http_once};
++
+ use crate::{
+     error::MapUnexpectedErr,
+     utils::obs::{self, fetch_time, parse_time, traced},
+diff --git a/src/wxpay/mod.rs b/src/wxpay/mod.rs
+index 78c353f..3fb16cd 100644
+--- a/src/wxpay/mod.rs
++++ b/src/wxpay/mod.rs
+@@ -1,3 +1,3 @@
+ mod electricity;
+ 
+-pub use electricity::get_electricity;
++pub use electricity::{ElectricityHttpError, get_electricity, get_electricity_http_once};

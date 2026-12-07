@@ -1,4 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {diagnostics} from './diagnostics';
+import {clearQueryMemory} from '../queryMemory';
 import * as bridge from '../bridge';
 
 type Auth = Awaited<ReturnType<typeof bridge.status>>;
@@ -38,6 +40,7 @@ function checked(a: Auth) {
 export function useSession() {
   const [session, setSession] = useState({auth: guest, version: 0});
   const current = useRef(session);
+  const scope=useRef<((op:string,args?:Record<string,unknown>)=>Promise<unknown>)|null>(null);
   const [busy, setBusy] = useState(true);
   const lock = useRef(true);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -45,6 +48,7 @@ export function useSession() {
   const [notice, setNotice] = useState('');
   const [retryExit, setRetryExit] = useState(false);
   const replace = useCallback((auth: Auth) => {
+    if(scope.current)clearQueryMemory(scope.current);
     current.current = {auth, version: current.current.version + 1};
     setSession(current.current);
   }, []);
@@ -53,7 +57,7 @@ export function useSession() {
     let mounted = true;
     (async () => {
       try {
-        const a = checked(await bridge.status());
+        const a = checked(await diagnostics.run('auth_status',()=>bridge.status()));
         if (!mounted) return;
         replace(a); setLoginOpen(a.state === 'sms');
         if (a.state === 'guest' && a.message) setNotice(readable(a.message, '请重新登录学校账号。'));
@@ -67,7 +71,7 @@ export function useSession() {
     if (lock.current) return;
     working(true);
     // Invalidate all callbacks before awaiting the native logout, including pending queries.
-    replace(guest); setLoginOpen(false); setAuthError(''); setRetryExit(false);
+    diagnostics.clear(); replace(guest); setLoginOpen(false); setAuthError(''); setRetryExit(false);
     setNotice(reason === 'expired' ? '登录已过期，个人查询已收起。请重新登录。' : '');
     try {
       await bridge.logout();
@@ -95,22 +99,25 @@ export function useSession() {
   const call = useCallback(async (op: string, args?: Record<string, unknown>): Promise<unknown> => {
     if (!active()) throw new Error('未登录或账号已切换。');
     try {
-      const value = await bridge.call(op, args);
-      if (!active()) throw new Error('账号已切换，本次查询已取消。');
-      if (authFailureResult(value)) throw new Error('not logged in');
-      return value;
+      return await diagnostics.run(op, async()=>{
+        const value = await bridge.call(op, args);
+        if (!active()) throw new Error('账号已切换，本次查询已取消。');
+        if (authFailureResult(value)) throw new Error('not logged in');
+        return value;
+      });
     } catch (e) {
       if (!active()) throw new Error('账号已切换，本次查询已取消。');
       if (expired(e)) void end('expired');
       throw e;
     }
   }, [active, end]);
+  scope.current=call;
   return {
     ...session, active, call, end, busy, notice, setNotice, retryExit, loginOpen, authError,
     open: () => {if (!lock.current && !retryExit) {setAuthError(''); setLoginOpen(true);}},
     close: () => {if (!lock.current) {if (current.current.auth.state === 'sms') void end('cancel'); else {setLoginOpen(false); setAuthError('');}}},
-    login: (account: string, password: string, remember: boolean) => authenticate(() => bridge.login(account, password, remember)),
-    verify: (code: string) => authenticate(() => bridge.verify(code)),
+    login: (account: string, password: string, remember: boolean) => authenticate(() => {diagnostics.clear();return diagnostics.run('login',()=>bridge.login(account,password,remember));}),
+    verify: (code: string) => authenticate(() => diagnostics.run('verify',()=>bridge.verify(code))),
   };
 }
 export type Session = ReturnType<typeof useSession>;

@@ -1,0 +1,8 @@
+.wh-diagnostics p { margin: 8px 0 12px; color: var(--wh-muted); font-size: 13px; }
+.wh-diagnostics textarea {
+  box-sizing: border-box; display: block; width: 100%; margin-top: 6px; padding: 10px;
+  resize: vertical; font: 13px/1.6 Consolas, monospace; color: inherit; background: #fafbf8;
+  border: 1px solid var(--wh-line); border-radius: 6px; tab-size: 4;
+}
+.wh-diagnostics-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.wh-diagnostics [role="status"]:empty { margin: 0; }

@@ -23,6 +23,7 @@
 //! | card_balance | | pt::card::CardInfo {id,balance} |
 //! | card_history | year,month,history_type:Consumption/Recharge | {total,count,items} (yuan) |
 //! | electricity | | string including upstream unit, current user's dorm only |
+//! | electricity_http_once | confirmed:true (no other fields) | same string, one explicit plaintext read only |
 //! | net_usage, net_orders | | ThisMonthInfo / OrderItem[] |
 //! | net_month_detail, net_day_detail | year,month[,day] | {total,upload,download,items} |
 //! | net_overdue, net_lock, email_unread | | number / Locked,Unlocked,Unknown / number or null (mail unbound) |
@@ -107,7 +108,7 @@ async fn life_step<T,E:QueryIssue>(stage:&'static str, work:impl Future<Output=R
 async fn life_read<T:Serialize,E:QueryIssue>(stage:&'static str, work:impl Future<Output=Result<T,hnu_query::Error<E>>>)->Result<Value,String>{
     serde_json::to_value(life_step(stage,work).await?).map_err(|_|format!("life:{stage}:format"))
 }
-pub fn has_life_timeouts(op:&str)->bool{matches!(op,"net_portal_usage"|"email_portal_unread"|"card_balance"|"card_history"|"email_unread"|"electricity"|"net_usage"|"net_orders"|"net_overdue"|"net_lock"|"net_month_detail"|"net_day_detail")}
+pub fn has_life_timeouts(op:&str)->bool{matches!(op,"net_portal_usage"|"email_portal_unread"|"card_balance"|"card_history"|"email_unread"|"electricity"|"electricity_http_once"|"net_usage"|"net_orders"|"net_overdue"|"net_lock"|"net_month_detail"|"net_day_detail")}
 
 async fn net_login(cas:&CasToken)->Result<netflow::login::NetflowToken,String>{
     use netflow::login::NetflowToken;
@@ -141,6 +142,12 @@ fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|_| ARGS.into())
 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Empty {}
+#[derive(Deserialize)] #[serde(deny_unknown_fields)] struct HttpOnceArgs { confirmed: bool }
+
+fn confirmed_http_session(args: Value, session: Option<&CasToken>) -> Result<&CasToken, String> {
+    check(read::<HttpOnceArgs>(args)?.confirmed)?;
+    session.ok_or_else(|| NOT_LOGGED.into())
+}
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Term { xn: u16, xq: u8 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Year { xn: u16 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct DateArg { date: String }
@@ -285,16 +292,28 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
             let mut rows=life_read("card-history",pt::get_card_history(&token, a.year, a.month, a.history_type)).await?;
             rows["source"]=json!("pt"); Ok(rows)
         }
-        "electricity" => {
-            read::<Empty>(args)?;
-            let token = life_step("dorm-login",xgxt::login::XgxtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+        "electricity" | "electricity_http_once" => {
+            let http_once = op == "electricity_http_once";
+            let cas = if http_once {
+                confirmed_http_session(args, session)?
+            } else {
+                read::<Empty>(args)?;
+                session.ok_or(NOT_LOGGED)?
+            };
+            let token = life_step("dorm-login",xgxt::login::XgxtToken::acquire_by_cas_login(cas)).await?;
             // Don't expose the profile (phone, email, account, room etc.) to IPC.
             let dorm = life_step("dorm-record",xgxt::get_own_dormitory(&token)).await?
                 .ok_or("no-record: 学工系统未登记宿舍，暂无可查询的宿舍电量。")?;
             if !dorm.successfully_parsed() || dorm.room().trim().is_empty() {
                 return Err("restricted: 暂不能识别学校登记的宿舍，请到官方平台查看电量。".into());
             }
-            life_read("dorm-power",wxpay::get_electricity(dorm)).await
+            if http_once {
+                // This error contains only fixed categories / numeric HTTP status.
+                wxpay::get_electricity_http_once(dorm).await.map(Value::String)
+                    .map_err(|e| format!("life:dorm-power-http:{e}"))
+            } else {
+                life_read("dorm-power",wxpay::get_electricity(dorm)).await
+            }
         }
         "net_usage" | "net_orders" | "net_overdue" | "net_lock" => {
             read::<Empty>(args)?;
@@ -355,6 +374,7 @@ mod tests {
             ("empty_classrooms", json!({"xn":2026,"xq":2,"building_id":"106","week":0,"day":7,"time":[1,5]})),
             ("gym_grade",json!({"xn":2026})), ("gym_appointments",json!({})),
             ("card_balance",json!({})), ("electricity",json!({})), ("email_unread",json!({})),
+            ("electricity_http_once",json!({"confirmed":true})),
             ("net_portal_usage",json!({})), ("email_portal_unread",json!({})), ("net_usage",json!({})), ("net_orders",json!({})), ("net_overdue",json!({})), ("net_lock",json!({})),
             ("card_history",json!({"year":2024,"month":2,"history_type":"Recharge"})),
             ("net_month_detail",json!({"year":2024,"month":2})),
@@ -364,6 +384,22 @@ mod tests {
             assert_eq!(dispatch(None,op,args).await.unwrap_err(),NOT_LOGGED,"{op}");
             assert_eq!(dispatch(None,op,json!({"unexpected_field":"private"})).await.unwrap_err(),ARGS,"{op}");
         }
+    }
+
+    #[test]
+    fn http_consent_is_exact_and_never_retained_even_with_a_session() {
+        // Test the synchronous gate without exchanging this synthetic ticket.
+        let cas = CasToken::from_cookie_unchecked("dummy=offline", "synthetic");
+        let yes = json!({"confirmed":true});
+        assert_eq!(confirmed_http_session(yes.clone(), None).unwrap_err(), NOT_LOGGED);
+        assert!(std::ptr::eq(confirmed_http_session(yes, Some(&cas)).unwrap(), &cas));
+        for args in [Value::Null, json!({}), json!([true]), json!({"confirmed":false}),
+            json!({"confirmed":"true"}), json!({"confirmed":1}), json!({"confirmed":null}),
+            json!({"confirmed":true,"room":"synthetic"}), json!({"confirmed":true,"account":"synthetic"}),
+            json!({"confirmed":true,"url":"http://example.invalid/"})] {
+            assert_eq!(confirmed_http_session(args, Some(&cas)).unwrap_err(), ARGS);
+        }
+        assert!(has_life_timeouts("electricity_http_once"));
     }
 
     #[tokio::test]

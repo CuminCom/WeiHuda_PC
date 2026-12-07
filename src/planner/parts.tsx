@@ -1,9 +1,10 @@
+import {timeLabel} from '../queryMemory';
 import {useEffect, useId, useRef, useState, type ReactNode} from 'react';
 import {kindName, order, readCalendar, validateEvent, type Call, type Entry, type LocalEvent} from './model';
 import {useQuery, type Result} from './query';
 export function Status({name,q,waiting}: {name:string;q:Result<unknown>;waiting?:string}) {
-  if(q.state === 'ready') return null;
-  return <div className={'pl-status'+(q.state==='error'?' pl-error':'')} role="status">{q.state === 'idle' ? waiting || `等待${name}查询条件。` : q.state==='loading' ? `正在读取${name}…` : <>{name}：{q.error} {q.retry && <button type="button" className="pl-text" onClick={q.retry}>重试{name}</button>}</>}</div>;
+  const stamp=q.time ? ` · ${q.state==='ready'?'最近更新':'上次成功'} ${timeLabel(q.time)}（北京时间）` : '';
+  return <div className={'pl-status'+(q.state==='error'?' pl-error':'')} role="status">{q.state==='idle'?waiting||`等待${name}查询条件。`:q.state==='ready'?`${name}${stamp}`:q.state==='loading'?`正在读取${name}…${stamp}`:`${name}：${q.error}${stamp}`} {q.retry && (q.state==='ready'||q.state==='error') && <button type="button" className="pl-text" onClick={q.retry}>{q.state==='error'?'重试':'刷新'}{name}</button>}</div>;
 }
 export function Entries({items,marked,onSelect,empty,showDate=false,compact=false}: {items:Entry[];marked?:Set<string>;onSelect:(e:Entry)=>void;empty?:string;showDate?:boolean;compact?:boolean}) {
   return items.length ? <ul className={'pl-entries'+(compact?' pl-compact':'')}>{[...items].sort(order).map(e=><li key={e.id}>

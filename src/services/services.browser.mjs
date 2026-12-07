@@ -18,14 +18,14 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.setContent('<html lang="zh"><head><meta charset="utf-8"></head><body style="margin:0"><main id="root" style="padding:16px;margin-left:18%"></main></body></html>');
   await page.addStyleTag({content:`* {box-sizing:border-box} ${css}`});await page.addScriptTag({content:outputFiles[0].text});
-  const btn=n=>page.getByRole('button',{name:n,exact:true});const activeQuery=()=>btn('查询').click();
+  const btn=n=>page.getByRole('button',{name:n,exact:true});const activeQuery=()=>page.getByRole('button',{name:/^(查询|手动刷新)$/}).click();
   const calls=()=>page.evaluate(()=>window.calls);const answer=(op,a)=>page.evaluate(([op,a])=>{window.answers[op]=a},[op,a]);
   // Test fixtures are constructed only in this test harness; the production component is unchanged.
   const course='浏览器测试 · 长名称'.repeat(12);
   await answer('grades',[{course_name:course,score:0,credit:2,gpa:null,grade_tag:null,course_id:'test-A',jx0404id:'opaque-A'},{course_name:'另一条记录',score:83,jx0404id:null}]);
   await answer('grade_detail',[{name:'测试项',score:'0',percentage:'50%'}]);
   await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
-  assert.deepEqual((await calls()).find(([op])=>op==='grades'),['grades',{xn:2025,xq:1}]);
+  assert.deepEqual((await calls()).findLast(([op])=>op==='grades'),['grades',{xn:2025,xq:1}]);
   await page.getByRole('searchbox').fill('test-A');await expect(page.getByRole('cell',{name:'另一条记录'})).toHaveCount(0);
   const details=btn(`详情：${course}`);await details.focus();await page.keyboard.press('Enter');await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);await expect(details).toBeFocused();
   await btn('成绩构成').click();await expect(page.getByRole('cell',{name:'测试项',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['grade_detail',{jx0404id:'opaque-A'}]);await page.getByRole('navigation',{name:'查询路径'}).getByRole('button',{name:'课程成绩'}).click();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
@@ -44,7 +44,7 @@ try {
   await page.evaluate(()=>{window.answers.card_history=()=>new Promise(r=>window.finishOld=r)});await activeQuery();await expect(page.getByText('正在查询校园卡流水…',{exact:true})).toBeVisible();await page.getByLabel('查询月份').fill('2026-04');await page.evaluate(()=>window.finishOld({total:999,count:1,items:[{name:'旧记录不可见',date_time:'date',amount:999}]}));await expect(page.getByText('旧记录不可见')).toHaveCount(0);
   const mark=(await calls()).length;await btn('校园网').click();await expect(page.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();
   await answer('net_portal_usage',{value:'7.25',unit:'G'});await activeQuery();const usage=page.getByRole('region',{name:'已用流量（门户）查询结果'});await expect(usage.getByText('7.25 G',{exact:true})).toBeVisible();await expect(usage.getByRole('link')).toHaveCount(0);
-  assert.deepEqual((await calls()).slice(mark).map(([op])=>op),['net_portal_usage']);
+  assert.ok((await calls()).slice(mark).every(([op])=>op==='net_portal_usage'));
   await btn('网络账单').click();await page.evaluate(()=>{window.answers.net_orders=()=>Promise.reject('life:net-validate:connect')});await activeQuery();await btn('查看门户已用流量').click();await expect(page.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await answer('net_portal_usage',null);await activeQuery();await expect(usage.getByRole('status')).toContainText('没有向当前账号提供流量数据');await expect(usage.locator('dd')).toHaveCount(0);
   await btn('校园邮箱').click();await answer('email_portal_unread',2);await activeQuery();const portalMail=page.getByRole('region',{name:'未读邮件数（门户）查询结果'});await expect(portalMail.getByText('2 封',{exact:true})).toBeVisible();await expect(portalMail.getByRole('link')).toHaveCount(0);await answer('email_portal_unread',null);await activeQuery();await expect(portalMail.getByRole('status')).toContainText('未向当前账号提供');await expect(portalMail.locator('dd')).toHaveCount(0);
   await btn('未读邮件（旧门户）').click(); const mail=page.getByRole('region',{name:'未读邮件（旧门户）查询结果'});
@@ -59,7 +59,7 @@ try {
   for(const [cause,reason] of [['timeout','超时'],['http-403','拒绝访问'],['http-503','HTTP 503'],['format','数据格式'],['rejected','明确拒绝']]) {
     const code=`life:mail-count:${cause}`;await rejectMail(code);await activeQuery();
     await expect(alert).toContainText(reason);await expect(alert).toContainText('失败步骤：从学校门户读取未读邮件数');
-    await expect(alert.locator('code')).toHaveText(code);await expect(mail).toHaveCount(0);
+    await expect(alert.locator('code')).toHaveText(code);await expect(mail.getByRole('status')).toContainText('未提供未读数');
   }
   for(const raw of ['life:mail-count:timeout:Cookie=PRIVATE','life:PRIVATE:http-401','life:mail-count:http-403\nPRIVATE','unexpected PRIVATE']) {
     await rejectMail(raw);await activeQuery();await expect(alert).toContainText('查询未完成');

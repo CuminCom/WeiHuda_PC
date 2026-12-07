@@ -3,6 +3,10 @@ import {Planner, type LocalEvent} from './planner/Planner';
 import {Services} from './services/Services';
 import {Icon} from './ui/Icon';
 import {Landscape} from './ui/Landscape';
+import {DiagnosticsPanel} from './ui/DiagnosticsPanel';
+import {diagnostics} from './ui/diagnostics';
+import {clearQueryMemory} from './queryMemory';
+import {saveReport} from './bridge';
 import {AuthDialog, Dialog} from './ui/Dialog';
 import {clearAllProfiles, clearProfile, emptyProfile, readProfile, writeProfile, type Prefs, type Profile} from './ui/profile';
 import {useSession, type Session} from './ui/useSession';
@@ -64,6 +68,7 @@ function Settings({s, profile, onPrefs, onClear, blocked}: {s: Session; profile:
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="person"/><h2>学校账号</h2></div><div className="wh-setting-row"><div><strong>{signed ? s.auth.account : '尚未登录'}</strong><p>{signed ? '退出会清除会话，保留此账号的本机日程和偏好。' : '连接校园网或学校 VPN 后，使用学校账号登录。'}</p></div>{signed ? <button className="wh-btn wh-outline" disabled={s.busy} onClick={() => void s.end()}>退出登录</button> : <LoginButton s={s}/>}</div></section>
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="today"/><h2>首页偏好</h2><span className="wh-badge">{signed ? '仅当前账号' : '登录后可设置'}</span></div>{options.map(x => <label key={x.key} className="wh-setting-row wh-switch-row"><span><strong>{x.title}</strong><span className="wh-setting-note">{x.caption}</span></span><input aria-label={x.title} type="checkbox" role="switch" className="wh-switch" checked={profile.prefs[x.key]} disabled={!signed || blocked} onChange={e => onPrefs({...profile.prefs, [x.key]:e.target.checked})}/></label>)}</section>
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit} onClick={onClear}>清除本机记录</button></div></section>
+    <DiagnosticsPanel saveReport={saveReport}/>
     <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>
     <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。成绩和账单不写入本机记录；密码与验证码不保存。</p></div>
   </div>;
@@ -93,6 +98,7 @@ function Workspace({page, s, navigate}: {page: Page; s: Session; navigate: (p: P
     catch {setFeedback('本次更改未保存。请检查本机存储空间或访问权限后重试。');}
   }
   function clear() {
+    diagnostics.clear();clearQueryMemory(s.call);
     setConfirm(false);
     if (signed && !s.active()) return;
     try {

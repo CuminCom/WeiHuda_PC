@@ -1,4 +1,5 @@
-import {useEffect,useMemo,useState} from 'react';
+import {useEffect,useMemo,useRef,useState} from 'react';
+import {clearQueryMemory} from '../queryMemory';
 import {campusClock,kindName,localEntry,type Call,type Entry,type LocalEvent} from './model';
 import {Detail,Entries,EventForm,Panel} from './parts';
 import {Today} from './Today';
@@ -31,6 +32,10 @@ function AccountPlanner({page,call,prefs,localEvents,onEvents}:PlannerProps) {
   </div>;
 }
 export function Planner(props:PlannerProps) {
+  // The host normally supplies a fresh call per authenticated session. Also fence
+  // the cache when an embedding reuses its transport across an account switch.
+  const owner=useRef({account:props.account,call:props.call});
+  if(owner.current.account!==props.account || owner.current.call!==props.call){clearQueryMemory(owner.current.call);owner.current={account:props.account,call:props.call};}
   if(!props.account.trim()) return <div className="pl-root"><p className="pl-status" role="status">尚未登录，请先登录学校账号以查看课表和本机日程。</p></div>;
   return <AccountPlanner key={`${props.account}:${props.page}`} {...props}/>;
 }

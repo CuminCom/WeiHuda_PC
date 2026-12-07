@@ -1,4 +1,4 @@
-import {useEffect, useState, type FormEvent, type ReactNode} from 'react';
+import {useEffect, useRef, useState, type FormEvent, type ReactNode} from 'react';
 import {buildings} from './buildings';
 import type {Args, FormKind} from './catalog';
 import type {LoadTerm, QueryTerm} from './termDefaults';
@@ -6,11 +6,14 @@ import type {LoadTerm, QueryTerm} from './termDefaults';
 const today = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const days = ['一','二','三','四','五','六','日'];
 function Field({name,children}:{name:string;children:ReactNode}) {return <label className="sv-field"><span>{name}</span>{children}</label>;}
-export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTerm;kind:FormKind;busy:boolean;onChange:()=>void;onQuery:(a:Args)=>void}) {
+export function QueryForm({kind,busy,onChange,onQuery,onEnter,last,hasResult,loadTerm}:{last?:Args;hasResult:boolean;onEnter:(a:Args)=>void;loadTerm:LoadTerm;kind:FormKind;busy:boolean;onChange:()=>void;onQuery:(a:Args)=>void}) {
   const [stamp] = useState(today);
+  const saved=useRef(last).current;
+  const entered=useRef(false); const dirty=useRef(false);
+  const savedNum=(key:string)=>typeof saved?.[key]==='number'?String(saved[key]):undefined;
   const auto = kind==='term' || kind==='rooms';
   const [calendar,setCalendar] = useState<QueryTerm | null>(); // undefined = loading, null = unavailable
-  const [customYear,setXn] = useState<string>(), [customTerm,setXq] = useState<string>();
+  const [customYear,setXn] = useState<string|undefined>(savedNum('xn')), [customTerm,setXq] = useState<string|undefined>(savedNum('xq'));
   const xn=customYear ?? calendar?.xn ?? '', xq=customTerm ?? calendar?.xq ?? (auto?'':'1');
   useEffect(()=>{
     if(!auto) return;
@@ -18,43 +21,51 @@ export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTe
     loadTerm(stamp).then(t=>{if(live)setCalendar(t);},()=>{if(live)setCalendar(null);});
     return ()=>{live=false;};
   },[auto,stamp,loadTerm]);
-  const [when,setWhen] = useState(kind === 'day' ? stamp : stamp.slice(0,7));
-  const [range,setRange] = useState('Major'), [source,setSource] = useState('Total'), [display,setDisplay] = useState('Max');
-  const [limit,setLimit] = useState(false), [terms,setTerms] = useState<[number,number][]>([]);
-  const [building,setBuilding] = useState(''), [week,setWeek] = useState(''), [day,setDay] = useState('1'), [slots,setSlots] = useState<number[]>([]);
-  const [historySource,setHistorySource] = useState('iportal');
-  const [history,setHistory] = useState('Consumption'), [error,setError] = useState('');
-  function changed() {setError(''); onChange();}
+  const [when,setWhen] = useState(()=>savedNum('year') && savedNum('month') ? [savedNum('year'),savedNum('month')!.padStart(2,'0'),...(kind==='day' && savedNum('day')?[savedNum('day')!.padStart(2,'0')]:[])].join('-') : kind === 'day' ? stamp : stamp.slice(0,7));
+  const [range,setRange] = useState(String(saved?.range??'Major')), [source,setSource] = useState(String(saved?.data_source??'Total')), [display,setDisplay] = useState(String(saved?.display??'Max'));
+  const [limit,setLimit] = useState(Array.isArray(saved?.selection)&&saved.selection.length>0), [terms,setTerms] = useState<[number,number][]>(Array.isArray(saved?.selection)?saved.selection:[]);
+  const [building,setBuilding] = useState(String(saved?.building_id??'')), [week,setWeek] = useState(savedNum('week')??''), [day,setDay] = useState(savedNum('day')??'1'), [slots,setSlots] = useState<number[]>(Array.isArray(saved?.time)?saved.time:[]);
+  const [historySource,setHistorySource] = useState(String(saved?.source??'iportal'));
+  const [history,setHistory] = useState(String(saved?.history_type??'Consumption')), [error,setError] = useState('');
+  function changed() {dirty.current=true;setError('');onChange();}
   const validYear = /^\d{4}$/.test(xn) && +xn >= 1900 && +xn <= 9998;
   function addTerm() {
     if (!validYear) {setError('请填写四位学年起始年。');return;}
     changed(); if (!terms.some(t=>t[0]===+xn && t[1]===+xq)) setTerms([...terms,[+xn,+xq]]);
     setXn('');
   }
-  function submit(e: FormEvent) {
-    e.preventDefault(); if(busy) return;
+  function conditions():Args|string {
     const term = {xn:+xn,xq:+xq}; let args: Args = {};
-    if (['term','rooms','year'].includes(kind) && !validYear) {setError('请填写四位学年起始年。');return;}
-    if(auto && !['1','2','3'].includes(xq)){setError('请选择查询学期。');return;}
+    if (['term','rooms','year'].includes(kind) && !validYear) {return '请填写四位学年起始年。';}
+    if(auto && !['1','2','3'].includes(xq)){return '请选择查询学期。';}
     if(kind === 'term') args = term;
     if(kind === 'year') args = {xn:+xn};
     if(kind === 'rank') {
-      if(limit && xn && !validYear) {setError('请检查学年起始年。');return;}
+      if(limit && xn && !validYear) {return '请检查学年起始年。';}
       const selection = !limit ? [] : validYear && !terms.some(t=>t[0]===+xn && t[1]===+xq) ? [...terms,[+xn,+xq]] : terms;
-      if(limit && !selection.length) {setError('请至少选择一个学期。');return;}
+      if(limit && !selection.length) {return '请至少选择一个学期。';}
       args = {selection,range,data_source:source,display};
     }
     if(kind === 'rooms') {
-      if (!building || !Number.isInteger(+week) || +week<1 || +week>53 || !slots.length) {setError('请选择楼栋、有效周次和至少一个大节次。');return;}
+      if (!building || !Number.isInteger(+week) || +week<1 || +week>53 || !slots.length) {return '请选择楼栋、有效周次和至少一个大节次。';}
       args = {...term,building_id:building, week:+week, day:+day, time:[...slots].sort((a,b)=>a-b)};
     }
     if(['day','month','card'].includes(kind)) {
       const [year,month,d] = when.split('-').map(Number);
-      if(!year || !month || (kind==='day' && !d)) {setError('请选择有效的查询日期。');return;}
+      if(!year || !month || (kind==='day' && !d)) {return '请选择有效的查询日期。';}
       args = {year,month,...(kind==='day'?{day:d}:{}),...(kind==='card'?{history_type:history,source:historySource}:{})};
     }
-    setError('');onQuery(args);
+    return args;
   }
+  const initial=conditions();
+  const readyKey=typeof initial==='string'?'':JSON.stringify(initial);
+  const enter=useRef(onEnter); enter.current=onEnter;
+  useEffect(()=>{
+    if(!readyKey || entered.current || dirty.current)return;
+    let live=true;void Promise.resolve().then(()=>{if(live && !entered.current && !dirty.current){entered.current=true;enter.current(JSON.parse(readyKey));}});
+    return ()=>{live=false;};
+  },[readyKey]);
+  function submit(e:FormEvent){e.preventDefault(); if(busy)return; entered.current=true;const a=conditions(); if(typeof a==='string'){setError(a);return;}setError('');onQuery(a);}
   const withTerm = kind==='term' || kind==='rooms' || (kind==='rank' && limit);
   return <form className="sv-form" onSubmit={submit} onChange={changed} autoComplete="off">
     {kind==='rank' && <div className="sv-fields">
@@ -77,6 +88,6 @@ export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTe
       {kind==='card' && <Field name="流水类型"><select value={history} onChange={e=>setHistory(e.target.value)}><option value="Consumption">消费</option><option value="Recharge">充值</option></select></Field>}</div>}
     {auto && !calendar && <p className="sv-inline" role="status">{calendar===null ? '暂时无法读取学校校历，请手动选择学年和学期。' : '正在读取今日校历，也可手动选择学年和学期。'}</p>}
     {error && <p role="alert" className="sv-warn">{error}</p>}
-    <div className="sv-run"><button type="submit" className="sv-btn sv-primary" disabled={busy}>{busy?'正在查询…':'查询'}</button><span>仅读取学校数据，不保存查询结果。</span></div>
+    <div className="sv-run"><button type="submit" className="sv-btn sv-primary" disabled={busy}>{busy?'正在刷新…':hasResult?'手动刷新':'查询'}</button><span>条件齐全时进入页面自动刷新；修改条件后可手动查询。</span></div>
   </form>;
 }

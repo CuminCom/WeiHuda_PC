@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod reports;
 mod vault;
 mod queries;
 use hnu_query::cas::{login::{AccountIssue,CasToken},tfa::{SMSResult,TFAToken,VerifyResult}};
@@ -83,4 +84,4 @@ fn open_reference(url:String)->Result<(),String>{
 #[cfg(test)] mod auth_tests {use super::*;
 #[test] fn restored_ticket_must_target_the_portal(){assert!(valid_restored_ticket("https://pt.hnu.edu.cn/?ticket=synthetic"));assert!(!valid_restored_ticket("https://cas.hnu.edu.cn/cas/login"));assert!(!valid_restored_ticket("https://pt.hnu.edu.cn.example.org/?ticket=x"));assert!(!valid_restored_ticket("https://pt.hnu.edu.cn/"));}
 }
-fn main(){tauri::Builder::default().setup(|app|{app.manage(AppState{session:Mutex::new(Session::default()),vault:Vault(app.path().app_local_data_dir()?)});Ok(())}).invoke_handler(tauri::generate_handler![auth_status,login,verify,logout,query,open_reference]).run(tauri::generate_context!()).expect("无法启动校园桌面");}
+fn main(){tauri::Builder::default().setup(|app|{app.manage(AppState{session:Mutex::new(Session::default()),vault:Vault(app.path().app_local_data_dir()?)});Ok(())}).invoke_handler(tauri::generate_handler![auth_status,login,verify,logout,query,open_reference,reports::save_diagnostics]).run(tauri::generate_context!()).expect("无法启动校园桌面");}

@@ -10,7 +10,7 @@ const lifeSteps: Record<string,string> = {
   'net-sso':'校园网登录：获取学校统一认证票据','net-validate':'校园网登录：等待流量平台确认票据',
   'portal-login':'登录学校门户', 'card-balance':'查询校园卡余额', 'card-history':'查询校园卡流水',
   'mail-count':'从学校门户读取未读邮件数', 'dorm-login':'登录学工系统', 'dorm-record':'读取宿舍登记信息',
-  'dorm-power':'查询宿舍电量', 'net-login':'登录校园网服务', 'net-usage':'查询本月网络用量',
+  'dorm-power':'查询宿舍电量','dorm-power-http':'单次 HTTP 电量查询', 'net-login':'登录校园网服务', 'net-usage':'查询本月网络用量',
   'net-orders':'查询校园网账单', 'net-month':'查询按月用量明细', 'net-day':'查询按日用量明细',
   'net-overdue':'查询校园网欠费', 'net-lock':'查询网络账户锁定状态',
 };
@@ -31,6 +31,7 @@ function lifeIssue(raw:string): Issue {
   const parts=raw.split(':',4);
   const [prefix,stage,cause]=parts;
   if (parts.length!==3 || prefix!=='life' || !Object.hasOwn(lifeSteps,stage)) return unknownIssue;
+  if(stage==='dorm-power-http' && cause==='too-large')return {title:'电量响应过大',help:'已停止读取明文响应，请使用学校官方入口。',diagnostic:{code:'life:dorm-power-http:too-large',step:lifeSteps[stage]}};
   if(stage==='dorm-power'){
     const transfer:Record<string,string>={request:'电量平台的请求未能完成，尚无可展示的结果。',body:'读取电量平台的响应正文时失败。',decode:'电量平台的响应未能成功解码。'};
     if(Object.hasOwn(transfer,cause)) return {title:transfer[cause],help:'本次没有读到电量。可从学校企业微信「工作台 → 岳麓生活清缴通 → 购电」查看剩余电量，不必付款。',diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};

@@ -23,7 +23,8 @@ function queryData(op: string, args: Args, owner: string) {
       {...common, course_id:'F-003', course_name:'离线甲 · 明日课', schedule:[{week:15, day:2, time:[3,4], place:'测试楼 103'}]},
     ] : [];
     case 'get_class_table_extra': return autumn && owner === A ? [{...common,course_id:'X-000',course_name:'离线自主研读'}] : [];
-    case 'get_exam_schedule': case 'net_orders': return [];
+    case 'grades':case 'exams':case 'get_exam_schedule':case 'net_orders':return [];
+    case 'card_balance':return {id:'test',balance:0,source:'pt'};case 'net_portal_usage':return {value:'0',unit:'GB'};case 'email_portal_unread':return null;
     case 'get_lab_schedule': throw RESTRICTED; // restricted at the real adapter; do not invent accessible lab records
     default: throw new Error(`Missing query fixture: ${op}`);
   }
@@ -31,6 +32,7 @@ function queryData(op: string, args: Args, owner: string) {
 class Desktop {
   owner = ''; pending = ''; requireSMS = false;
   seen: {cmd: string; op?: string; args?: Args; owner: string; remember?: boolean}[] = [];
+  savedReport='';
   hooks = new Map<string, Hook>();
   unexpected: string[] = [];
   constructor(readonly page: Page) {}
@@ -39,6 +41,7 @@ class Desktop {
     this.seen.push({cmd, owner:this.owner, ...(cmd === 'query' && {op,args}), ...(cmd === 'login' && {remember:data.remember === true})});
     const auth = {state:'authenticated',account:this.owner};
     switch (cmd) {
+      case 'save_diagnostics':this.savedReport=String(data.text);return true;
       case 'auth_status': return this.owner ? auth : {state:'guest',account:''};
       case 'login': {
         if (![A,B].includes(String(data.account)) || data.password !== PASSWORD) throw '学号或密码不正确。';
@@ -248,7 +251,7 @@ test('independent source failure, retry and unconfirmed versus empty week', asyn
   await expect(exams).toContainText('未来七天没有已排定的考试'); await expect(exams.getByRole('button',{name:'重试考试'})).toHaveCount(0);
   d.hooks.set('get_class_table',()=>null); await go(p,'周课表'); const grid = p.getByRole('region',{name:/七天课表/});
   await expect(p.getByRole('status').filter({hasText:'本科课表'})).toContainText('格式');
-  await expect(grid.getByText('课表未确认',{exact:true})).toHaveCount(7); await expect(grid).not.toContainText('无已排课程');
+  await expect(grid.getByRole('button',{name:new RegExp(LONG)})).toBeVisible(); await expect(p.getByRole('status').filter({hasText:'本科课表'})).toContainText('上次成功'); await expect(grid).not.toContainText('无已排课程');
   d.hooks.set('get_class_table',()=>[]); await p.getByRole('button',{name:'重试本科课表'}).click();
   await expect(grid.getByText('无已排课程',{exact:true})).toHaveCount(7);
 });
@@ -258,7 +261,7 @@ async function openGrades(p:Page,d:Desktop) {
   d.hooks.set('grades',()=>[{...grade,course_name:'离线成绩甲'},{...grade,course_id:'E-02',course_name:'离线成绩乙',jx0404id:null}]);
   d.hooks.set('grade_detail',()=>[{name:'期末分项',score:'88',percentage:'100%'}]);
   await d.open(A); await go(p,'学业中心'); await p.getByLabel('学年起始年',{exact:true}).fill('2026');
-  await p.getByRole('button',{name:'查询',exact:true}).click();
+  await p.getByRole('button',{name:/^(查询|手动刷新)$/}).click();
   return p.getByRole('table',{name:'课程成绩'});
 }
 test('keyboard focus returns to grade row after Escape', async ({page:p,desktop:d}, info) => {
@@ -285,12 +288,12 @@ test('academic results filter, detail drawer and component scores', async ({page
 
 test('empty bill, upstream and service errors, global session expiry', async ({page:p,desktop:d}, info) => {
   await d.open(A); await go(p,'校园生活'); await p.getByRole('button',{name:'校园网',exact:true}).click();
-  await p.getByRole('button',{name:'网络账单',exact:true}).click(); await p.getByRole('button',{name:'查询',exact:true}).click();
+  await p.getByRole('button',{name:'网络账单',exact:true}).click();
   const results = p.getByRole('region',{name:'网络账单查询结果'}); await expect(results).toContainText('0 条记录');
   await expect(results.getByText('暂无记录',{exact:true})).toBeVisible(); await expect(p.getByRole('alert')).toHaveCount(0);
   await results.evaluate(e=>e.scrollIntoView({block:'center'})); await capture(p,info,'empty-bill');
   d.hooks.set('net_orders',()=>{throw 'upstream-unavailable: 学校服务暂不可用或返回的数据无法解析，请稍后重试。';});
-  await p.getByRole('button',{name:'查询',exact:true}).click(); await expect(p.getByRole('alert')).toContainText('上游服务暂不可用'); await expect(results).toHaveCount(0);
+  await p.getByRole('button',{name:'手动刷新',exact:true}).click(); await expect(p.getByRole('alert')).toContainText('上游服务暂不可用'); await expect(results).toContainText('0 条记录');await expect(p.getByText(/刷新失败，保留上次成功结果/)).toBeVisible();
   d.hooks.set('net_orders',()=>{throw 'service-expired: 本项服务的票据已失效，请单独重试此项查询。';});
   await p.getByRole('button',{name:'重试本次查询'}).click(); await expect(p.getByRole('alert')).toContainText('本项服务会话已失效'); await expect(account(p,A)).toBeVisible();
   d.hooks.set('net_orders',()=>{throw EXPIRED;}); await p.getByRole('button',{name:'重试本次查询'}).click();
@@ -299,7 +302,7 @@ test('empty bill, upstream and service errors, global session expiry', async ({p
   expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(1);
 });
 
-test('academic query dates: summer defaults on all three forms, no automatic business query',async({page:p,desktop:d})=>{
+test('academic query dates: automatic academic lookups wait until their required options are ready',async({page:p,desktop:d})=>{
   await d.open(A); await go(p,'设置');
   // 16:05 UTC on the preceding day is already August 3 in Changsha.
   await p.clock.setFixedTime(new Date('2027-08-02T16:05:00Z'));
@@ -309,9 +312,9 @@ test('academic query dates: summer defaults on all three forms, no automatic bus
   const year=p.getByLabel('学年起始年',{exact:true}), term=p.getByRole('combobox',{name:'学期',exact:true}), button=(s:string)=>p.getByRole('button',{name:s,exact:true});
   for(const op of ['grades','exams','empty_classrooms']){
     if(op==='exams')await button('考试与教室').click(); if(op==='empty_classrooms')await button('空教室').click();
-    await expect(year).toHaveValue('2026');await expect(term).toHaveValue('3');expect(d.seen.slice(start).some(x=>x.op===op)).toBe(false);
+    await expect(year).toHaveValue('2026');await expect(term).toHaveValue('3');if(op==='empty_classrooms')expect(d.seen.slice(start).some(x=>x.op===op)).toBe(false);
     if(op==='empty_classrooms'){await p.getByLabel('教学楼').selectOption('106');await p.getByLabel('教学周').fill('2');await p.getByLabel('1–2 节',{exact:true}).check();}
-    await button('查询').click(); await expect.poll(()=>d.seen.findLast(x=>x.op===op)?.args).toMatchObject({xn:2026,xq:3});
+    if(op==='empty_classrooms')await button('查询').click(); await expect.poll(()=>d.seen.findLast(x=>x.op===op)?.args).toMatchObject({xn:2026,xq:3});
   }
   expect(d.seen.slice(start).filter(x=>x.op==='get_term_info').map(x=>x.args)).toEqual([{date:'2027-08-03'}]);
 });
@@ -320,7 +323,7 @@ test('academic query dates: offline manual fallback and a late calendar response
   await d.open(A); await go(p,'设置'); d.hooks.set('get_term_info',()=>{throw 'network: 校园网不可达';});d.hooks.set('grades',()=>[]);
   await go(p,'学业中心'); const year=p.getByLabel('学年起始年',{exact:true}),term=p.getByRole('combobox',{name:'学期',exact:true});
   await expect(p.getByText('暂时无法读取学校校历，请手动选择学年和学期。')).toBeVisible();await expect(year).toHaveValue('');await expect(term).toHaveValue('');
-  await year.fill('2024');await term.selectOption('2');await p.getByRole('button',{name:'查询',exact:true}).click();await expect.poll(()=>d.seen.findLast(x=>x.op==='grades')?.args).toEqual({xn:2024,xq:2});
+  await year.fill('2024');await term.selectOption('2');await p.getByRole('button',{name:/^(查询|手动刷新)$/}).click();await expect.poll(()=>d.seen.findLast(x=>x.op==='grades')?.args).toEqual({xn:2024,xq:2});
   const request=Promise.withResolvers<unknown>(); d.hooks.set('get_term_info',()=>request.promise);
   await p.getByRole('button',{name:'考试与教室',exact:true}).click();await expect(p.getByText('正在读取今日校历，也可手动选择学年和学期。')).toBeVisible();await term.selectOption('3');
   request.resolve({year:'2026-2027',term:'WinterVacation',week:0,start_date:`${DATE}T00:00:00`,end_date:`${DATE}T23:59:59`});
@@ -330,8 +333,23 @@ test('academic query dates: offline manual fallback and a late calendar response
 
 test('campus usage and unread count reuse the signed-in desktop session without opening a browser',async({page:p,desktop:d})=>{
   d.hooks.set('net_portal_usage',()=>({value:'8.50',unit:'GB'}));d.hooks.set('email_portal_unread',()=>0);
-  await d.open(A);await go(p,'校园生活');const button=(name:string)=>p.getByRole('button',{name,exact:true});const mark=d.seen.length;
-  await button('校园网').click();await expect(p.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await button('查询').click();await expect(p.getByText('8.50 GB',{exact:true})).toBeVisible();
-  await button('校园邮箱').click();await button('查询').click();await expect(p.getByText('0 封',{exact:true})).toBeVisible();await expect(account(p,A)).toBeVisible();
+  await d.open(A);await go(p,'校园生活');await expect(p.getByRole('region',{name:'校园卡余额查询结果'})).toBeVisible();const button=(name:string)=>p.getByRole('button',{name,exact:true});const mark=d.seen.length;
+  await button('校园网').click();await expect(p.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await expect(p.getByText('8.50 GB',{exact:true})).toBeVisible();
+  await button('校园邮箱').click();await expect(p.getByText('0 封',{exact:true})).toBeVisible();await expect(account(p,A)).toBeVisible();
   expect(d.seen.slice(mark).filter(x=>x.cmd==='query').map(x=>x.op)).toEqual(['net_portal_usage','email_portal_unread']);expect(d.seen.slice(mark).map(x=>x.cmd)).not.toContain('login');expect(p.context().pages()).toHaveLength(1);
+});
+
+test('visit refresh preserves the last reading, manual retry updates it, logs are shareable only on demand',async({page:p,desktop:d})=>{
+  const button=(name:string)=>p.getByRole('button',{name,exact:true}); const wait=Promise.withResolvers<unknown>();let reads=0;
+  d.hooks.set('net_portal_usage',()=>++reads===1?{value:'12.345',unit:'GB'}:reads===2?wait.promise:{value:'17.25',unit:'GB'});
+  await d.open(A);await go(p,'校园生活');await button('校园网').click();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();expect(reads).toBe(1);
+  await go(p,'设置');await go(p,'校园生活');await button('校园网').click();await expect(p.getByText(/刷新中，显示上次成功结果/)).toBeVisible();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();expect(reads).toBe(2);
+  wait.reject('life:summary-network:connect');await expect(p.getByText(/刷新失败，保留上次成功结果/)).toBeVisible();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();await button('手动刷新').click();await expect(p.getByText('17.25 GB',{exact:true})).toBeVisible();expect(reads).toBe(3);
+  await go(p,'设置');const log=p.getByRole('region',{name:'脱敏诊断日志'}), preview=log.getByRole('textbox');const report=await preview.inputValue();expect(report).toContain('summary-network');expect(report).not.toContain(A);expect(report).not.toContain('17.25');expect(report).not.toContain('12.345');expect(d.savedReport).toBe('');await log.getByRole('button',{name:'另存为 .txt'}).click();await expect(log.getByRole('status')).toContainText('已保存');expect(d.savedReport).toBe(report);
+  await signOut(p);await expect(p.getByRole('textbox',{name:/导出文本预览/})).not.toHaveValue(/summary-network/);
+});
+test('plaintext dorm read never runs on entry, retry or revisit; requires fresh informed click',async({page:p,desktop:d})=>{
+  const b=(name:string)=>p.getByRole('button',{name,exact:true});d.hooks.set('electricity',()=>{throw 'life:dorm-power:request'});d.hooks.set('electricity_http_once',()=> '42.5度');
+  await d.open(A);await go(p,'校园生活');await b('宿舍水电').click();await expect(p.getByRole('alert')).toContainText('dorm-power');const count=()=>d.seen.filter(x=>x.op==='electricity_http_once').length;
+  expect(count()).toBe(0);await p.getByText('备用方式：单次 HTTP 电量查询',{exact:true}).click();await expect(p.getByText(/明文 HTTP 发送本人的园区/)).toBeVisible();expect(count()).toBe(0);await b('我接受上述风险，仅本次用 HTTP 查询').click();await expect(p.getByText(/HTTP 兼容结果.*42.5度/)).toBeVisible();expect(count()).toBe(1);expect(d.seen.find(x=>x.op==='electricity_http_once')?.args).toEqual({confirmed:true});await b('重试本次查询').click();await expect(p.getByRole('alert')).toContainText('dorm-power');expect(count()).toBe(1);await b('校园卡').click();await b('宿舍水电').click();await expect(p.getByRole('alert')).toContainText('dorm-power');expect(count()).toBe(1);
 });

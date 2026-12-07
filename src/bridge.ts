@@ -9,3 +9,5 @@ export const login=(account:string,password:string,remember:boolean)=>native<Aut
 export const verify=(code:string)=>native<Auth>('verify',{code});
 export const logout=()=>native<void>('logout');
 export const call=(op:string,args:Record<string,unknown>={})=>native<unknown>('query',{op,args});
+
+export const saveReport=(text:string)=>native<boolean>('save_diagnostics',{text});
