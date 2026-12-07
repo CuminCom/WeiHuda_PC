@@ -11,7 +11,7 @@ try {
  foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs'){
   Get-ChildItem -LiteralPath "$root/$dir" -Recurse -File | Where-Object {$_.Extension -in '.md','.ts','.tsx','.js','.jsx','.mjs','.json','.rs','.css','.ps1','.patch','.ico','.svg','.png' -and $_.FullName -notmatch '[\\/](\.browser-tmp|test-results|node_modules)[\\/]'} | ForEach-Object {AddSource $_.FullName}
  }
- foreach($name in 'Cargo.toml','Cargo.lock','LICENSE','build.rs','README.md','macros/Cargo.toml','docs/hdjw/time.md'){AddSource "$up/$name"}
+ foreach($name in 'Cargo.toml','Cargo.lock','LICENSE','build.rs','README.md','macros/Cargo.toml','docs/hdjw/time.md','docs/hdjw/building.md'){AddSource "$up/$name"}
  Get-ChildItem "$up/src","$up/macros/src" -Recurse -File -Filter '*.rs' | Where-Object {$_.FullName -notmatch '[\\/]test_data[\\/]'} | ForEach-Object {AddSource $_.FullName}
  $zip.CreateEntry("vendor/hnu_query/.desktop-source-$rev")|Out-Null
 }finally{$zip.Dispose();$fs.Dispose()}
