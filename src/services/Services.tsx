@@ -1,7 +1,8 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {catalog, groups, query, viewTitle, type Args, type Call, type Page, type Op, type View} from './catalog';
 import {present, type Result, type Row} from './presentation';
-import {problem} from './errors';
+import {queryProblem} from './errors';
+import {version} from '../../package.json';
 import {termLoader, type LoadTerm} from './termDefaults';
 import {QueryForm} from './QueryForm';
 import {Results, type Action} from './Results';
@@ -10,8 +11,9 @@ import './services.css';
 
 export type ServicesProps = {page:Page;call:Call};
 type Step = {op:Op;args:Args;context:string};
-type Frame = Step & ({state:'busy'} | {state:'done';data:Result} | {state:'error';issue:ReturnType<typeof problem>});
-function ServiceQuery({root,call,loadTerm}:{root:Op;call:Call;loadTerm:LoadTerm}) {
+type Frame = Step & ({state:'busy'} | {state:'done';data:Result} | {state:'error';issue:ReturnType<typeof queryProblem>});
+function pageContext(op:Op){return groups.life.some(g=>g.views.includes(op));}
+function ServiceQuery({root,call,loadTerm,show}:{root:Op;call:Call;loadTerm:LoadTerm;show:(v:View)=>void}) {
   const [frames,setFrames] = useState<Frame[]>([]), seq=useRef(0);
   const current=frames.at(-1), op=current?.op ?? root, meta=catalog[op];
   const titleRef=useRef<HTMLHeadingElement>(null);
@@ -23,7 +25,7 @@ function ServiceQuery({root,call,loadTerm}:{root:Op;call:Call;loadTerm:LoadTerm}
     const id=++seq.current;setFrames([...parents,{...step,state:'busy'}]);
     try {const raw=await query(call,step.op,step.args); if(id!==seq.current) return;
       setFrames([...parents,{...step,state:'done',data:present(step.op,raw)}]);
-    } catch(e) {if(id===seq.current) setFrames([...parents,{...step,state:'error',issue:problem(e)}]);}
+    } catch(e) {if(id===seq.current) setFrames([...parents,{...step,state:'error',issue:queryProblem(step.op,step.args.source,e)}]);}
   }
   function actionFor(row:Row): Action|undefined {
     const id=(k:string)=>typeof row[k]==='string' && (row[k] as string).trim() ? row[k] as string : undefined;
@@ -42,8 +44,9 @@ function ServiceQuery({root,call,loadTerm}:{root:Op;call:Call;loadTerm:LoadTerm}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
       {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}
       <p>{current.issue.help}</p>
+      {pageContext(op) && <p>客户端 {version} · {meta.title}{op==='card_history' ? ` · ${current.args.source==='pt'?'校园门户（PT）':'学校个人门户（iPortal）'}` : ''}</p>}
       {op==='electricity' && <p>可对照<a href="https://hqfw.hnu.edu.cn/info/1010/1129.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校后勤用电指南</a>中的官方入口，无需购电。</p>}
-      {op.startsWith('net_') && <p>可在同一台电脑打开<a href="https://its.hnu.edu.cn/fwzn/xsfwlink/xywyw.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校校园网业务指南</a>，按说明从个人门户进入校园网业务核对。</p>}
+      {op.startsWith('net_') && op!=='net_portal_usage' && <p>独立流量平台不可用时，仍可在微湖大内查询门户提供的总量。<button type="button" className="sv-link" onClick={()=>show('net_portal_usage')}>查看门户已用流量</button></p>}
       {current.issue.diagnostic && <p>可回报代码：<code>{current.issue.diagnostic.code}</code></p>}
       {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
     {current?.state==='done' && <Results key={seq.current} op={op} data={current.data} actionFor={actionFor}/>}
@@ -56,7 +59,7 @@ function ServicePage({page,call}:ServicesProps) {
   return <section className="sv-root" aria-label={page==='academic'?'学业查询服务':'校园生活服务'}>
     <nav className="sv-groups" aria-label="服务分类">{items.map((g,i)=><button type="button" key={g.name} aria-pressed={g===active} onClick={()=>{if(g!==active)setView(g.views[0]);}}><span aria-hidden="true">0{i+1}</span>{g.name}</button>)}</nav>
     <nav className="sv-views" aria-label={`${active.name}查询项目`}>{active.views.map(v=><button type="button" key={v} aria-pressed={view===v} onClick={()=>setView(v)}>{viewTitle(v)}</button>)}</nav>
-    {view==='standards' ? <Standards/> : <ServiceQuery key={view} root={view} call={call} loadTerm={loadTerm}/>}
+    {view==='standards' ? <Standards/> : <ServiceQuery key={view} root={view} call={call} loadTerm={loadTerm} show={setView}/>}
   </section>;
 }
 /** Caller must unmount or change the component key on logout/account switch. No data leaves component state. */

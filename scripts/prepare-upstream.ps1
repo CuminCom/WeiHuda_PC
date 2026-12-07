@@ -2,7 +2,7 @@
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/..").Path
 $dir="$root/vendor/hnu_query"; $rev='7892da98ff37d57d941e0f47ad3ea0c97e6873b0'
-if(Test-Path "$dir/.desktop-source-$rev-life3"){Write-Host 'Using included desktop query source.';return}
+if(Test-Path "$dir/.desktop-source-$rev-life5"){Write-Host 'Using included desktop query source.';return}
 if(!(Test-Path "$dir/.git")){
  if(Test-Path $dir){throw 'Existing unrecognized vendor directory. Inspect it before continuing.'}
  git -c core.autocrlf=false clone --no-checkout https://github.com/qnxg/hnu_query.git $dir; if($LASTEXITCODE){throw 'Cannot download upstream'}
@@ -11,7 +11,7 @@ if(!(Test-Path "$dir/.git")){
 $commit=git -C $dir rev-parse HEAD; if($LASTEXITCODE -or $commit -ne $rev){throw 'Unexpected upstream version'}
 # Start after the most recent recognizable patch (later patches can overlap earlier
 # ones). Never reset an existing checkout, and check each forward application first.
-$patches=@("$root/scripts/hnu-query-desktop.patch","$root/scripts/hnu-query-life.patch","$root/scripts/hnu-query-field.patch")
+$patches=@("$root/scripts/hnu-query-desktop.patch","$root/scripts/hnu-query-life.patch","$root/scripts/hnu-query-field.patch","$root/scripts/hnu-query-statement.patch","$root/scripts/hnu-query-summary.patch")
 $start=0
 for($i=$patches.Count-1;$i -ge 0;$i--){
  git -C $dir apply --reverse --check $patches[$i] 2>$null

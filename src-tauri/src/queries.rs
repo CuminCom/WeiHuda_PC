@@ -36,6 +36,8 @@
 //! `no-record`, `unknown-op` never trigger logout. Missing CAS = caller's
 //! not-logged-in state, not an empty response. Disable upstream `tracing` in releases.
 
+#[path = "card_history.rs"]
+mod card_history;
 use chrono::{NaiveDate, NaiveDateTime};
 use hnu_query::{ca, cas::login::CasToken, gym, hdjw, iportal, netflow, pt, wxpay, xgxt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -105,7 +107,7 @@ async fn life_step<T,E:QueryIssue>(stage:&'static str, work:impl Future<Output=R
 async fn life_read<T:Serialize,E:QueryIssue>(stage:&'static str, work:impl Future<Output=Result<T,hnu_query::Error<E>>>)->Result<Value,String>{
     serde_json::to_value(life_step(stage,work).await?).map_err(|_|format!("life:{stage}:format"))
 }
-pub fn has_life_timeouts(op:&str)->bool{matches!(op,"card_balance"|"card_history"|"email_unread"|"electricity"|"net_usage"|"net_orders"|"net_overdue"|"net_lock"|"net_month_detail"|"net_day_detail")}
+pub fn has_life_timeouts(op:&str)->bool{matches!(op,"net_portal_usage"|"email_portal_unread"|"card_balance"|"card_history"|"email_unread"|"electricity"|"net_usage"|"net_orders"|"net_overdue"|"net_lock"|"net_month_detail"|"net_day_detail")}
 
 async fn net_login(cas:&CasToken)->Result<netflow::login::NetflowToken,String>{
     use netflow::login::NetflowToken;
@@ -154,7 +156,11 @@ fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Day { year: u16, month: u8, day: u8 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct History {
     year: u16, month: u8, history_type: pt::card::CardHistoryType,
+    #[serde(default)] source: HistorySource,
 }
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all="lowercase")]
+enum HistorySource { #[default] Iportal, Pt }
 fn check(ok: bool) -> Result<(), String> { if ok { Ok(()) } else { Err(ARGS.into()) } }
 fn valid_year(y: u16) -> bool { (1000..=9998).contains(&y) } // upstream formats xn+1
 fn term(xn: u16, xq: u8) -> bool { valid_year(xn) && (1..=3).contains(&xq) }
@@ -253,6 +259,17 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
             output(gym::get_appointment(&token).await)
         }
         "card_balance" => { read::<Empty>(args)?; current_balance(session.ok_or(NOT_LOGGED)?).await }
+        "net_portal_usage" | "email_portal_unread" => {
+            read::<Empty>(args)?;
+            let token=life_step("summary-login",iportal::login::IPortalToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            if op=="net_portal_usage" {
+                // No netflow token or ll.hnu.edu.cn request. Never derive billing/account data here.
+                let item=life_step("summary-network",iportal::personal::get_network_usage(&token)).await?;
+                Ok(item.map(|s|json!({"value":s.value,"unit":s.unit})).unwrap_or(Value::Null))
+            }else{
+                life_read("summary-mail",iportal::personal::get_mail_unread(&token)).await
+            }
+        }
         "email_unread" => {
             read::<Empty>(args)?;
             let token=life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
@@ -261,8 +278,12 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
         "card_history" => {
             let a: History = read(args)?;
             check(date(a.year, a.month, 1))?;
+            if a.source==HistorySource::Iportal {
+                return card_history::history(session.ok_or(NOT_LOGGED)?,a.year,a.month,a.history_type).await;
+            }
             let token = life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
-            life_read("card-history",pt::get_card_history(&token, a.year, a.month, a.history_type)).await
+            let mut rows=life_read("card-history",pt::get_card_history(&token, a.year, a.month, a.history_type)).await?;
+            rows["source"]=json!("pt"); Ok(rows)
         }
         "electricity" => {
             read::<Empty>(args)?;
@@ -334,7 +355,7 @@ mod tests {
             ("empty_classrooms", json!({"xn":2026,"xq":2,"building_id":"106","week":0,"day":7,"time":[1,5]})),
             ("gym_grade",json!({"xn":2026})), ("gym_appointments",json!({})),
             ("card_balance",json!({})), ("electricity",json!({})), ("email_unread",json!({})),
-            ("net_usage",json!({})), ("net_orders",json!({})), ("net_overdue",json!({})), ("net_lock",json!({})),
+            ("net_portal_usage",json!({})), ("email_portal_unread",json!({})), ("net_usage",json!({})), ("net_orders",json!({})), ("net_overdue",json!({})), ("net_lock",json!({})),
             ("card_history",json!({"year":2024,"month":2,"history_type":"Recharge"})),
             ("net_month_detail",json!({"year":2024,"month":2})),
             ("net_day_detail",json!({"year":2024,"month":2,"day":29})),

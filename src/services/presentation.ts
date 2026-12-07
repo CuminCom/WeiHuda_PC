@@ -1,7 +1,7 @@
 import {catalog, type Op} from './catalog.ts';
 
 export type Row = Record<string, unknown>;
-export type Result = {rows: Row[]; summary?: Row; summaryOnly?: boolean; balanceSource?: string; empty?: string};
+export type Result = {rows: Row[]; summary?: Row; summaryOnly?: boolean; balanceSource?: string; historySource?: string; empty?: string};
 export const isRow = (v: unknown): v is Row => typeof v === 'object' && v !== null && !Array.isArray(v);
 export class ResultFormatError extends Error {}
 function bad(): never {throw new ResultFormatError('学校返回的数据格式与此版本不符。');}
@@ -36,12 +36,25 @@ export function present(op: Op, raw: unknown): Result {
     const isCard = op === 'card_history';
     const keys = isCard ? ['total','count'] : ['total','download','upload'];
     const r = object(raw, 'items', ...keys);
-    return {summary:pick(r, keys), rows:list(r.items, ...(isCard ? ['name','date_time','amount'] : ['app','total']))};
+    if(isCard && r.source!==undefined && r.source!=='iportal' && r.source!=='pt')return bad();
+    const historySource=r.source==='iportal'?'学校个人门户（iPortal）':r.source==='pt'?'校园门户（PT）':undefined;
+    return {summary:pick(r,keys),rows:list(r.items,...(isCard ? ['name','date_time','amount'] : ['app','total'])),...(isCard && historySource ? {historySource} : {})};
   }
   if (op === 'card_balance') {
     const r=object(raw,'balance','id','source');
     if (typeof r.balance!=='number' || !Number.isFinite(r.balance) || !(typeof r.id==='string' && r.id.trim() || typeof r.id==='number' && Number.isSafeInteger(r.id)) || (r.source!=='pt' && r.source!=='iportal')) return bad();
     return {summary:pick(r,['balance','id']),rows:[],summaryOnly:true,balanceSource:r.source==='iportal'?'学校个人门户（iPortal）':'校园门户（PT）'};
+  }
+  if(op==='net_portal_usage'){
+    if(raw===null)return {rows:[],summaryOnly:true,empty:'个人门户没有向当前账号提供流量数据；这不是 0 流量。'};
+    const r=object(raw,'value','unit');
+    if(typeof r.value!=='string' || r.value.trim()!==r.value || !/^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(r.value) || !Number.isFinite(Number(r.value)) || typeof r.unit!=='string' || !['B','K','KB','M','MB','G','GB'].includes(r.unit))return bad();
+    return {rows:[],summaryOnly:true,summary:{total_usage:`${r.value} ${r.unit}`}};
+  }
+  if(op==='email_portal_unread'){
+    if(raw===null)return {rows:[],summaryOnly:true,empty:'个人门户未向当前账号提供未读数量，无法判断是否有未读邮件。'};
+    if(typeof raw!=='number' || !Number.isSafeInteger(raw) || raw<0 || raw>0xffffffff)return bad();
+    return {rows:[],summaryOnly:true,summary:{value:raw}};
   }
   if (op === 'net_usage') {
     const r = object(raw,...catalog[op].columns);
@@ -62,7 +75,7 @@ const labels: Record<string,string> = {
 };
 const special: Partial<Record<Op, Record<string,string>>> = {
   grades:{score:'总成绩'},grade_detail:{name:'成绩组成',score:'分数'}, lab_schedule:{name:'实验项目'}, lab_courses:{name:'课程名称'},card_balance:{id:'校园卡账号'}, card_history:{total:'交易合计', id:'交易编号', name:'交易名称',date_time:'交易时间'},
-  net_orders:{time:'账期'},net_lock:{value:'账户状态'},net_overdue:{value:'欠费金额'},electricity:{value:'宿舍电量 / 余额'},email_unread:{value:'未读邮件数'},
+  net_orders:{time:'账期'},net_lock:{value:'账户状态'},net_overdue:{value:'欠费金额'},electricity:{value:'宿舍电量 / 余额'},email_unread:{value:'未读邮件数'},email_portal_unread:{value:'门户报告的未读数'},net_portal_usage:{total_usage:'门户报告的已用流量'},
 };
 export function label(op: Op, key: string): string {
   if (op === 'gym_grade' && key.endsWith('_detail')) return `${label(op, key.slice(0,-7))}说明`;
@@ -83,7 +96,7 @@ export function text(op: Op, k: string, v: unknown): string {
   if (op === 'gym_grade' && k === 'color') return v === 'Red' ? '红色' : v === 'Green' ? '绿色' : String(v);
   if (typeof v === 'number') {
     if ((op === 'card_history' && ['amount','total','now_balance'].includes(k)) || (op === 'card_balance' && k === 'balance') || op === 'net_overdue' || k === 'should_pay') return money.format(v);
-    if (op === 'email_unread') return `${v} 封`;
+    if (op === 'email_unread' || op === 'email_portal_unread') return `${v} 封`;
     if (k.includes('percentage')) return pct.format(v);
     if (op === 'net_day_detail' || op === 'net_month_detail') return `${fmt.format(v)} KB`;
     if ((op === 'net_orders' && k === 'over_usage') || (op === 'net_usage' && k.includes('package'))) return `${fmt.format(v)} GB`;

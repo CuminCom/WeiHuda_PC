@@ -327,3 +327,11 @@ test('academic query dates: offline manual fallback and a late calendar response
   await expect(year).toHaveValue('2026');await expect(term).toHaveValue('3');
   await p.getByRole('button',{name:'空教室',exact:true}).click();await expect(term).toHaveValue('1');await expect(year).toHaveValue('2026');
 });
+
+test('campus usage and unread count reuse the signed-in desktop session without opening a browser',async({page:p,desktop:d})=>{
+  d.hooks.set('net_portal_usage',()=>({value:'8.50',unit:'GB'}));d.hooks.set('email_portal_unread',()=>0);
+  await d.open(A);await go(p,'校园生活');const button=(name:string)=>p.getByRole('button',{name,exact:true});const mark=d.seen.length;
+  await button('校园网').click();await expect(p.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await button('查询').click();await expect(p.getByText('8.50 GB',{exact:true})).toBeVisible();
+  await button('校园邮箱').click();await button('查询').click();await expect(p.getByText('0 封',{exact:true})).toBeVisible();await expect(account(p,A)).toBeVisible();
+  expect(d.seen.slice(mark).filter(x=>x.cmd==='query').map(x=>x.op)).toEqual(['net_portal_usage','email_portal_unread']);expect(d.seen.slice(mark).map(x=>x.cmd)).not.toContain('login');expect(p.context().pages()).toHaveLength(1);
+});

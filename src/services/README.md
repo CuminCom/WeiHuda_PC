@@ -16,7 +16,7 @@
 | `lab_schedule` / `lab_semesters` / `lab_virtual_grades` | `{}` | 本版独立认证受限；分别预留安排、学期、虚拟实验结果视图 |
 | `lab_courses` / `lab_grades` | `{semester_id}` / `{semester_id,course_id}` | 标识只从上一步结果取；本版同样受限，不索取口令 |
 | `gym_grade` / `gym_appointments` | `{xn}` / `{}` | 体测报告含视力与分项；预约只读，无提交/取消 |
-| `card_balance` / `card_history` | `{}` / `{year,month,history_type}` | 金额单位元，消费/充值为 `Consumption/Recharge`；流水合计与明细分开 |
+| `card_balance` / `card_history` | `{}` / `{year,month,history_type,source?}` | 金额单位元，消费/充值为 `Consumption/Recharge`；流水合计与明细分开 |
 | `electricity` | `{}` | 使用当前账号宿舍；原样显示带单位字符串，无水量接口 |
 | `net_usage` / `net_orders` | `{}` | 本月套餐 / 各月账单；明细 KB、账单上传下载 B、套餐 GB 不混算 |
 | `net_month_detail` / `net_day_detail` | `{year,month}` / `{year,month,day}` | 总计与按应用明细 |
@@ -35,3 +35,6 @@ node src/services/services.browser.mjs
 建议 Node 24+。浏览器测试复用已有的项目开发依赖和 Windows Edge，在内存中挂载页面；不启动服务器、访问校园系统或写截图。测试覆盖键盘详情和焦点恢复、筛选、上下级查询、表单参数、空账单与零值、错误重试、过时的异步结果、会话重挂载，以及不同视口和 CSS 缩放下的页面宽度（不替代 Windows DPI 实机验收）。
 
 学期预填（0.1.1）：课程成绩、考试安排、空教室读取打开表单时的北京时间日期，使用个人门户返回的学年和学期。秋季/寒假为第一学期，春季为第二学期，暑假为第三学期。只填写筛选条件，不自动查询。校历不可用时可手选，已手选字段不会被迟到的结果覆盖。
+
+0.1.4：`card_history` 默认为 `source: "iportal"`。仅从同一会话获取本人账户，逐页读取完整自然月后分类、合计（元）；消费含拍卡、扫码、代扣，充值仅含充值。挂失、换卡等只计入分页原始行数，不计入金额。选择 `source: "pt"` 明确请求旧门户；两种来源互不自动切换。失败时版本/操作与脱敏错误码同时显示。未知邮箱数量仍为 null，可直接到学校邮箱核对。
+0.1.5：net_portal_usage 和 email_portal_unread 无参数，默认进入校园网/校园邮箱时分别查询本人的 net.used 和 mail.unread。前者为带原始单位的数值字符串对象 {value,unit} 或 null；后者为非负整数或 null。两者不建立独立流量平台/邮箱会话、不获取其他门户数据项。

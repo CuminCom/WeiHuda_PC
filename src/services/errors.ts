@@ -4,6 +4,8 @@ import {isRow, ResultFormatError} from './presentation.ts';
 export type Issue = {title:string;help:string;kind?:'empty'|'restricted';diagnostic?:{step:string;code:string}};
 const unknownIssue: Issue = {title:'查询未完成',help:'未收到可用的学校数据。请稍后重试，或在设置中检查登录状态。'};
 const lifeSteps: Record<string,string> = {
+  'summary-login':'登录学校个人门户','summary-network':'从个人门户读取已用流量','summary-mail':'从个人门户读取未读邮件数量',
+  'card-record-login':'校园卡流水：登录学校个人门户','card-record-account':'校园卡流水：读取本人校园卡账户','card-record-page':'校园卡流水：读取交易明细',
   'card-iportal-login':'登录备用余额来源（学校个人门户）','card-iportal-balance':'从学校个人门户查询校园卡余额',
   'net-sso':'校园网登录：获取学校统一认证票据','net-validate':'校园网登录：等待流量平台确认票据',
   'portal-login':'登录学校门户', 'card-balance':'查询校园卡余额', 'card-history':'查询校园卡流水',
@@ -31,7 +33,7 @@ function lifeIssue(raw:string): Issue {
   if (parts.length!==3 || prefix!=='life' || !Object.hasOwn(lifeSteps,stage)) return unknownIssue;
   if(stage==='dorm-power'){
     const transfer:Record<string,string>={request:'电量平台的请求未能完成，尚无可展示的结果。',body:'读取电量平台的响应正文时失败。',decode:'电量平台的响应未能成功解码。'};
-    if(Object.hasOwn(transfer,cause)) return {title:transfer[cause],help:'可通过学校后勤用电指南核对同一宿舍；仅凭此代码不能断定是证书问题。',diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
+    if(Object.hasOwn(transfer,cause)) return {title:transfer[cause],help:'本次没有读到电量。可从学校企业微信「工作台 → 岳麓生活清缴通 → 购电」查看剩余电量，不必付款。',diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
   }
   let reason: Pick<Issue,'title'|'help'>;
   if (Object.hasOwn(lifeCauses,cause)) reason=lifeCauses[cause];
@@ -42,6 +44,7 @@ function lifeIssue(raw:string): Issue {
     else if (status.startsWith('4')) reason={title:`学校系统未接受查询请求（HTTP ${status}）`,help:'请核对查询条件，或在学校官方平台重试。'};
     else reason={title:`学校服务处理请求时出错（HTTP ${status}）`,help:'请稍后重试；若持续出现，可回报下方代码。'};
   }
+  if(stage==='net-validate' && cause==='connect') reason={title:'无法连接校园网流量平台',help:'学校统一认证已完成取票，但未能建立到流量平台的安全连接。本页明细仍需独立流量平台；如只需已用流量，请选择应用内的门户查询，无需重新登录。'};
   return {...reason,diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
 }
 
@@ -64,3 +67,13 @@ export function problem(error:unknown): Issue {
   return unknownIssue;
 }
 
+
+// A known code from a different subsystem must not be presented as the cause of a card query.
+export function queryProblem(op:string, source:unknown, error:unknown):Issue {
+  const issue=problem(error);
+  if(op!=='card_history'||!issue.diagnostic)return issue;
+  const stage=issue.diagnostic.code.split(':')[1];
+  const stages=source==='pt'?['portal-login','card-history']:['card-record-login','card-record-account','card-record-page'];
+  if(stages.includes(stage))return issue;
+  return {title:'返回的诊断与本次流水查询不匹配',help:'此查询不经过校园网验票。反馈时请一并提供下方的版本、查询来源和代码。',diagnostic:{code:issue.diagnostic.code,step:'诊断来源不一致，无法确认流水失败原因'}};
+}

@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 import {catalog,groups,query} from './catalog.ts';
 import {buildings} from './buildings.ts';
 import {present,text,filterRows,ResultFormatError} from './presentation.ts';
-import {problem} from './errors.ts';
+import {problem,queryProblem} from './errors.ts';
 
 test('all query IDs agree with the native contract; query forwards exact argument object once',async()=>{
   const rust=readFileSync(new URL('../../src-tauri/src/queries.rs',import.meta.url),'utf8');
@@ -60,6 +60,8 @@ test('native error classifications are distinct and never expose upstream respon
 
 test('each life stage and cause has a readable diagnosis and an exact reportable code',()=>{
   const stages={
+    'summary-login':/个人门户/,'summary-network':/已用流量/,'summary-mail':/未读邮件/,
+    'card-record-login':/流水.*登录/, 'card-record-account':/流水.*本人/, 'card-record-page':/流水.*明细/,
     'card-iportal-login':/余额来源/, 'card-iportal-balance':/校园卡余额/, 'net-sso':/统一认证票据/, 'net-validate':/流量平台/,
     'portal-login':/登录.*门户/, 'card-balance':/校园卡余额/, 'card-history':/校园卡流水/, 'mail-count':/门户.*未读/,
     'dorm-login':/登录.*学工/, 'dorm-record':/宿舍登记/, 'dorm-power':/宿舍电量/, 'net-login':/登录.*校园网/,
@@ -117,4 +119,17 @@ test('current balance has a verified source, yuan units and preserves string acc
 
 test('electricity transfer codes are strictly stage-scoped, no certificate or balance guess',()=>{
   for(const [cause,signal] of [['body',/正文/],['decode',/解码/],['request',/请求/]]){const code=`life:dorm-power:${cause}`;const r=problem(new Error(code));assert.equal(r.diagnostic.code,code);assert.match(r.title,signal);assert.equal(problem(`life:net-sso:${cause}`).diagnostic,undefined);assert.equal(problem(`${code}:private`).diagnostic,undefined);}
+});
+
+test('statement source is explicit; known out-of-scope errors are not attributed to the card system',()=>{
+  const wrong=queryProblem('card_history','iportal','life:net-login:timeout');assert.match(wrong.title,/不匹配/);assert.equal(wrong.diagnostic.code,'life:net-login:timeout');
+  for(const [source,stage] of [['iportal','card-record-page'],['pt','card-history']]){assert.doesNotMatch(queryProblem('card_history',source,`life:${stage}:timeout`).title,/不匹配/);}
+  for(const source of ['iportal','pt']){const result=present('card_history',{source,total:0,count:0,items:[]});assert.ok(result.historySource);}
+  assert.equal(queryProblem('card_history','iportal','life:net-login:timeout:private').diagnostic,undefined);
+});
+test('native portal defaults present a single scoped metric, never invented account or zero values',()=>{
+  assert.equal(groups.life.find(g=>g.name==='校园网').views[0],'net_portal_usage');assert.equal(groups.life.find(g=>g.name==='校园邮箱').views[0],'email_portal_unread');
+  for(const v of ['0','7.25']){const r=present('net_portal_usage',{value:v,unit:'G'});assert.deepEqual(r.summary,{total_usage:`${v} G`});assert.equal(r.summaryOnly,true);}
+  for(const bad of [{value:'NaN',unit:'G'},{value:'−2',unit:'G'},{value:'2',unit:'元'},{value:'',unit:'M'},{value:'-2',unit:'GB'},{value:'0x10',unit:'G'},{value:'01 ',unit:'GB'}])assert.throws(()=>present('net_portal_usage',bad));
+  assert.equal(present('net_portal_usage',null).summary,undefined);assert.equal(present('email_portal_unread',null).summary,undefined);assert.equal(present('email_portal_unread',0).summary.value,0);assert.equal(text('email_portal_unread','value',18),'18 封');assert.throws(()=>present('email_portal_unread','0'));
 });

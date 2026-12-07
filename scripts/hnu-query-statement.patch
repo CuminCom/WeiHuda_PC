@@ -1,0 +1,40 @@
+diff --git a/src/iportal/card/mod.rs b/src/iportal/card/mod.rs
+index fdf8a33..dd42907 100644
+--- a/src/iportal/card/mod.rs
++++ b/src/iportal/card/mod.rs
+@@ -81,6 +81,8 @@ pub struct CardTransactionDetail {
+     pub has_next_page: bool,
+     /// 符合查询条件的记录总数
+     pub total_count: u32,
++    /// Number of source entries on this page before non-financial maintenance operations are discarded.
++    pub raw_page_count: usize,
+     /// 当前页的交易记录
+     pub records: Vec<TransactionRecord>,
+ }
+diff --git a/src/iportal/card/parse.rs b/src/iportal/card/parse.rs
+index 705d15e..87e0a07 100644
+--- a/src/iportal/card/parse.rs
++++ b/src/iportal/card/parse.rs
+@@ -58,10 +58,12 @@ pub fn card_transaction_records(
+         .ok_or_else(|| parse_err("无法解析 rowcount 字段", json_str))?
+         .parse::<u32>()
+         .parse_err(json_str)?;
+-    let records = json_value
++    let source_rows = json_value
+         .get("total")
+         .and_then(serde_json::Value::as_array)
+-        .ok_or_else(|| parse_err("无法解析 total 字段为数组", json_str))?
++        .ok_or_else(|| parse_err("无法解析 total 字段为数组", json_str))?;
++    let raw_page_count=source_rows.len();
++    let records=source_rows
+         .iter()
+         .map(|item| {
+             let code = item
+@@ -111,6 +113,7 @@ pub fn card_transaction_records(
+     Ok(CardTransactionDetail {
+         has_next_page: next_page != 0,
+         total_count: row_count,
++        raw_page_count,
+         records,
+     })
+ }

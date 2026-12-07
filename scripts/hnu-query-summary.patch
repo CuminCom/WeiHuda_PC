@@ -1,0 +1,409 @@
+diff --git a/src/iportal/personal/fetch.rs b/src/iportal/personal/fetch.rs
+index a70c466..a5a9114 100644
+--- a/src/iportal/personal/fetch.rs
++++ b/src/iportal/personal/fetch.rs
+@@ -1,48 +1,80 @@
+-use crate::{
+-    error::{CheckStatusCodeErr, MapNetworkErr, MapUnexpectedErr},
+-    iportal::{
+-        error::{CheckIPortalTokenExpired, IPortalTokenExpired},
+-        login::IPortalToken,
+-    },
+-    utils::client,
+-};
+-
+-const PERSONAL_DATA_ITEMS_URL: &str =
+-    "https://iportal.hnu.edu.cn/personal/frontend/data/items?type=personal_data";
+-const PERSONAL_DATA_DETAIL_URL: &str = "https://iportal.hnu.edu.cn/personal/frontend/data/detail";
+-
+-pub async fn personal_data_query_ids(
+-    token: &IPortalToken,
+-) -> Result<String, crate::Error<IPortalTokenExpired>> {
+-    client
+-        .get(PERSONAL_DATA_ITEMS_URL)
+-        .headers(token.headers().clone())
+-        .send()
+-        .await
+-        .network_err()?
+-        .iportal_token_expired()?
+-        .status_code_err()
+-        .await?
+-        .text()
+-        .await
+-        .unexpected_err()
+-}
+-
+-pub async fn personal_data_single(
+-    token: &IPortalToken,
+-    id: &str,
+-) -> Result<String, crate::Error<IPortalTokenExpired>> {
+-    let url = format!("{PERSONAL_DATA_DETAIL_URL}?id={id}");
+-    client
+-        .get(url)
+-        .headers(token.headers().clone())
+-        .send()
+-        .await
+-        .network_err()?
+-        .iportal_token_expired()?
+-        .status_code_err()
+-        .await?
+-        .text()
+-        .await
+-        .unexpected_err()
+-}
++use crate::{
++    error::{CheckStatusCodeErr, MapUnexpectedErr, parse_err},
++    iportal::{
++        error::{CheckIPortalTokenExpired, IPortalTokenExpired},
++        login::IPortalToken,
++    },
++    utils::client,
++};
++use reqwest_middleware::RequestBuilder;
++
++const PERSONAL_DATA_ITEMS_URL: &str =
++    "https://iportal.hnu.edu.cn/personal/frontend/data/items?type=personal_data";
++const PERSONAL_DATA_DETAIL_URL: &str = "https://iportal.hnu.edu.cn/personal/frontend/data/detail";
++
++pub async fn personal_data_query_ids(
++    token: &IPortalToken,
++) -> Result<String, crate::Error<IPortalTokenExpired>> {
++    read(token, client.get(PERSONAL_DATA_ITEMS_URL)).await
++}
++
++fn detail_request(id: &str) -> RequestBuilder {
++    client.get(PERSONAL_DATA_DETAIL_URL).query(&[("id", id)])
++}
++
++pub async fn personal_data_single(
++    token: &IPortalToken,
++    id: &str,
++) -> Result<String, crate::Error<IPortalTokenExpired>> {
++    read(token, detail_request(id)).await
++}
++
++async fn read(
++    token: &IPortalToken,
++    request: RequestBuilder,
++) -> Result<String, crate::Error<IPortalTokenExpired>> {
++    let read = async {
++        let response = match request.headers(token.headers().clone()).send().await {
++            Ok(response) => response,
++            Err(reqwest_middleware::Error::Reqwest(err)) => {
++                return Err(crate::Error::Network(err.without_url()));
++            }
++            Err(reqwest_middleware::Error::Middleware(_)) => {
++                return Err("iPortal personal data request failed").unexpected_err();
++            }
++        };
++        let response = response.iportal_token_expired()?.status_code_err().await?;
++        if !response.status().is_success() {
++            return Err("iPortal personal data: unexpected HTTP status").unexpected_err();
++        }
++        let bytes = response
++            .bytes()
++            .await
++            .map_err(|_| "iPortal personal data: response read failed")
++            .unexpected_err()?;
++        String::from_utf8(bytes.to_vec())
++            .map_err(|_| parse_err("iPortal personal data: invalid UTF-8", ""))
++    };
++    // The shared optional HTTP tracer records full URLs, and the status checker
++    // can log response bodies. Neither is safe for these endpoints.
++    #[cfg(feature = "tracing")]
++    let read = tracing::instrument::WithSubscriber::with_subscriber(
++        read,
++        tracing::subscriber::NoSubscriber::default(),
++    );
++    read.await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn personal_detail_encodes_one_opaque_parameter() {
++        let id = "sample/a+b&second=not-a-field#end";
++        let request = detail_request(id).build().unwrap();
++        let url = request.url();
++        assert_eq!(url.query_pairs().collect::<Vec<_>>(), [("id".into(), id.into())]);
++        assert_eq!(url.fragment(), None);
++    }
++}
+diff --git a/src/iportal/personal/mod.rs b/src/iportal/personal/mod.rs
+index eb05499..f6e1d60 100644
+--- a/src/iportal/personal/mod.rs
++++ b/src/iportal/personal/mod.rs
+@@ -2,6 +2,9 @@
+ 
+ mod fetch;
+ mod parse;
++mod targeted;
++
++pub use targeted::{PortalUsage, get_mail_unread, get_network_usage};
+ 
+ use crate::{
+     error::MapUnexpectedErr,
+diff --git a/src/iportal/personal/targeted.rs b/src/iportal/personal/targeted.rs
+new file mode 100644
+index 0000000..1d6f3ba
+--- /dev/null
++++ b/src/iportal/personal/targeted.rs
+@@ -0,0 +1,256 @@
++//! 当前会话的门户单项查询；详情标识仅在本次查询中使用。
++
++use super::fetch;
++use crate::{
++    error::{invalid_json, parse_err, service_rejected},
++    iportal::{error::IPortalTokenExpired, login::IPortalToken},
++};
++use serde::{Deserialize, de::IgnoredAny};
++use std::sync::LazyLock;
++
++type PortalError = crate::Error<IPortalTokenExpired>;
++
++/// 门户的流量显示值与单位，不舍入，也不换算为字节。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PortalUsage {
++    pub value: String,
++    pub unit: String,
++}
++
++/// 仅读取 `net.used`。当前账户的有效项目列表中没有该项时才返回 `None`。
++pub async fn get_network_usage(
++    token: &IPortalToken,
++) -> Result<Option<PortalUsage>, crate::Error<IPortalTokenExpired>> {
++    let list = fetch::personal_data_query_ids(token).await?;
++    read_selected(
++        &list,
++        "net.used",
++        async |id| fetch::personal_data_single(token, id).await,
++        usage,
++    )
++    .await
++}
++
++/// 仅读取 `mail.unread`。明确的零封为 `Some(0)`，不等同于未提供项目。
++pub async fn get_mail_unread(
++    token: &IPortalToken,
++) -> Result<Option<u32>, crate::Error<IPortalTokenExpired>> {
++    let list = fetch::personal_data_query_ids(token).await?;
++    read_selected(
++        &list,
++        "mail.unread",
++        async |id| fetch::personal_data_single(token, id).await,
++        unread,
++    )
++    .await
++}
++
++async fn read_selected<T>(
++    list: &str,
++    key: &str,
++    detail: impl AsyncFnOnce(&str) -> Result<String, PortalError>,
++    parse: fn(&str) -> Result<T, PortalError>,
++) -> Result<Option<T>, PortalError> {
++    let Some(id) = select_id(list, key)? else {
++        return Ok(None);
++    };
++    parse(&detail(&id).await?).map(Some)
++}
++
++fn malformed() -> PortalError {
++    parse_err("iPortal personal data: invalid response format", "")
++}
++
++// serde_json's default Number can round a decimal or discard its trailing zeros.
++// Use its own tokenizer's byte offsets to borrow a field verbatim, without
++// relying on an optional Cargo feature or matching field names inside strings.
++// The envelope deserialization below has already checked the document syntax.
++fn member<'a>(object: &'a str, field: &str) -> Result<&'a str, PortalError> {
++    let mut rest = object
++        .trim_start()
++        .strip_prefix('{')
++        .ok_or_else(malformed)?
++        .trim_start();
++    let mut found = None;
++    while !rest.starts_with('}') {
++        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
++        let key = keys.next().and_then(Result::ok).ok_or_else(malformed)?;
++        rest = rest[keys.byte_offset()..]
++            .trim_start()
++            .strip_prefix(':')
++            .ok_or_else(malformed)?
++            .trim_start();
++        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<IgnoredAny>();
++        values.next().and_then(Result::ok).ok_or_else(malformed)?;
++        let (raw, tail) = rest.split_at(values.byte_offset());
++        if key == field && found.replace(raw).is_some() {
++            return Err(malformed());
++        }
++        rest = tail.trim_start();
++        if let Some(next) = rest.strip_prefix(',') {
++            rest = next.trim_start();
++        }
++    }
++    found.ok_or_else(malformed)
++}
++
++fn payload(body: &str) -> Result<&str, PortalError> {
++    #[derive(Deserialize)]
++    struct Status {
++        e: i64,
++    }
++    if !body.trim_start().starts_with('{') {
++        return Err(invalid_json("iPortal personal data: expected JSON object", body));
++    }
++    let status: Status = serde_json::from_str(body)
++        .map_err(|_| invalid_json("iPortal personal data: invalid response format", body))?;
++    if status.e != 0 {
++        return Err(service_rejected());
++    }
++    member(member(body, "d")?, "data")
++}
++
++fn select_id(list: &str, target: &str) -> Result<Option<String>, PortalError> {
++    #[derive(Deserialize)]
++    // Require an object: an ordinary derived struct also accepts positional arrays.
++    #[serde(untagged)]
++    enum Item {
++        Row { key: String, id: String },
++    }
++    let items: Vec<Item> = serde_json::from_str(payload(list)?).map_err(|_| malformed())?;
++    let mut selected = None;
++    for Item::Row { key, id } in &items {
++        if [key, id]
++            .into_iter()
++            .any(|s| s.is_empty() || s.trim() != s || s.chars().any(char::is_control))
++        {
++            return Err(malformed());
++        }
++        if key == target && selected.replace(id).is_some() {
++            return Err(parse_err("iPortal personal data: duplicate target key", ""));
++        }
++    }
++    // Do not fetch a detail shared with a different key either.
++    if let Some(id) = selected
++        && items.iter().any(|Item::Row { key, id: other }| key != target && other == id)
++    {
++        return Err(parse_err("iPortal personal data: ambiguous detail identifier", ""));
++    }
++    Ok(selected.cloned())
++}
++
++fn display_value(data: &str) -> Result<String, PortalError> {
++    let raw = member(data, "value")?;
++    if raw.starts_with('"') {
++        serde_json::from_str(raw).map_err(|_| malformed())
++    } else if raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
++        Ok(raw.to_owned())
++    } else {
++        Err(malformed())
++    }
++}
++
++fn usage(body: &str) -> Result<PortalUsage, PortalError> {
++    static DECIMAL: LazyLock<regex::Regex> = LazyLock::new(|| {
++        regex::Regex::new(r"\A[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z").expect("decimal grammar")
++    });
++    let data = payload(body)?;
++    let unit: String = serde_json::from_str(member(data, "unit")?).map_err(|_| malformed())?;
++    if !matches!(unit.as_str(), "B" | "KB" | "K" | "MB" | "M" | "GB" | "G") {
++        return Err(malformed());
++    }
++    let value = display_value(data)?;
++    if !DECIMAL.is_match(&value) || !value.parse::<f64>().is_ok_and(f64::is_finite) {
++        return Err(malformed());
++    }
++    Ok(PortalUsage { value, unit })
++}
++
++fn unread(body: &str) -> Result<u32, PortalError> {
++    let value = display_value(payload(body)?)?;
++    if !value.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(malformed());
++    }
++    value.parse().map_err(|_| malformed())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ok(data: &str) -> String {
++        format!(r#"{{"e":0,"d":{{"data":{data}}}}}"#)
++    }
++
++    #[tokio::test]
++    async fn dispatches_only_the_unique_target() {
++        let list = ok(r#"[{"key":"future.item","id":"unrelated"},{"key":"mail.unread","id":"in-list"}]"#);
++        assert_eq!(read_selected(&list, "mail.unread", async |id| {
++            assert_eq!(id, "in-list");
++            Ok(ok(r#"{"email":"private@example.invalid","value":0,"url":"private"}"#))
++        }, unread).await.unwrap(), Some(0));
++        assert_eq!(read_selected(&list, "net.used", async |_| panic!("unexpected detail request"), usage).await.unwrap(), None);
++        let duplicate = ok(r#"[{"key":"net.used","id":"first"},{"key":"net.used","id":"second"}]"#);
++        let error = read_selected(&duplicate, "net.used", async |_| panic!("ambiguous detail request"), usage).await.unwrap_err();
++        assert!(error.to_string().contains("duplicate target key"));
++    }
++
++    #[test]
++    fn invalid_lists_are_not_absence() {
++        for data in ["null", "{}", "[null]", r#"[["mail.unread","not-an-object"]]"#,
++            r#"[{"id":"missing-key"}]"#, r#"[{"key":"net.used"}]"#, r#"[{"key":"net.used","id":" "}]"#,
++            r#"[{"key":"net.used","id":"shared"},{"key":"other","id":"shared"}]"#] {
++            assert!(matches!(select_id(&ok(data), "net.used"), Err(crate::Error::Parse(_))));
++        }
++        assert_eq!(select_id(&ok("[]"), "net.used").unwrap(), None);
++    }
++
++    #[test]
++    fn preserves_quoted_and_numeric_display_in_every_known_unit() {
++        for unit in ["B", "K", "KB", "M", "MB", "G", "GB"] {
++            for (raw, expected) in [(r#""000.0400""#, "000.0400"), ("0", "0"), ("12.3400", "12.3400"),
++                ("1.250E-02", "1.250E-02"), ("9007199254740993.0001", "9007199254740993.0001")] {
++                let data = format!(r#"{{"nested":{{"value":"wrong"}},"\u0076alue":{raw},"unit":"{unit}"}}"#);
++                assert_eq!(usage(&ok(&data)).unwrap(), PortalUsage { value: expected.into(), unit: unit.into() });
++            }
++        }
++    }
++
++    #[test]
++    fn rejects_bad_values_and_unknown_or_missing_units() {
++        for raw in ["null", "true", "[]", "{}", "-1", r#""-0.1""#, r#""NaN""#, r#""inf""#, r#""""#, r#""�""#, r#""1 2""#, r#""1.2MB""#] {
++            assert!(usage(&ok(&format!(r#"{{"unit":"M","value":{raw}}}"#))).is_err());
++        }
++        for data in [r#"{"unit":"MB"}"#, r#"{"value":0}"#, r#"{"unit":null,"value":1}"#, r#"{"unit":"","value":1}"#,
++            r#"{"unit":"MiB","value":1}"#, r#"{"unit":"TB","value":1}"#, r#"{"unit":"B","value":0,"value":1}"#] {
++            assert!(usage(&ok(data)).is_err());
++        }
++    }
++
++    #[test]
++    fn unread_requires_an_explicit_unsigned_count() {
++        for (raw, count) in [("0", 0), (r#""0007""#, 7), ("4294967295", u32::MAX)] {
++            assert_eq!(unread(&ok(&format!(r#"{{"value":{raw}}}"#))).unwrap(), count);
++        }
++        for raw in ["null", "false", "-1", "1.5", "1e2", "4294967296", r#""+1""#, r#""unknown""#, r#""""#] {
++            assert!(unread(&ok(&format!(r#"{{"value":{raw}}}"#))).is_err());
++        }
++        assert!(unread(&ok(r#"{"email":"not-a-count"}"#)).is_err());
++    }
++
++    #[test]
++    fn failures_are_classified_without_private_diagnostics() {
++        const PRIVATE: &str = "private-canary";
++        let denied = r#"{"m":"private-canary","e":9,"d":{"data":{"value":0}}}"#;
++        for err in [select_id(denied, "mail.unread").unwrap_err(), unread(denied).unwrap_err(), usage(denied).unwrap_err()] {
++            assert!(matches!(&err, crate::Error::Unexpected(e) if e.service_rejected()));
++            assert!(!format!("{err} {err:?}").contains(PRIVATE));
++        }
++        for body in ["private-canary", r#"{"e":"private-canary"}"#, r#"{"e":0,"d":null}"#,
++            &ok(r#"{"value":"private-canary","unit":"G"}"#)] {
++            let err = usage(body).unwrap_err();
++            assert!(matches!(&err, crate::Error::Parse(e) if e.data().is_empty()));
++            assert!(!format!("{err} {err:?}").contains(PRIVATE));
++        }
++    }
++}

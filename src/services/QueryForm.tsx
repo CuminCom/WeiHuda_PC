@@ -22,6 +22,7 @@ export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTe
   const [range,setRange] = useState('Major'), [source,setSource] = useState('Total'), [display,setDisplay] = useState('Max');
   const [limit,setLimit] = useState(false), [terms,setTerms] = useState<[number,number][]>([]);
   const [building,setBuilding] = useState(''), [week,setWeek] = useState(''), [day,setDay] = useState('1'), [slots,setSlots] = useState<number[]>([]);
+  const [historySource,setHistorySource] = useState('iportal');
   const [history,setHistory] = useState('Consumption'), [error,setError] = useState('');
   function changed() {setError(''); onChange();}
   const validYear = /^\d{4}$/.test(xn) && +xn >= 1900 && +xn <= 9998;
@@ -50,7 +51,7 @@ export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTe
     if(['day','month','card'].includes(kind)) {
       const [year,month,d] = when.split('-').map(Number);
       if(!year || !month || (kind==='day' && !d)) {setError('请选择有效的查询日期。');return;}
-      args = {year,month,...(kind==='day'?{day:d}:{}),...(kind==='card'?{history_type:history}:{})};
+      args = {year,month,...(kind==='day'?{day:d}:{}),...(kind==='card'?{history_type:history,source:historySource}:{})};
     }
     setError('');onQuery(args);
   }
@@ -72,6 +73,7 @@ export function QueryForm({kind,busy,onChange,onQuery,loadTerm}:{loadTerm:LoadTe
     {kind==='rank' && limit && terms.length>0 && <div className="sv-inline">已加入：{terms.map(([y,t])=><button type="button" key={`${y}-${t}`} className="sv-chip" aria-label={`移除 ${y} 学年第 ${t} 学期`} onClick={()=>{changed();setTerms(terms.filter(([a,b])=>a!==y || b!==t));}}>{y}–{y+1} · 第 {t} 学期 ×</button>)}</div>}
     {kind==='rooms' && <fieldset className="sv-slots"><legend>大节次（可多选）</legend>{['1–2','3–4','5–6','7–8','9–11'].map((name,i)=><label key={name}><input type="checkbox" checked={slots.includes(i+1)} onChange={e=>setSlots(e.target.checked?[...slots,i+1]:slots.filter(n=>n!==i+1))}/>{name} 节</label>)}</fieldset>}
     {['day','month','card'].includes(kind) && <div className="sv-fields"><Field name={kind==='day'?'查询日期':'查询月份'}><input type={kind==='day'?'date':'month'} required value={when} onChange={e=>setWhen(e.target.value)}/></Field>
+      {kind==='card' && <Field name="流水来源"><select value={historySource} onChange={e=>setHistorySource(e.target.value)}><option value="iportal">学校个人门户（iPortal）</option><option value="pt">校园门户（PT，旧接口）</option></select></Field>}
       {kind==='card' && <Field name="流水类型"><select value={history} onChange={e=>setHistory(e.target.value)}><option value="Consumption">消费</option><option value="Recharge">充值</option></select></Field>}</div>}
     {auto && !calendar && <p className="sv-inline" role="status">{calendar===null ? '暂时无法读取学校校历，请手动选择学年和学期。' : '正在读取今日校历，也可手动选择学年和学期。'}</p>}
     {error && <p role="alert" className="sv-warn">{error}</p>}

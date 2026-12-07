@@ -9,3 +9,7 @@
 0.1.2 另有顺序应用的 scripts/hnu-query-life.patch；源码归档包含运行实现和新合成用例，排除原始响应及含样例标识的上游测试模块。
 
 0.1.3 的 scripts/hnu-query-field.patch 仅改变校园网两阶段调用接口、宿舍电量请求构造和客户端连接等待时限。
+
+0.1.4：scripts/hnu-query-statement.patch 保留 iPortal 流水页面过滤卡务操作前的记录数，用来核对完整性，不更改学校请求、授权或 TLS。
+
+0.1.5：scripts/hnu-query-summary.patch 增加学校个人门户单项摘要适配。只读取当前会话目标项；没有接口接受前端指定的学号、数据标识或 URL。

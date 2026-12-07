@@ -24,13 +24,15 @@ export const catalog = {
   card_balance: service('校园卡余额', card, '查看学校系统返回的校园卡余额。', 'balance id'),
   card_history: service('校园卡流水', card, '按月份、消费或充值类型查询，金额保留学校返回的正负号。', 'date_time name amount now_balance location', 'card'),
   electricity: service('宿舍剩余电量', '宿舍电费查询系统', '按当前账号宿舍查询，保留上游单位（度或元）。本接口不提供水量或水费。', 'value'),
+  net_portal_usage: service('已用流量（门户）', '学校个人门户 · iPortal', '使用微湖大当前的学校账号，直接读取个人门户报告的已用流量。无需打开浏览器。', 'total_usage'),
   net_usage: service('本月用量', net, '查看本月累计流量、上传下载及套餐使用情况。', 'total_usage upload_usage download_usage'),
   net_month_detail: service('按月用量', net, '按应用查看月份内的流量明细。', 'app total download upload percentage', 'month'),
   net_day_detail: service('按日用量', net, '按应用查看指定日期的流量明细。', 'app total download upload percentage', 'day'),
   net_orders: service('网络账单', net, '按账期查看上传、下载、超额用量及应缴金额。', 'time should_pay over_usage download_usage upload_usage'),
   net_overdue: service('网络欠费', net, '查询校园网欠费金额，不进行支付。', 'value'),
   net_lock: service('网络锁定状态', net, '只读查看网络账户是否锁定，不执行解锁。', 'value'),
-  email_unread: service('未读邮件', '校园门户 · 邮箱', '只查询未读数量，不读取邮件内容。', 'value'),
+  email_portal_unread: service('未读邮件数（门户）', '学校个人门户 · iPortal', '直接读取个人门户的未读邮件数，不读取邮件地址或正文。', 'value'),
+  email_unread: service('未读邮件（旧门户）', '校园门户 · 邮箱', '只查询未读数量，不读取邮件内容。', 'value'),
 } as const;
 export type Op = keyof typeof catalog;
 export type View = Op | 'standards';
@@ -41,7 +43,7 @@ export const groups: Record<Page, {name:string; views: View[]}[]> = {
   ],
   life: [
     {name:'校园卡', views:['card_balance','card_history']}, {name:'宿舍水电', views:['electricity']},
-    {name:'校园网', views:['net_usage','net_month_detail','net_day_detail','net_orders','net_overdue','net_lock']}, {name:'校园邮箱', views:['email_unread']},
+    {name:'校园网', views:['net_portal_usage','net_usage','net_month_detail','net_day_detail','net_orders','net_overdue','net_lock']}, {name:'校园邮箱', views:['email_portal_unread','email_unread']},
   ],
 };
 export function viewTitle(view: View) {return view === 'standards' ? '体测标准' : catalog[view].title;}
