@@ -1,7 +1,7 @@
 import {catalog, type Op} from './catalog.ts';
 
 export type Row = Record<string, unknown>;
-export type Result = {rows: Row[]; summary?: Row; summaryOnly?: boolean; empty?: string};
+export type Result = {rows: Row[]; summary?: Row; summaryOnly?: boolean; balanceSource?: string; empty?: string};
 export const isRow = (v: unknown): v is Row => typeof v === 'object' && v !== null && !Array.isArray(v);
 export class ResultFormatError extends Error {}
 function bad(): never {throw new ResultFormatError('学校返回的数据格式与此版本不符。');}
@@ -38,10 +38,14 @@ export function present(op: Op, raw: unknown): Result {
     const r = object(raw, 'items', ...keys);
     return {summary:pick(r, keys), rows:list(r.items, ...(isCard ? ['name','date_time','amount'] : ['app','total']))};
   }
-  if (op === 'card_balance' || op === 'net_usage') {
+  if (op === 'card_balance') {
+    const r=object(raw,'balance','id','source');
+    if (typeof r.balance!=='number' || !Number.isFinite(r.balance) || !(typeof r.id==='string' && r.id.trim() || typeof r.id==='number' && Number.isSafeInteger(r.id)) || (r.source!=='pt' && r.source!=='iportal')) return bad();
+    return {summary:pick(r,['balance','id']),rows:[],summaryOnly:true,balanceSource:r.source==='iportal'?'学校个人门户（iPortal）':'校园门户（PT）'};
+  }
+  if (op === 'net_usage') {
     const r = object(raw,...catalog[op].columns);
-    return op === 'card_balance' ? {summary:pick(r,['balance','id']), rows:[], summaryOnly:true}
-      : {summary:pick(r,catalog[op].columns), rows:[r]};
+    return {summary:pick(r,catalog[op].columns), rows:[r]};
   }
   if (op === 'email_unread' && raw === null) return {rows:[],empty:'邮箱系统未提供未读数量，不能据此判定为 0 封。'};
   if (op === 'email_unread' || op === 'net_overdue' || op === 'electricity' || op === 'net_lock') {

@@ -25,10 +25,11 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
   const pageSize=25, pages=Math.ceil(rows.length/pageSize);
   const cols = catalog[op].columns;
   return <section className="sv-results" aria-label={`${catalog[op].title}查询结果`}>
+    {data.balanceSource && <p>余额来源：{data.balanceSource} · 单位：元</p>}
     {data.summary && <dl className="sv-metrics">{Object.entries(data.summary).map(([k,v])=><div key={k}><dt>{op==='gym_grade'&&k==='score'?'总分':op==='gym_grade'&&k==='grade'?'总体等级':label(op,k)}</dt><dd>{text(op,k,v)}</dd></div>)}</dl>}
     {op==='email_unread' && (data.summary
       ? <p>这是学校门户报告的未读数，本应用未登录邮箱独立核对。请以邮箱内显示的数量为准。</p>
-      : <div className="sv-state" role="status"><strong>未返回数量</strong><p>学校门户未提供未读数，无法判断是否有未读邮件。请登录邮箱查看。</p></div>)}
+      : <div className="sv-state" role="status"><strong>未返回数量</strong><p>学校门户未提供未读数，无法判断是否有未读邮件。这不表示为零或邮箱未开通。<a href="https://its.hnu.edu.cn/fwzn/xsfwlink/hdyx.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">查看学校邮箱登录说明</a>。</p></div>)}
     {op!=='email_unread' && !data.summaryOnly && <><div className="sv-result-head"><h3>查询结果</h3><span role="status">{needle?`${rows.length} 条匹配 / 共 ${data.rows.length} 条`:`${data.rows.length} 条记录`}</span>
       {data.rows.length>0 && <label className="sv-filter"><span>筛选</span><input type="search" value={needle} onChange={e=>{setNeedle(e.target.value);setPage(0);}} placeholder="输入关键词" autoComplete="off"/></label>}</div>
       {!rows.length ? <div className="sv-state" role="status"><strong>{data.rows.length?'没有匹配的记录':data.empty?'未返回数量':'暂无记录'}</strong><p>{data.rows.length?'可更换关键词或清除筛选。':data.empty || '学校系统在本次查询条件下没有返回记录。'}</p>{data.rows.length>0 && <button className="sv-btn" onClick={()=>{setNeedle('');setPage(0);}}>清除筛选</button>}</div>

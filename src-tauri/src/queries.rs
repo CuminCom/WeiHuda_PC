@@ -78,6 +78,10 @@ fn life_error<E: QueryIssue>(stage: &'static str, e: hnu_query::Error<E>) -> Str
         Other(issue)=>return issue.safe().into(),
         Network(e) if e.is_timeout()=>"timeout",
         Network(e) if e.is_connect()=>"connect",
+        // Only classify what reqwest reports; a request failure does not identify TLS.
+        Network(e) if stage == "dorm-power" && e.is_body()=>"body",
+        Network(e) if stage == "dorm-power" && e.is_decode()=>"decode",
+        Network(e) if stage == "dorm-power" && e.is_request()=>"request",
         Network(_)=>"network",
         Unexpected(e)=>match e.status(){
             Some(300..=399)=>"redirect",
@@ -103,6 +107,31 @@ async fn life_read<T:Serialize,E:QueryIssue>(stage:&'static str, work:impl Futur
 }
 pub fn has_life_timeouts(op:&str)->bool{matches!(op,"card_balance"|"card_history"|"email_unread"|"electricity"|"net_usage"|"net_orders"|"net_overdue"|"net_lock"|"net_month_detail"|"net_day_detail")}
 
+async fn net_login(cas:&CasToken)->Result<netflow::login::NetflowToken,String>{
+    use netflow::login::NetflowToken;
+    // These are two distinct systems. A slow ticket exchange should not use up
+    // the network platform's entire time budget. Do not retry a consumed ticket.
+    let login=life_step("net-sso",NetflowToken::begin_login(cas)).await?;
+    life_step("net-validate",NetflowToken::finish_login(login)).await
+}
+// A different schema is not an authorization failure. Only that specific error is eligible
+// for a second read, using the same account and a separate, authenticated HNU balance API.
+async fn with_balance_fallback<F:Future<Output=Result<Value,String>>>(primary:Result<Value,String>,fallback:F)->Result<Value,String>{
+    match primary { Err(ref code) if code=="life:card-balance:format"=>fallback.await, other=>other }
+}
+fn iportal_balance(c:iportal::card::CardInfo)->Result<Value,String>{
+    if c.account.trim().is_empty() || !c.balance.is_finite(){return Err("life:card-iportal-balance:format".into())}
+    // iPortal returns yuan, not cents. The account is an opaque string, not an integer.
+    Ok(json!({"id":c.account,"balance":c.balance,"source":"iportal"}))
+}
+async fn current_balance(cas:&CasToken)->Result<Value,String>{
+    let pt=life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(cas)).await?;
+    let primary=life_step("card-balance",pt::get_card_info(&pt)).await.map(|c|json!({"id":c.id,"balance":c.balance,"source":"pt"}));
+    with_balance_fallback(primary,async{
+        let token=life_step("card-iportal-login",iportal::login::IPortalToken::acquire_by_cas_login(cas)).await?;
+        iportal_balance(life_step("card-iportal-balance",iportal::get_card_info(&token)).await?)
+    }).await
+}
 // Parse and validate the entire argument object before any ticket exchange. In
 // particular, no caller-supplied account, room, URL or credential is forwarded.
 fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
@@ -223,11 +252,11 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
             let token = ticket!(gym::login::GymToken);
             output(gym::get_appointment(&token).await)
         }
-        "card_balance" | "email_unread" => {
+        "card_balance" => { read::<Empty>(args)?; current_balance(session.ok_or(NOT_LOGGED)?).await }
+        "email_unread" => {
             read::<Empty>(args)?;
-            let token = life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
-            if op == "card_balance" { life_read("card-balance",pt::get_card_info(&token)).await }
-            else { life_read("mail-count",pt::get_unread_email_count(&token)).await }
+            let token=life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            life_read("mail-count",pt::get_unread_email_count(&token)).await
         }
         "card_history" => {
             let a: History = read(args)?;
@@ -248,7 +277,7 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
         }
         "net_usage" | "net_orders" | "net_overdue" | "net_lock" => {
             read::<Empty>(args)?;
-            let token = life_step("net-login",netflow::login::NetflowToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            let token = net_login(session.ok_or(NOT_LOGGED)?).await?;
             match op {
                 "net_usage" => life_read("net-usage",netflow::get_this_month_info(&token)).await,
                 "net_orders" => life_read("net-orders",netflow::get_order(&token)).await,
@@ -259,13 +288,13 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
         "net_month_detail" => {
             let a: Month = read(args)?;
             check(date(a.year, a.month, 1))?;
-            let token = life_step("net-login",netflow::login::NetflowToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            let token = net_login(session.ok_or(NOT_LOGGED)?).await?;
             life_read("net-month",netflow::get_month_detail(&token, a.year, a.month)).await
         }
         "net_day_detail" => {
             let a: Day = read(args)?;
             check(date(a.year, a.month, a.day))?;
-            let token = life_step("net-login",netflow::login::NetflowToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            let token = net_login(session.ok_or(NOT_LOGGED)?).await?;
             life_read("net-day",netflow::get_day_detail(&token, a.year, a.month, a.day)).await
         }
         "get_lab_schedule" | "lab_schedule" | "lab_semesters" | "lab_courses" | "lab_grades" | "lab_virtual_grades" => Err(LAB.into()),
@@ -279,6 +308,18 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn alternate_balance_only_runs_on_the_reported_format_error(){
+        let fallback=|| async { iportal_balance(iportal::card::CardInfo{account:"00042".into(),balance:7.25}) };
+        let never=|| async { panic!("a valid answer, logout or access failure must not trigger fallback") };
+        assert_eq!(with_balance_fallback(Err("life:card-balance:format".into()),fallback()).await.unwrap(),json!({"id":"00042","balance":7.25,"source":"iportal"}));
+        let original=json!({"id":42,"balance":0,"source":"pt"});
+        assert_eq!(with_balance_fallback(Ok(original.clone()),never()).await.unwrap(),original);
+        for code in [AUTH,SERVICE,"life:card-balance:rejected","life:card-balance:http-403","life:card-balance:timeout","life:card-balance:policy"]{
+            assert_eq!(with_balance_fallback(Err(code.into()),never()).await.unwrap_err(),code);
+        }
+        assert_eq!(with_balance_fallback(Err("life:card-balance:format".into()),async{Err("life:card-iportal-balance:format".into())}).await.unwrap_err(),"life:card-iportal-balance:format");
+    }
     #[tokio::test]
     async fn all_live_operations_validate_before_the_first_request() {
         let t = json!({"xn":2026,"xq":1});

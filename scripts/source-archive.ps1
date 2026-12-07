@@ -26,6 +26,6 @@ try {
  }
  foreach($name in 'Cargo.toml','Cargo.lock','LICENSE','build.rs','README.md','macros/Cargo.toml','docs/hdjw/time.md','docs/hdjw/building.md'){AddSource "$up/$name"}
  Get-ChildItem "$up/src","$up/macros/src" -Recurse -File -Filter '*.rs' | Where-Object {$_.FullName -notmatch '[\\/]test_data[\\/]'} | ForEach-Object {AddVendorRust $_.FullName}
- $zip.CreateEntry("vendor/hnu_query/.desktop-source-$rev-life2")|Out-Null
+ $zip.CreateEntry("vendor/hnu_query/.desktop-source-$rev-life3")|Out-Null
 }finally{$zip.Dispose();$fs.Dispose()}
 Write-Host "Bundled source: $zipPath"

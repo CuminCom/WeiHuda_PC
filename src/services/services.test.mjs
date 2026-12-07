@@ -60,6 +60,7 @@ test('native error classifications are distinct and never expose upstream respon
 
 test('each life stage and cause has a readable diagnosis and an exact reportable code',()=>{
   const stages={
+    'card-iportal-login':/余额来源/, 'card-iportal-balance':/校园卡余额/, 'net-sso':/统一认证票据/, 'net-validate':/流量平台/,
     'portal-login':/登录.*门户/, 'card-balance':/校园卡余额/, 'card-history':/校园卡流水/, 'mail-count':/门户.*未读/,
     'dorm-login':/登录.*学工/, 'dorm-record':/宿舍登记/, 'dorm-power':/宿舍电量/, 'net-login':/登录.*校园网/,
     'net-usage':/本月.*用量/, 'net-orders':/账单/, 'net-month':/按月.*明细/, 'net-day':/按日.*明细/,
@@ -106,4 +107,14 @@ test('invalid calendar date is not cached; new campus date triggers fresh lookup
   const {termLoader}=await import('./termDefaults.ts'); let calls=0;
   const load=termLoader(async(_op,{date})=>{calls++; const start=calls===1?'2030-01-01':date;return {year:'2026-2027',term:'Spring',week:1,start_date:`${start}T00:00:00`,end_date:`${start}T23:59:59`};});
   await assert.rejects(load('2027-03-02'));assert.deepEqual(await load('2027-03-02'),{xn:'2026',xq:'2'});await load('2027-03-03');assert.equal(calls,3);
+});
+
+test('current balance has a verified source, yuan units and preserves string account IDs',()=>{
+  const r=present('card_balance',{id:'00042',balance:7.25,source:'iportal'});assert.equal(r.summary.id,'00042');assert.equal(text('card_balance','balance',r.summary.balance),'¥7.25');assert.match(r.balanceSource,/iPortal/);
+  assert.equal(present('card_balance',{id:42,balance:0,source:'pt'}).summary.balance,0);
+  for(const raw of [{id:1,balance:null,source:'pt'},{id:'1',balance:'125',source:'iportal'},{id:'',balance:0,source:'pt'},{id:1,balance:0,source:'untrusted'}])assert.throws(()=>present('card_balance',raw),ResultFormatError);
+});
+
+test('electricity transfer codes are strictly stage-scoped, no certificate or balance guess',()=>{
+  for(const [cause,signal] of [['body',/正文/],['decode',/解码/],['request',/请求/]]){const code=`life:dorm-power:${cause}`;const r=problem(new Error(code));assert.equal(r.diagnostic.code,code);assert.match(r.title,signal);assert.equal(problem(`life:net-sso:${cause}`).diagnostic,undefined);assert.equal(problem(`${code}:private`).diagnostic,undefined);}
 });

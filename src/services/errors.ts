@@ -4,6 +4,8 @@ import {isRow, ResultFormatError} from './presentation.ts';
 export type Issue = {title:string;help:string;kind?:'empty'|'restricted';diagnostic?:{step:string;code:string}};
 const unknownIssue: Issue = {title:'查询未完成',help:'未收到可用的学校数据。请稍后重试，或在设置中检查登录状态。'};
 const lifeSteps: Record<string,string> = {
+  'card-iportal-login':'登录备用余额来源（学校个人门户）','card-iportal-balance':'从学校个人门户查询校园卡余额',
+  'net-sso':'校园网登录：获取学校统一认证票据','net-validate':'校园网登录：等待流量平台确认票据',
   'portal-login':'登录学校门户', 'card-balance':'查询校园卡余额', 'card-history':'查询校园卡流水',
   'mail-count':'从学校门户读取未读邮件数', 'dorm-login':'登录学工系统', 'dorm-record':'读取宿舍登记信息',
   'dorm-power':'查询宿舍电量', 'net-login':'登录校园网服务', 'net-usage':'查询本月网络用量',
@@ -27,6 +29,10 @@ function lifeIssue(raw:string): Issue {
   const parts=raw.split(':',4);
   const [prefix,stage,cause]=parts;
   if (parts.length!==3 || prefix!=='life' || !Object.hasOwn(lifeSteps,stage)) return unknownIssue;
+  if(stage==='dorm-power'){
+    const transfer:Record<string,string>={request:'电量平台的请求未能完成，尚无可展示的结果。',body:'读取电量平台的响应正文时失败。',decode:'电量平台的响应未能成功解码。'};
+    if(Object.hasOwn(transfer,cause)) return {title:transfer[cause],help:'可通过学校后勤用电指南核对同一宿舍；仅凭此代码不能断定是证书问题。',diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
+  }
   let reason: Pick<Issue,'title'|'help'>;
   if (Object.hasOwn(lifeCauses,cause)) reason=lifeCauses[cause];
   else {

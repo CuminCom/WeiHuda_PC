@@ -1,0 +1,196 @@
+diff --git a/src/netflow/login.rs b/src/netflow/login.rs
+index 4304f6b..989c463 100644
+--- a/src/netflow/login.rs
++++ b/src/netflow/login.rs
+@@ -8,6 +8,26 @@ use reqwest::header::{COOKIE, HeaderMap, SET_COOKIE};
+ const NETFLOW_URL: &str =
+     "http://cas.hnu.edu.cn/application/sso.zf?login=B5712DC2FA281C96E053026B3E0A80A6";
+ 
++/// CAS 已签发、等待校园网验证的一次性登录请求；不公开或记录其中的凭据。
++pub struct NetflowLogin {
++    validation: reqwest_middleware::RequestBuilder,
++}
++
++impl NetflowLogin {
++    fn from_ticket(s_ticket: &str, cookies: &str, login_id: &str) -> Self {
++        let validation = client
++            .get("http://ll.hnu.edu.cn/login/validate")
++            .header(COOKIE, cookies)
++            .form(&[
++                ("s_ticket", s_ticket),
++                ("login_id", login_id),
++                ("password", ""),
++                ("null", ""),
++            ]);
++        Self { validation }
++    }
++}
++
+ /// 校园网流量系统的令牌
+ #[derive(Debug, Clone)]
+ pub struct NetflowToken {
+@@ -35,16 +55,24 @@ impl NetflowToken {
+     pub async fn acquire_by_cas_login(
+         cas_token: &CasToken,
+     ) -> Result<Self, crate::Error<cas::error::TokenExpired>> {
++        let login = Self::begin_login(cas_token).await?;
++        Self::finish_login(login).await
++    }
++
++    /// 向 CAS 取票。返回时尚未发送校园网验证请求，可单独对本阶段设置超时。
++    pub async fn begin_login(
++        cas_token: &CasToken,
++    ) -> Result<NetflowLogin, crate::Error<cas::error::TokenExpired>> {
+         let (s_ticket, cookies) = cas_token.get_sticket(NETFLOW_URL).await?;
+-        let res = client
+-            .get("http://ll.hnu.edu.cn/login/validate")
+-            .header(COOKIE, &cookies)
+-            .form(&[
+-                ("s_ticket", s_ticket.as_str()),
+-                ("login_id", cas_token.stu_id()),
+-                ("password", ""),
+-                ("null", ""),
+-            ])
++        Ok(NetflowLogin::from_ticket(&s_ticket, &cookies, cas_token.stu_id()))
++    }
++
++    /// 消耗本次登录请求，到校园网验票并检查认证 Cookie；不会重新向 CAS 取票。
++    pub async fn finish_login(
++        login: NetflowLogin,
++    ) -> Result<Self, crate::Error<cas::error::TokenExpired>> {
++        let res = login
++            .validation
+             .send()
+             .await
+             .network_err()?
+@@ -114,6 +142,26 @@ mod tests {
+         NetflowToken::from_validation_headers(&headers)
+     }
+ 
++    #[test]
++    fn prepared_validation_keeps_credentials_out_of_url() {
++        // 只构造请求，不调用 send；HTTPS 升级仍由原有 SchoolTransport 负责。
++        let req = NetflowLogin::from_ticket("a+b&c=", "sid=fixture", "u 01")
++            .validation
++            .build()
++            .expect("synthetic request");
++        assert_eq!(req.method(), reqwest::Method::GET);
++        assert_eq!(req.url().as_str(), "http://ll.hnu.edu.cn/login/validate");
++        assert_eq!(req.headers()[COOKIE], "sid=fixture");
++        assert_eq!(
++            req.headers()[reqwest::header::CONTENT_TYPE],
++            "application/x-www-form-urlencoded"
++        );
++        assert_eq!(
++            req.body().and_then(reqwest::Body::as_bytes),
++            Some(b"s_ticket=a%2Bb%26c%3D&login_id=u+01&password=&null=".as_slice())
++        );
++    }
++
+     #[test]
+     fn auth_is_selected_by_name_not_position() {
+         let token = validate(&["sid=fake; Path=/", ".ASPXAUTH=old", ".ASPXAUTH=new==; Path=/", "other=last"]).expect("issued");
+diff --git a/src/utils/request/mod.rs b/src/utils/request/mod.rs
+index bbb468d..5ce136c 100644
+--- a/src/utils/request/mod.rs
++++ b/src/utils/request/mod.rs
+@@ -16,7 +16,8 @@ pub static CLIENT: LazyLock<reqwest_middleware::ClientWithMiddleware> = LazyLock
+         .connection_verbose(false)
+         // 设置超时是重要的，避免超时中间件触发后任务仍在进行
+         .timeout(Duration::from_secs(60))
+-        .connect_timeout(Duration::from_secs(2))
++        // Campus VPN routes may need more than two seconds; every desktop query also has a total deadline.
++        .connect_timeout(Duration::from_secs(8))
+         .pool_idle_timeout(Duration::from_secs(20))
+         .pool_max_idle_per_host(2000)    // 部署到生产环境一定要适当调整，Linux系统默认TCP上限是1024，本程序大致访问6个host左右，设置一个合理值不要超过上限，如系统没有网络调优情况下可设置为100
+         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36")  // 必须加才会通过cas的验证
+diff --git a/src/wxpay/electricity/fetch.rs b/src/wxpay/electricity/fetch.rs
+index 94100f6..1fde62f 100644
+--- a/src/wxpay/electricity/fetch.rs
++++ b/src/wxpay/electricity/fetch.rs
+@@ -1,23 +1,34 @@
+ use crate::{
+-    error::{CheckStatusCodeErr, MapNetworkErr, MapUnexpectedErr},
++    error::{CheckStatusCodeErr, MapNetworkErr},
+     utils::client,
+ };
++use reqwest::header::REFERER;
++use reqwest_middleware::RequestBuilder;
+ use std::convert::Infallible;
+ 
+-const QUERY_URL: &str = "http://wxpay.hnu.edu.cn/api/appElectricCharge/checkRoomNo";
++const QUERY_URL: &str = "https://wxpay.hnu.edu.cn/api/appElectricCharge/checkRoomNo";
++const HOME_URL: &str = "https://wxpay.hnu.edu.cn/electricCharge/home/";
++
++fn electricity_request(park: u8, building: &str, room: &str) -> RequestBuilder {
++    let park = park.to_string();
++    client
++        .get(QUERY_URL)
++        .query(&[
++            ("parkNo", park.as_str()),
++            ("buildingNo", building),
++            ("rechargeType", "2"),
++            ("roomNo", room),
++        ])
++        .header(REFERER, HOME_URL)
++        .header("X-Requested-With", "XMLHttpRequest")
++}
+ 
+ pub async fn electricity(
+     park: u8,
+     building: &str,
+     room: &str,
+ ) -> Result<String, crate::Error<Infallible>> {
+-    client
+-        .get(format!(
+-            "{}?parkNo={}&buildingNo={}&rechargeType=2&roomNo={}",
+-            QUERY_URL, park, building, room
+-        ))
+-        .header("referer", "http://wxpay.hnu.edu.cn/electricCharge/home/")
+-        .header("X-Requested-With", "XMLHttpRequest")
++    electricity_request(park, building, room)
+         .send()
+         .await
+         .network_err()?
+@@ -25,5 +36,40 @@ pub async fn electricity(
+         .await?
+         .text()
+         .await
+-        .unexpected_err()
++        .map_err(crate::Error::Network)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn builds_same_origin_https_get_with_exactly_four_encoded_fields() {
++        // Build only: these synthetic identifiers never leave the process.
++        let building = "测试#楼 +%/";
++        let room = "A&roomNo=other?# +%2F";
++        let req = electricity_request(7, building, room).build().unwrap();
++        let url = req.url();
++        assert_eq!(req.method(), reqwest::Method::GET);
++        assert!(req.body().is_none());
++        assert_eq!(url.scheme(), "https");
++        assert_eq!(url.host_str(), Some("wxpay.hnu.edu.cn"));
++        assert_eq!(url.path(), "/api/appElectricCharge/checkRoomNo");
++        assert!(url.fragment().is_none());
++        let referer = req.headers()[REFERER].to_str().unwrap();
++        assert_eq!(referer, "https://wxpay.hnu.edu.cn/electricCharge/home/");
++        assert_eq!(reqwest::Url::parse(referer).unwrap().origin(), url.origin());
++        assert_eq!(req.headers()["X-Requested-With"], "XMLHttpRequest");
++        let mut fields = url.query_pairs();
++        for (key, value) in [
++            ("parkNo", "7"),
++            ("buildingNo", building),
++            ("rechargeType", "2"),
++            ("roomNo", room),
++        ] {
++            let (k, v) = fields.next().expect("missing query field");
++            assert_eq!((k.as_ref(), v.as_ref()), (key, value));
++        }
++        assert!(fields.next().is_none());
++    }
+ }

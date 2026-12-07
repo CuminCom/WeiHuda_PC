@@ -42,6 +42,8 @@ function ServiceQuery({root,call,loadTerm}:{root:Op;call:Call;loadTerm:LoadTerm}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
       {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}
       <p>{current.issue.help}</p>
+      {op==='electricity' && <p>可对照<a href="https://hqfw.hnu.edu.cn/info/1010/1129.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校后勤用电指南</a>中的官方入口，无需购电。</p>}
+      {op.startsWith('net_') && <p>可在同一台电脑打开<a href="https://its.hnu.edu.cn/fwzn/xsfwlink/xywyw.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校校园网业务指南</a>，按说明从个人门户进入校园网业务核对。</p>}
       {current.issue.diagnostic && <p>可回报代码：<code>{current.issue.diagnostic.code}</code></p>}
       {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
     {current?.state==='done' && <Results key={seq.current} op={op} data={current.data} actionFor={actionFor}/>}

@@ -68,7 +68,8 @@ fn valid_restored_ticket(raw:&str)->bool {
 }
 #[tauri::command]
 fn open_reference(url:String)->Result<(),String>{
-    const APPROVED:[&str;7]=[
+    const APPROVED:[&str;10]=[
+        "https://its.hnu.edu.cn/fwzn/xsfwlink/hdyx.htm", "https://hqfw.hnu.edu.cn/info/1010/1129.htm", "https://its.hnu.edu.cn/fwzn/xsfwlink/xywyw.htm",
         "https://jwc.hnu.edu.cn/info/1126/11943.htm","https://jwc.hnu.edu.cn/info/1172/14651.htm",
         "https://www.moe.gov.cn/jyb_xxgk/xxgk/neirong/fenlei/sxml_twyjy/twyjy_tyws/tyws_xgzc/201407/t20140708_171692.html",
         "https://www.csh.moe.edu.cn/wtzx/bz/20141226/2c909e854a84301a014a8440b4d2000f.html",

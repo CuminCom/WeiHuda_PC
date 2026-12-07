@@ -7,3 +7,5 @@
 - 安装包内 source/WeiHuda_PC-source.zip 提供本项目源码、可编译的上游代码、许可证及构建脚本。原始测试夹具可从上游固定提交获取。版本仓库：https://github.com/CuminCom/WeiHuda_PC 。从随附源码开始构建无需访问此仓库。
 
 0.1.2 另有顺序应用的 scripts/hnu-query-life.patch；源码归档包含运行实现和新合成用例，排除原始响应及含样例标识的上游测试模块。
+
+0.1.3 的 scripts/hnu-query-field.patch 仅改变校园网两阶段调用接口、宿舍电量请求构造和客户端连接等待时限。

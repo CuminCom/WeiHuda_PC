@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "微湖大",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "identifier": "org.weihuda.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
