@@ -39,7 +39,11 @@ function ServiceQuery({root,call,loadTerm}:{root:Op;call:Call;loadTerm:LoadTerm}
     {op.startsWith('lab_') && <div className="sv-lab-note"><strong>实验平台使用独立认证</strong><p>本版不接收实验平台口令。若查询受限，请在学校物理实验平台人工查看，或咨询<a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>。</p><details><summary>显示学校入口地址</summary>https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm</details></div>}
     <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} onChange={clear} onQuery={args=>void run({op:root,args,context:''},[])}/></div>
     {current?.state==='busy' && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong><p>正在等待学校系统返回结果。</p></div>}
-    {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong><p>{current.issue.help}</p>{!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
+    {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
+      {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}
+      <p>{current.issue.help}</p>
+      {current.issue.diagnostic && <p>可回报代码：<code>{current.issue.diagnostic.code}</code></p>}
+      {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
     {current?.state==='done' && <Results key={seq.current} op={op} data={current.data} actionFor={actionFor}/>}
   </article>;
 }

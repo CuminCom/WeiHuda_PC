@@ -58,6 +58,40 @@ test('native error classifications are distinct and never expose upstream respon
   assert.doesNotMatch(JSON.stringify(problem({message:'unexpected private detail'})),/private detail/);
 });
 
+test('each life stage and cause has a readable diagnosis and an exact reportable code',()=>{
+  const stages={
+    'portal-login':/登录.*门户/, 'card-balance':/校园卡余额/, 'card-history':/校园卡流水/, 'mail-count':/门户.*未读/,
+    'dorm-login':/登录.*学工/, 'dorm-record':/宿舍登记/, 'dorm-power':/宿舍电量/, 'net-login':/登录.*校园网/,
+    'net-usage':/本月.*用量/, 'net-orders':/账单/, 'net-month':/按月.*明细/, 'net-day':/按日.*明细/,
+    'net-overdue':/欠费/, 'net-lock':/锁定/,
+  };
+  const causes={timeout:/超时/,connect:/连接/,network:/网络传输/,redirect:/转到/,html:/网页/,format:/数据格式/,
+    protocol:/协议/,policy:/策略/,rejected:/明确拒绝.*业务/};
+  for(let n=400;n<=599;n++) causes[`http-${n}`]=new RegExp(`${n===401||n===403?'拒绝访问':n<500?'未接受查询请求':'处理请求时出错'}.*HTTP ${n}`);
+  for(const [stage,step] of Object.entries(stages)) for(const [cause,reason] of Object.entries(causes)) {
+    const code=`life:${stage}:${cause}`, issue=problem(code);
+    assert.equal(issue.diagnostic?.code,code);assert.match(issue.diagnostic.step,step);
+    assert.match(issue.title,reason);assert.match(issue.help,/请/);assert.equal(issue.kind,undefined);
+  }
+  const code='life:mail-count:http-403';
+  for(const err of [new Error(code),{message:code},{code,message:'Cookie=PRIVATE'}]) assert.deepEqual(problem(err),problem(code));
+});
+test('untrusted messages cannot supply suffixes, spoof stages or smuggle a reportable code',()=>{
+  const fallback=problem('unclassified');
+  for(const raw of [
+    'life::timeout','life:__proto__:timeout','life:constructor:network','life:mail-count:toString',
+    'life:mail-count:http-399','life:mail-count:http-600','life:mail-count:http-0403','life:mail-count:http-4e2',
+    'LIFE:mail-count:timeout','life:MAIL-COUNT:timeout','life:mail-count:TIMEOUT','prefix life:mail-count:timeout',
+    'life:mail-count:timeout:', 'life:mail-count:rejected:no-record', 'life:mail-count:http-403\n',
+    'life:mail-count:http-403\u0000','life:mail-count:http-403?ticket=PRIVATE','life:mail-count:network Cookie=PRIVATE',
+    'life:mail-count:html\n<script>PRIVATE</script>', 'life:mail-count:auth-expired', 'life:PRIVATE:format',
+  ]) {
+    for(const error of [raw,new Error(raw),{message:raw}]) assert.deepEqual(problem(error),fallback);
+  }
+  for(const error of [new Error('https://example.invalid/?ticket=PRIVATE'),{message:'no-record: PRIVATE',stack:'PRIVATE'}])
+    assert.doesNotMatch(JSON.stringify(problem(error)),/PRIVATE|example\.invalid/);
+});
+
 // The date ranges here are synthetic, not a local calendar bundled in the product.
 test('current query semester follows campus calendar, including both vacations and cross-year start',async()=>{
   const {termLoader}=await import('./termDefaults.ts');

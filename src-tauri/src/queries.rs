@@ -70,6 +70,39 @@ fn output<T: Serialize, E: QueryIssue>(r: Result<T, hnu_query::Error<E>>) -> Res
     serde_json::to_value(r.map_err(safe_error)?).map_err(|_| UPSTREAM.into())
 }
 
+// Only compile-time stage names and a finite cause vocabulary cross IPC. Never format the
+// original error: even its Display and URL may contain a ticket or the user's records.
+fn life_error<E: QueryIssue>(stage: &'static str, e: hnu_query::Error<E>) -> String {
+    use hnu_query::Error::*;
+    let cause=match e {
+        Other(issue)=>return issue.safe().into(),
+        Network(e) if e.is_timeout()=>"timeout",
+        Network(e) if e.is_connect()=>"connect",
+        Network(_)=>"network",
+        Unexpected(e)=>match e.status(){
+            Some(300..=399)=>"redirect",
+            Some(n @ 400..=599)=>return format!("life:{stage}:http-{n}"),
+            _ if e.returned_html()=>"html",
+            _ if e.service_rejected()=>"rejected",
+            _ if e.blocked_destination()=>"policy",
+            _=>"protocol",
+        },
+        Parse(e)=>{
+            let body=e.data().trim_start_matches('\u{feff}').trim_start();
+            if ["<!doctype html","<html","<head","<body"].iter().any(|tag|body.get(..tag.len()).is_some_and(|prefix|prefix.eq_ignore_ascii_case(tag))){"html"}else{"format"}
+        }
+    };
+    format!("life:{stage}:{cause}")
+}
+async fn life_step<T,E:QueryIssue>(stage:&'static str, work:impl Future<Output=Result<T,hnu_query::Error<E>>>)->Result<T,String>{
+    tokio::time::timeout(std::time::Duration::from_secs(30),work).await
+        .map_err(|_|format!("life:{stage}:timeout"))?.map_err(|e|life_error(stage,e))
+}
+async fn life_read<T:Serialize,E:QueryIssue>(stage:&'static str, work:impl Future<Output=Result<T,hnu_query::Error<E>>>)->Result<Value,String>{
+    serde_json::to_value(life_step(stage,work).await?).map_err(|_|format!("life:{stage}:format"))
+}
+pub fn has_life_timeouts(op:&str)->bool{matches!(op,"card_balance"|"card_history"|"email_unread"|"electricity"|"net_usage"|"net_orders"|"net_overdue"|"net_lock"|"net_month_detail"|"net_day_detail")}
+
 // Parse and validate the entire argument object before any ticket exchange. In
 // particular, no caller-supplied account, room, URL or credential is forwarded.
 fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
@@ -192,48 +225,48 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
         }
         "card_balance" | "email_unread" => {
             read::<Empty>(args)?;
-            let token = ticket!(pt::login::PtToken);
-            if op == "card_balance" { output(pt::get_card_info(&token).await) }
-            else { output(pt::get_unread_email_count(&token).await) }
+            let token = life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            if op == "card_balance" { life_read("card-balance",pt::get_card_info(&token)).await }
+            else { life_read("mail-count",pt::get_unread_email_count(&token)).await }
         }
         "card_history" => {
             let a: History = read(args)?;
             check(date(a.year, a.month, 1))?;
-            let token = ticket!(pt::login::PtToken);
-            output(pt::get_card_history(&token, a.year, a.month, a.history_type).await)
+            let token = life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            life_read("card-history",pt::get_card_history(&token, a.year, a.month, a.history_type)).await
         }
         "electricity" => {
             read::<Empty>(args)?;
-            let token = ticket!(xgxt::login::XgxtToken);
+            let token = life_step("dorm-login",xgxt::login::XgxtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
             // Don't expose the profile (phone, email, account, room etc.) to IPC.
-            let dorm = xgxt::get_person_info(&token).await.map_err(safe_error)?.dormitory
+            let dorm = life_step("dorm-record",xgxt::get_own_dormitory(&token)).await?
                 .ok_or("no-record: 学工系统未登记宿舍，暂无可查询的宿舍电量。")?;
             if !dorm.successfully_parsed() || dorm.room().trim().is_empty() {
                 return Err("restricted: 暂不能识别学校登记的宿舍，请到官方平台查看电量。".into());
             }
-            output(wxpay::get_electricity(dorm).await)
+            life_read("dorm-power",wxpay::get_electricity(dorm)).await
         }
         "net_usage" | "net_orders" | "net_overdue" | "net_lock" => {
             read::<Empty>(args)?;
-            let token = ticket!(netflow::login::NetflowToken);
+            let token = life_step("net-login",netflow::login::NetflowToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
             match op {
-                "net_usage" => output(netflow::get_this_month_info(&token).await),
-                "net_orders" => output(netflow::get_order(&token).await),
-                "net_overdue" => output(netflow::get_overdue_payment(&token).await),
-                _ => output(netflow::get_unlock_status(&token).await),
+                "net_usage" => life_read("net-usage",netflow::get_this_month_info(&token)).await,
+                "net_orders" => life_read("net-orders",netflow::get_order(&token)).await,
+                "net_overdue" => life_read("net-overdue",netflow::get_overdue_payment(&token)).await,
+                _ => life_read("net-lock",netflow::get_unlock_status(&token)).await,
             }
         }
         "net_month_detail" => {
             let a: Month = read(args)?;
             check(date(a.year, a.month, 1))?;
-            let token = ticket!(netflow::login::NetflowToken);
-            output(netflow::get_month_detail(&token, a.year, a.month).await)
+            let token = life_step("net-login",netflow::login::NetflowToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            life_read("net-month",netflow::get_month_detail(&token, a.year, a.month)).await
         }
         "net_day_detail" => {
             let a: Day = read(args)?;
             check(date(a.year, a.month, a.day))?;
-            let token = ticket!(netflow::login::NetflowToken);
-            output(netflow::get_day_detail(&token, a.year, a.month, a.day).await)
+            let token = life_step("net-login",netflow::login::NetflowToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
+            life_read("net-day",netflow::get_day_detail(&token, a.year, a.month, a.day)).await
         }
         "get_lab_schedule" | "lab_schedule" | "lab_semesters" | "lab_courses" | "lab_grades" | "lab_virtual_grades" => Err(LAB.into()),
         "calendar_source" => calendar(read::<Year>(args)?.xn),
@@ -287,6 +320,13 @@ mod tests {
         assert_eq!(dispatch(None,"<private>",json!({})).await.unwrap_err(),UNKNOWN);
     }
 
+    #[tokio::test]
+    async fn life_codes_are_scoped_and_a_service_expiry_does_not_log_out_the_user(){
+        let err=life_step("portal-login",async { Err::<(),_>(hnu_query::Error::Other(hnu_query::cas::error::TokenExpired)) }).await;
+        assert_eq!(err.unwrap_err(),AUTH);
+        assert_eq!(life_error("dorm-record",hnu_query::Error::Other(hnu_query::hdjw::error::TokenExpired)),SERVICE);
+        assert!(has_life_timeouts("net_orders")); assert!(!has_life_timeouts("grades"));
+    }
     #[test]
     fn room_query_uses_big_periods_not_timetable_periods() {
         let mut a: Rooms = read(json!({"xn":2026,"xq":1,"week":0,"day":1,"building_id":"106","time":[1,2]})).unwrap();

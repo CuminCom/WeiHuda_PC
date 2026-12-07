@@ -13,7 +13,7 @@ const {outputFiles} = await build({stdin:{contents:`import {createRoot} from 're
  window.mountServices=(page,key='session')=>root.render(<StrictMode><Services key={key} page={page} call={call}/></StrictMode>);window.mountServices('academic');`,loader:'tsx',resolveDir:process.cwd()},bundle:true,format:'iife',jsx:'automatic',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
 const browser=await chromium.launch({channel:process.env.WH_TEST_BROWSER||'msedge',headless:true});
 try {
-  const page=await browser.newPage({viewport:{width:1366,height:768}});page.setDefaultTimeout(4500);
+  const page=await browser.newPage({offline:true,viewport:{width:1366,height:768}});page.setDefaultTimeout(4500);
   await page.clock.setFixedTime(new Date('2026-12-07T04:00:00Z'));
   const errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.setContent('<html lang="zh"><head><meta charset="utf-8"></head><body style="margin:0"><main id="root" style="padding:16px;margin-left:18%"></main></body></html>');
@@ -39,7 +39,25 @@ try {
   await page.evaluate(()=>window.mountServices('life'));await btn('校园卡流水').click();await answer('card_history',{total:0,count:0,items:[]});await page.getByLabel('查询月份').fill('2026-03');await page.getByLabel('流水类型').selectOption('Recharge');await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['card_history',{year:2026,month:3,history_type:'Recharge'}]);
   // Changing an input invalidates the pending query. A delayed result must neither overwrite nor flash.
   await page.evaluate(()=>{window.answers.card_history=()=>new Promise(r=>window.finishOld=r)});await activeQuery();await expect(page.getByText('正在查询校园卡流水…',{exact:true})).toBeVisible();await page.getByLabel('查询月份').fill('2026-04');await page.evaluate(()=>window.finishOld({total:999,count:1,items:[{name:'旧记录不可见',date_time:'date',amount:999}]}));await expect(page.getByText('旧记录不可见')).toHaveCount(0);
-  await btn('校园邮箱').click();await answer('email_unread',0);await activeQuery();await expect(page.getByText('0 封',{exact:true})).toBeVisible();await answer('email_unread',null);await activeQuery();await expect(page.getByText('未返回数量',{exact:true})).toBeVisible();
+  await btn('校园邮箱').click();
+  const mail=page.getByRole('region',{name:'未读邮件查询结果'});
+  for(const n of [0,3]) {
+    await answer('email_unread',n);await activeQuery();await expect(mail.getByText(`${n} 封`,{exact:true})).toBeVisible();
+    await expect(mail.getByText(/学校门户报告的未读数.*未登录邮箱独立核对/)).toBeVisible();
+  }
+  await answer('email_unread',null);await activeQuery();await expect(mail.getByText('未返回数量',{exact:true})).toBeVisible();
+  await expect(mail.getByRole('status')).toContainText('学校门户未提供未读数');await expect(mail).not.toContainText(/\d+\s*(封|条记录)/);
+  const rejectMail=raw=>page.evaluate(raw=>{window.answers.email_unread=()=>Promise.reject(new Error(raw))},raw);
+  const alert=page.getByRole('alert');
+  for(const [cause,reason] of [['timeout','超时'],['http-403','拒绝访问'],['http-503','HTTP 503'],['format','数据格式'],['rejected','明确拒绝']]) {
+    const code=`life:mail-count:${cause}`;await rejectMail(code);await activeQuery();
+    await expect(alert).toContainText(reason);await expect(alert).toContainText('失败步骤：从学校门户读取未读邮件数');
+    await expect(alert.locator('code')).toHaveText(code);await expect(mail).toHaveCount(0);
+  }
+  for(const raw of ['life:mail-count:timeout:Cookie=PRIVATE','life:PRIVATE:http-401','life:mail-count:http-403\nPRIVATE','unexpected PRIVATE']) {
+    await rejectMail(raw);await activeQuery();await expect(alert).toContainText('查询未完成');
+    await expect(alert.locator('code')).toHaveCount(0);assert.doesNotMatch(await page.locator('main').innerHTML(),/PRIVATE|life:|可回报代码/);
+  }
   await btn('宿舍水电').click();await page.evaluate(()=>{window.answers.electricity=()=>Promise.reject(new Error('network: private diagnostics'))});await activeQuery();await expect(page.getByRole('alert')).toContainText('无法连接学校系统');await expect(page.getByText(/private diagnostics/)).toHaveCount(0);
   await answer('electricity','仅测试的电量单位');await btn('重试本次查询').click();await expect(page.getByText('仅测试的电量单位',{exact:true})).toBeVisible();await page.evaluate(()=>window.mountServices('life','new-session'));await expect(page.getByText('仅测试的电量单位')).toHaveCount(0);await expect(page.getByRole('heading',{name:'校园卡余额'})).toBeVisible();
   assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.writes),[]);console.log('PASS: args, drilldowns, table filter, focus/Escape, read-only restriction, sources, empty/zero/error, retry, stale responses, account remount, three layouts.');

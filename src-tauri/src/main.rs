@@ -58,7 +58,8 @@ async fn logout(st:State<'_,AppState>)->Result<(),String>{let mut s=st.session.l
 #[tauri::command]
 async fn query(op:String,args:Value,st:State<'_,AppState>)->Result<Value,String>{
  let (t,epoch)={let s=st.session.lock().await;(s.active.clone().ok_or(NOT_LOGGED)?,s.generation)};
- let r=timeout(Duration::from_secs(35),queries::query(&t,&op,args)).await.map_err(|_|NET.to_string())?;
+ let work=queries::query(&t,&op,args); // Life operations have per-stage timeouts and safe diagnostic codes.
+ let r=if queries::has_life_timeouts(&op){work.await}else{timeout(Duration::from_secs(35),work).await.map_err(|_|NET.to_string())?};
  let mut s=st.session.lock().await;if s.generation!=epoch{return Err("账号已切换，本次查询已取消。".into())}
  if r.as_ref().is_err_and(|e|e.starts_with("auth-expired:")){s.active=None;s.generation=s.generation.wrapping_add(1);st.vault.clear()?;}r
 }

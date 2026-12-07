@@ -1,0 +1,1852 @@
+diff --git a/src/cas/login.rs b/src/cas/login.rs
+index 0da8b8b..2b528e7 100644
+--- a/src/cas/login.rs
++++ b/src/cas/login.rs
+@@ -257,7 +257,7 @@ impl CasToken {
+         let status = res.status();
+         // 状态码为 4xx 和 5xx，都保守地认为是令牌过期了
+         // 后续可能还要再验证一下有没有必要这么保守
+-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::OK {
++        if status == StatusCode::UNAUTHORIZED {
+             #[cfg(feature = "tracing")]
+             {
+                 let body = res.text().await.unwrap_or_default();
+@@ -265,6 +265,14 @@ impl CasToken {
+             }
+             return Err(crate::Error::Other(TokenExpired));
+         }
++        if status == StatusCode::OK {
++            let url=res.url().clone();
++            if crate::netflow::sticket::requires_login(&url,&res.text().await.unexpected_err()?) {
++                return Err(crate::Error::Other(TokenExpired));
++            }
++            return Err("统一认证没有返回票据跳转").unexpected_err();
++        }
++        let res=res.status_code_err().await?;
+         if status != StatusCode::FOUND {
+             #[cfg(feature = "tracing")]
+             {
+@@ -309,32 +317,12 @@ impl CasToken {
+         &self,
+         service_url: &str,
+     ) -> Result<(String, String), crate::Error<TokenExpired>> {
+-        // 后面可能会进行多次重定向才能拿到 s_ticket，由于目前 client
+-        // 关闭了跟随重定向，所以我们手动模拟
+-        let mut now_url = service_url.to_string();
++        use crate::netflow::sticket;
++        let mut url = sticket::destination(reqwest::Url::parse(service_url).unexpected_err()?)?;
+         let mut cookies = self.cookie.clone();
+-        let mut s_ticket = None;
+-        // 分析的是大概重定向 4 次就可以拿到 s_ticket，为了保险起见多循环几次（中间拿到 s_ticket
+-        // 就会 break）
+-        //
+-        // 这里的重定向次数似乎是因人而异的，原因不明
+         for _attempt in 0..6 {
+-            obs::debug!(attempt = %_attempt, url = %now_url, "redirect");
+-            if now_url.starts_with("https://cas.hnu.edu.cn/sprcialapp/zf_form/index.zf") {
+-                s_ticket = Some(
+-                    now_url
+-                        .split('&')
+-                        .find(|s| s.starts_with("s_ticket="))
+-                        .and_then(|s| s.split('=').nth(1))
+-                        .ok_or("malformed s_ticket parameter")
+-                        .unexpected_err()?,
+-                );
+-                obs::debug!("s_ticket_found");
+-                obs::record!(redirect_count = _attempt);
+-                break;
+-            }
+             let res = client
+-                .get(&now_url)
++                .get(url)
+                 .header(COOKIE, &cookies)
+                 .send()
+                 .await
+@@ -343,43 +331,28 @@ impl CasToken {
+                 .await?;
+             let status = res.status();
+             if status == StatusCode::OK {
+-                #[cfg(feature = "tracing")]
+-                {
+-                    let body = res.text().await.unwrap_or_default();
+-                    obs::error!(body = %body, "token_expired_by_status_ok");
++                let page = res.url().clone();
++                if sticket::requires_login(&page, &res.text().await.unexpected_err()?) {
++                    return Err(crate::Error::Other(TokenExpired));
+                 }
+-                return Err(crate::Error::Other(TokenExpired));
+-            }
+-            if status != StatusCode::FOUND {
+-                #[cfg(feature = "tracing")]
+-                {
+-                    let body = res.text().await.unwrap_or_default();
+-                    obs::error!(status = %status, body = %body, "unexpected_status");
++            } else if sticket::is_redirect(status) {
++                let location = res.headers().get(LOCATION).ok_or("统一认证缺少跳转地址")
++                    .unexpected_err()?.to_str().unexpected_err()?;
++                url = sticket::redirect(res.url(), location)?;
++                for cookie in cookie_parser(res.headers().get_all(SET_COOKIE)) {
++                    if !cookies.is_empty() {
++                        cookies.push_str("; ");
++                    }
++                    cookies.push_str(&cookie);
+                 }
+-                return Err(format!(
+-                    "获取s_ticket时失败，HTTP代码: {}, url: {}",
+-                    status, now_url
+-                ))
+-                .unexpected_err();
++                if let Some(value) = sticket::ticket(&url)? {
++                    obs::record!(redirect_count = _attempt + 1);
++                    return Ok((value, cookies));
++                }
++                continue;
+             }
+-            now_url = res
+-                .headers()
+-                .get(LOCATION)
+-                .ok_or("获取重定向链接失败")
+-                .unexpected_err()?
+-                .to_str()
+-                .unexpected_err()?
+-                .to_string();
+-            cookies = format!(
+-                "{}; {}",
+-                cookies,
+-                cookie_parser(res.headers().get_all(SET_COOKIE)).join("; ")
+-            );
++            return Err(format!("获取 s_ticket 时收到非预期响应：HTTP {status}")).unexpected_err();
+         }
+-        let s_ticket = s_ticket
+-            .ok_or("获取s_ticket失败，未找到s_ticket")
+-            .unexpected_err()?
+-            .to_string();
+-        Ok((s_ticket, cookies))
++        Err("统一认证跳转超过上限，未获得 s_ticket").unexpected_err()
+     }
+ }
+diff --git a/src/error.rs b/src/error.rs
+index 453bdd3..899333c 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -46,7 +46,35 @@ pub struct UnexpectedError {
+     column: u32,
+ }
+ 
++// Desktop diagnostics contain only the HTTP status, never the URL, headers or body.
++#[derive(Debug,thiserror::Error)]
++#[error("school HTTP status {0}")]
++struct SchoolStatus(u16);
++#[derive(Debug,thiserror::Error)]
++#[error("school service rejected the operation")]
++struct ServiceRejected;
++#[derive(Debug,thiserror::Error)]
++#[error("HTML document where JSON was expected")]
++struct HtmlReply;
++// Classify a non-JSON document without retaining or returning its contents.
++#[track_caller]
++pub(crate) fn invalid_json<E: StdError>(reason:&str,body:&str)->Error<E>{
++    let body=body.trim_start().trim_start_matches('\u{feff}').trim_start();
++    if ["<!doctype html","<html","<body","<head"].iter().any(|tag|body.get(..tag.len()).is_some_and(|p|p.eq_ignore_ascii_case(tag))){
++        let loc=std::panic::Location::caller();
++        Error::Unexpected(UnexpectedError{error:Box::new(HtmlReply),file:loc.file().into(),line:loc.line(),column:loc.column()})
++    }else{parse_err(reason,"")}
++}
++#[track_caller]
++pub(crate) fn service_rejected<E: StdError>() -> Error<E> {
++    let loc=std::panic::Location::caller();
++    Error::Unexpected(UnexpectedError{error:Box::new(ServiceRejected),file:loc.file().into(),line:loc.line(),column:loc.column()})
++}
+ impl UnexpectedError {
++    pub fn status(&self)->Option<u16>{self.error.downcast_ref::<SchoolStatus>().map(|s|s.0)}
++    pub fn returned_html(&self)->bool{self.error.is::<HtmlReply>()}
++    pub fn service_rejected(&self)->bool{self.error.is::<ServiceRejected>()}
++    pub fn blocked_destination(&self)->bool{self.error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied)}
+     /// 抛出错误的代码文件路径
+     pub fn file(&self) -> &str {
+         &self.file
+@@ -216,7 +244,14 @@ impl CheckStatusCodeErr for reqwest::Response {
+         let column = loc.column();
+         async move {
+             let status = self.status();
+-            if status.is_client_error() || status.is_server_error() {
++            // A 3xx is normal during SSO, not when a documented JSON data endpoint is read.
++            let url=self.url();
++            let data_api=match url.host_str(){
++                Some("pt.hnu.edu.cn"|"ll.hnu.edu.cn"|"wxpay.hnu.edu.cn")=>url.path().starts_with("/api/"),
++                Some("xgxt.hnu.edu.cn")=>url.path().starts_with("/zftal-xgxt-web/dynamic/form/group/"),
++                _=>false,
++            };
++            if status.is_client_error() || status.is_server_error() || (data_api && status.is_redirection()) {
+                 #[cfg(feature = "tracing")]
+                 {
+                     use crate::utils::obs;
+@@ -224,7 +259,7 @@ impl CheckStatusCodeErr for reqwest::Response {
+                     obs::error!(status = %status, body = %body, "status code error");
+                 }
+                 Err(Error::Unexpected(UnexpectedError {
+-                    error: format!("status code error: {status}").into(),
++                    error: Box::new(SchoolStatus(status.as_u16())),
+                     file,
+                     line,
+                     column,
+diff --git a/src/netflow/detail/parse.rs b/src/netflow/detail/parse.rs
+index ac5fed4..70a93a5 100644
+--- a/src/netflow/detail/parse.rs
++++ b/src/netflow/detail/parse.rs
+@@ -1,7 +1,5 @@
+ use super::{Detail, DetailItem};
+-use crate::error::{MapParseErr, parse_err};
+ use serde::Deserialize;
+-use serde_json::Value;
+ use std::convert::Infallible;
+ 
+ #[derive(Deserialize, Debug)]
+@@ -25,12 +23,7 @@ struct RawDetailItem {
+ 
+ /// `json_str` 为 [super::fetch::detail_by_month] 或 [super::fetch::detail_by_day] 的返回数据
+ pub fn detail(json_str: &str) -> Result<Detail, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<RawDetail>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析校园网流量详情", json_str))?;
++    let raw_data: RawDetail = super::super::response::data(json_str)?;
+     let res = Detail {
+         total: raw_data.AllTotal,
+         upload: raw_data.AllUpload,
+@@ -55,6 +48,14 @@ mod tests {
+     use super::*;
+     use crate::test::TestResult;
+ 
++    #[test]
++    fn nonzero_code_overrides_valid_data() -> TestResult<()> {
++        let mut reply: serde_json::Value = serde_json::from_str(include_str!("test_data/getfloatdetailbymonth.json"))?;
++        reply["code"] = 7.into();
++        assert!(matches!(detail(&reply.to_string()), Err(crate::Error::Unexpected(e)) if e.service_rejected()));
++        Ok(())
++    }
++
+     #[test]
+     fn test_convert_detail() -> TestResult<()> {
+         let detail = detail(include_str!("test_data/getfloatdetailbymonth.json"))?;
+diff --git a/src/netflow/login.rs b/src/netflow/login.rs
+index 675c83a..4304f6b 100644
+--- a/src/netflow/login.rs
++++ b/src/netflow/login.rs
+@@ -1,6 +1,6 @@
+ use crate::{
+     cas::{self, login::CasToken},
+-    error::{CheckStatusCodeErr, MapNetworkErr, MapParseErr, MapUnexpectedErr},
++    error::{CheckStatusCodeErr, MapNetworkErr, MapUnexpectedErr},
+     utils::{client, request::cookie_parser},
+ };
+ use reqwest::header::{COOKIE, HeaderMap, SET_COOKIE};
+@@ -50,24 +50,33 @@ impl NetflowToken {
+             .network_err()?
+             .status_code_err()
+             .await?;
+-        // 获取cookies
+-        let cookies = cookie_parser(res.headers().get_all(SET_COOKIE));
+-        // 保留Token，有三个.ASPXAUTH，
+-        // 只要最后面的一个（这里就不写死是cookies[0]和cookies[3]了）
+-        if cookies.is_empty() {
+-            return Err("获取到空的cookies").unexpected_err();
++        Self::from_validation_headers(res.headers())
++    }
++
++    fn from_validation_headers(response: &HeaderMap) -> Result<Self, crate::Error<cas::error::TokenExpired>> {
++        // Upstream documents repeated .ASPXAUTH. Select the last issuance
++        // *before* cookie_parser drops empty values: a final clear is not a token.
++        let mut selected = HeaderMap::new();
++        let mut last_auth = None;
++        for (i, header) in response.get_all(SET_COOKIE).iter().enumerate() {
++            if header.as_bytes().trim_ascii_start().starts_with(b".ASPXAUTH=") {
++                last_auth = Some(header);
++            } else if i == 0 {
++                // Keep the leading companion cookie used by upstream.
++                selected.append(SET_COOKIE, header.clone());
++            }
+         }
++        let auth = last_auth.ok_or("校园网验证未返回认证 Cookie").unexpected_err()?;
++        selected.append(SET_COOKIE, auth.clone());
++        let pairs = cookie_parser(selected.get_all(SET_COOKIE));
++        if !pairs.last().is_some_and(|p| p.starts_with(".ASPXAUTH=")) {
++            return Err("校园网认证 Cookie 已清除或无效").unexpected_err();
++        }
++        let mut value = reqwest::header::HeaderValue::from_str(&pairs.join("; "))
++            .map_err(|_| "校园网认证 Cookie 格式无效").unexpected_err()?;
++        value.set_sensitive(true);
+         let mut headers = HeaderMap::new();
+-        let first = cookies
+-            .first()
+-            .ok_or("missing first cookie")
+-            .unexpected_err()?;
+-        let last = cookies
+-            .last()
+-            .ok_or("missing last cookie")
+-            .unexpected_err()?;
+-        let cookies = format!("{first}; {last}");
+-        headers.insert(COOKIE, cookies.parse().parse_err(&cookies)?);
++        headers.insert(COOKIE, value);
+         Ok(Self { headers })
+     }
+     /// 从 [HeaderMap] 创建 [NetflowToken]
+@@ -94,8 +103,33 @@ impl NetflowToken {
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::*;
+     use crate::netflow::test::get_netflow_token;
+ 
++    fn validate(lines: &[&str]) -> Result<NetflowToken, crate::Error<cas::error::TokenExpired>> {
++        let mut headers = HeaderMap::new();
++        for line in lines {
++            headers.append(SET_COOKIE, line.parse().expect("synthetic cookie header"));
++        }
++        NetflowToken::from_validation_headers(&headers)
++    }
++
++    #[test]
++    fn auth_is_selected_by_name_not_position() {
++        let token = validate(&["sid=fake; Path=/", ".ASPXAUTH=old", ".ASPXAUTH=new==; Path=/", "other=last"]).expect("issued");
++        assert_eq!(token.headers()[COOKIE], "sid=fake; .ASPXAUTH=new==");
++        let single = validate(&[".ASPXAUTH=only"]).expect("single issuance");
++        assert_eq!(single.headers()[COOKIE], ".ASPXAUTH=only");
++    }
++
++    #[test]
++    fn companion_or_cleared_auth_is_not_login() {
++        assert!(validate(&[]).is_err());
++        assert!(validate(&["sid=only"]).is_err());
++        assert!(validate(&[".ASPXAUTH=old", ".ASPXAUTH=; Path=/"]).is_err());
++    }
++
++
+     #[tokio::test]
+     #[ignore]
+     async fn test_netflow() {
+diff --git a/src/netflow/mod.rs b/src/netflow/mod.rs
+index 6eb0b8b..b58b94c 100644
+--- a/src/netflow/mod.rs
++++ b/src/netflow/mod.rs
+@@ -2,6 +2,8 @@ pub mod detail;
+ pub mod login;
+ pub mod order;
+ pub mod pay_info;
++mod response;
++pub(crate) mod sticket;
+ pub mod this_month;
+ pub mod user_info;
+ 
+diff --git a/src/netflow/order/mod.rs b/src/netflow/order/mod.rs
+index 79f1fef..539695a 100644
+--- a/src/netflow/order/mod.rs
++++ b/src/netflow/order/mod.rs
+@@ -18,12 +18,12 @@ pub struct OrderItem {
+     pub time: String,
+     /// 使用的下载流量
+     ///
+-    /// 单位: 字节
+-    pub download_usage: usize,
++    /// 单位: 字节；未提供时为 `None`，不同于零流量。
++    pub download_usage: Option<usize>,
+     /// 使用的上传流量
+     ///
+-    /// 单位: 字节
+-    pub upload_usage: usize,
++    /// 单位: 字节；未提供时为 `None`，不同于零流量。
++    pub upload_usage: Option<usize>,
+     /// 超额流量
+     ///
+     /// 单位: GB
+diff --git a/src/netflow/order/parse.rs b/src/netflow/order/parse.rs
+index 8899abd..5ada1c7 100644
+--- a/src/netflow/order/parse.rs
++++ b/src/netflow/order/parse.rs
+@@ -1,8 +1,7 @@
+ use super::OrderItem;
+-use crate::error::{MapParseErr, parse_err};
++use crate::error::parse_err;
+ use chrono::NaiveDateTime;
+ use serde::Deserialize;
+-use serde_json::Value;
+ use std::convert::Infallible;
+ 
+ #[derive(Deserialize, Debug)]
+@@ -16,26 +15,30 @@ struct RawOrderItem {
+     Upload: Option<f64>,
+ }
+ 
++// The API encodes byte counts as JSON decimals (e.g. 0.0). Do not let a
++// saturating/truncating float cast turn a malformed count into valid usage.
++fn bytes(value: f64) -> Result<usize, crate::Error<Infallible>> {
++    if value >= 0.0 && value.fract() == 0.0 && value < (usize::MAX as f64 + 1.0) {
++        Ok(value as usize)
++    } else {
++        Err(parse_err("校园网账单字节数无效", ""))
++    }
++}
++
+ /// `json_str` 为 [super::fetch::order] 的返回数据
+ pub fn order(json_str: &str) -> Result<Vec<OrderItem>, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<Vec<RawOrderItem>>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析校园网订单", json_str))?;
++    let raw_data: Vec<RawOrderItem> = super::super::response::data(json_str)?;
+     raw_data
+         .into_iter()
+         .map(|item| {
+             Ok(OrderItem {
+                 time: item.Month,
+-                // 考虑到月流量应当不会超过约 8192TB，此处直接转换不会丢失精度
+-                download_usage: item.Download.unwrap_or_default() as usize,
+-                upload_usage: item.Upload.unwrap_or_default() as usize,
++                download_usage: item.Download.map(bytes).transpose()?,
++                upload_usage: item.Upload.map(bytes).transpose()?,
+                 over_usage: item.RealOverTraffic,
+                 should_pay: item.ShouldPay,
+                 update_time: NaiveDateTime::parse_from_str(&item.UpdateTime, "%Y-%m-%d %H:%M:%S")
+-                    .parse_err(&item.UpdateTime)?,
++                    .map_err(|_| parse_err("校园网账单更新时间格式不符", ""))?,
+             })
+         })
+         .collect()
+@@ -47,6 +50,32 @@ mod tests {
+     use crate::test::TestResult;
+     use chrono::NaiveDate;
+ 
++    #[test]
++    fn nonzero_code_overrides_valid_data() -> TestResult<()> {
++        let mut reply: serde_json::Value = serde_json::from_str(include_str!("test_data/getpagedlist.json"))?;
++        reply["code"] = 7.into();
++        assert!(matches!(order(&reply.to_string()), Err(crate::Error::Unexpected(e)) if e.service_rejected()));
++        Ok(())
++    }
++
++    #[test]
++    fn distinguish_unreported_zero_and_invalid_usage() -> TestResult<()> {
++        let mut row = serde_json::json!({"Month":"2026-01","RealOverTraffic":0,"ShouldPay":0,
++            "UpdateTime":"2026-02-01 00:00:00", "Upload":null});
++        let read = |r: &serde_json::Value| order(&serde_json::json!({"code":0,"data":[r]}).to_string());
++        let result = read(&row)?;
++        let wire = serde_json::to_value(&result[0])?;
++        assert_eq!(wire.get("download_usage"), Some(&serde_json::Value::Null));
++        assert_eq!(wire.get("upload_usage"), Some(&serde_json::Value::Null));
++        row["Upload"] = 0.into();
++        assert_eq!(read(&row)?[0].upload_usage, Some(0));
++        for invalid in [-1.0, 0.5, 1e30] {
++            row["Upload"] = invalid.into();
++            assert!(read(&row).is_err());
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn test_parse_order() -> TestResult<()> {
+         let orders = order(include_str!("test_data/getpagedlist.json"))?;
+@@ -55,8 +84,8 @@ mod tests {
+         // 仅测试第一项通过即可
+         let first_item = &orders[0];
+         assert_eq!(first_item.time, "2026-05");
+-        assert_eq!(first_item.download_usage, 1616764475);
+-        assert_eq!(first_item.upload_usage, 169202003);
++        assert_eq!(first_item.download_usage, Some(1616764475));
++        assert_eq!(first_item.upload_usage, Some(169202003));
+         assert_eq!(first_item.over_usage, 0.0);
+         assert_eq!(first_item.should_pay, 0.0);
+         assert_eq!(
+diff --git a/src/netflow/pay_info/parse.rs b/src/netflow/pay_info/parse.rs
+index 67f067c..ed4430e 100644
+--- a/src/netflow/pay_info/parse.rs
++++ b/src/netflow/pay_info/parse.rs
+@@ -1,6 +1,4 @@
+-use crate::error::{MapParseErr, parse_err};
+ use serde::Deserialize;
+-use serde_json::Value;
+ use std::convert::Infallible;
+ 
+ #[derive(Deserialize, Debug)]
+@@ -11,12 +9,7 @@ struct RawPayInfo {
+ 
+ /// `json_str` 为 [super::fetch::pay_info] 的返回数据
+ pub fn overdue_payment(json_str: &str) -> Result<f64, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<RawPayInfo>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析欠费信息", json_str))?;
++    let raw_data: RawPayInfo = super::super::response::data(json_str)?;
+     Ok(raw_data.Total)
+ }
+ 
+@@ -25,6 +18,14 @@ mod tests {
+     use super::*;
+     use crate::test::TestResult;
+ 
++    #[test]
++    fn nonzero_code_overrides_valid_data() -> TestResult<()> {
++        let mut reply: serde_json::Value = serde_json::from_str(include_str!("test_data/getpayinfo.json"))?;
++        reply["code"] = 7.into();
++        assert!(matches!(overdue_payment(&reply.to_string()), Err(crate::Error::Unexpected(e)) if e.service_rejected()));
++        Ok(())
++    }
++
+     #[test]
+     fn test_extract_overdue_payment() -> TestResult<()> {
+         let result = overdue_payment(include_str!("test_data/getpayinfo.json"))?;
+diff --git a/src/netflow/response.rs b/src/netflow/response.rs
+new file mode 100644
+index 0000000..e66621b
+--- /dev/null
++++ b/src/netflow/response.rs
+@@ -0,0 +1,48 @@
++use crate::error::{invalid_json, parse_err, service_rejected};
++use serde::{Deserialize, de::DeserializeOwned};
++use serde_json::Value;
++use std::convert::Infallible;
++
++// All bundled netflow fixtures use numeric code=0. Their msg strings differ;
++// neither the message nor a plausible-looking data payload proves success.
++#[derive(Deserialize)]
++struct Envelope {
++    code: i64,
++    #[serde(default)]
++    data: Value,
++}
++
++pub(super) fn data<T: DeserializeOwned>(body: &str) -> Result<T, crate::Error<Infallible>> {
++    let reply: Envelope = serde_json::from_str(body)
++        .map_err(|_| invalid_json("校园网响应缺少有效业务状态", body))?;
++    if reply.code != 0 {
++        return Err(service_rejected());
++    }
++    serde_json::from_value(reply.data).map_err(|_| parse_err("校园网响应数据格式不符", ""))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rejection_precedes_payload_checks_and_never_echoes_body() {
++        for body in [r#"{"code":8,"msg":"synthetic-private"}"#, r#"{"code":-1,"data":{"Total":0},"msg":"synthetic-private"}"#] {
++            let err = data::<Value>(body).expect_err("explicit rejection");
++            assert!(matches!(&err, crate::Error::Unexpected(e) if e.service_rejected()));
++            assert!(!format!("{err:?}").contains("synthetic-private"));
++        }
++    }
++
++    #[test]
++    fn missing_or_malformed_status_is_not_success() {
++        for body in [r#"{"data":[]}"#, r#"{"code":null,"data":[]}"#, r#"{"code":"0","data":[]}"#] {
++            assert!(matches!(data::<Vec<Value>>(body), Err(crate::Error::Parse(_))));
++        }
++        let err = data::<Vec<Value>>("<html>private-marker</html>").expect_err("HTML is not data");
++        assert!(matches!(&err, crate::Error::Unexpected(e) if e.returned_html()));
++        assert!(!format!("{err:?}").contains("private-marker"));
++        assert!(data::<Vec<Value>>(r#"{"code":0,"data":[]}"#).expect("empty success").is_empty());
++        assert!(data::<Vec<Value>>(r#"{"code":0,"data":null}"#).is_err());
++    }
++}
+diff --git a/src/netflow/sticket.rs b/src/netflow/sticket.rs
+new file mode 100644
+index 0000000..6cfe26a
+--- /dev/null
++++ b/src/netflow/sticket.rs
+@@ -0,0 +1,100 @@
++//! Redirect handling shared by the two consumers of the CAS s_ticket flow.
++//! Keep CAS credentials on the known CAS host; SchoolTransport still verifies TLS.
++use crate::{cas::error::TokenExpired, error::MapUnexpectedErr};
++use reqwest::{StatusCode, Url};
++use scraper::{Html, Selector};
++use std::sync::LazyLock;
++
++type Result<T> = std::result::Result<T, crate::Error<TokenExpired>>;
++
++pub(crate) fn destination(url: Url) -> Result<Url> {
++    if url.host_str() != Some("cas.hnu.edu.cn") || !matches!(url.scheme(), "https" | "http")
++        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
++    {
++        return Err("非预期的统一认证跳转地址").unexpected_err();
++    }
++    let mut url = url;
++    url.set_scheme("https").map_err(|_| "统一认证地址无效").unexpected_err()?;
++    Ok(url)
++}
++
++pub(crate) fn redirect(base: &Url, location: &str) -> Result<Url> {
++    if location.trim().is_empty() {
++        return Err("统一认证跳转地址为空").unexpected_err();
++    }
++    destination(base.join(location).unexpected_err()?)
++}
++
++// Called only with a checked CAS destination, before sending another request.
++pub(crate) fn ticket(url: &Url) -> Result<Option<String>> {
++    if url.path() != "/sprcialapp/zf_form/index.zf" {
++        return Ok(None);
++    }
++    let mut values = url.query_pairs().filter(|(key, _)| key == "s_ticket");
++    match (values.next(), values.next()) {
++        (Some((_, value)), None) if !value.trim().is_empty() => Ok(Some(value.into_owned())),
++        _ => Err("统一认证回调未提供唯一的非空 s_ticket").unexpected_err(),
++    }
++}
++
++pub(crate) fn is_redirect(status: StatusCode) -> bool {
++    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
++}
++
++// A maintenance page also returns 200. Only identify the CAS login page by
++// its known URL and fields (see CasToken::acquire_by_login and cas/test_data).
++pub(crate) fn requires_login(url: &Url, body: &str) -> bool {
++    if url.path() != "/cas/login" {
++        return false;
++    }
++    static FORM: LazyLock<Selector> = LazyLock::new(|| Selector::parse("form").expect("form selector"));
++    static FIELDS: LazyLock<[Selector; 3]> = LazyLock::new(|| {
++        ["input[name=username]", "input[name=execution]", "input[name=_eventId]"]
++            .map(|s| Selector::parse(s).expect("login input selector"))
++    });
++    Html::parse_document(body).select(&FORM).any(|form| {
++        FIELDS.iter().all(|field| form.select(field).next().is_some())
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn relative_location_and_first_ticket_round_trip() -> crate::test::TestResult<()> {
++        let base = Url::parse("https://cas.hnu.edu.cn/application/sso.zf")?;
++        let next = redirect(&base, "../sprcialapp/zf_form/index.zf?s_ticket=a%2Bb%26c%3D=&extra=1#fragment")?;
++        assert_eq!(ticket(&next)?.as_deref(), Some("a+b&c=="));
++        let next = redirect(&next, "?other=1&s_ticket=second")?;
++        assert_eq!(ticket(&next)?.as_deref(), Some("second"));
++        Ok(())
++    }
++
++    #[test]
++    fn reject_ambiguous_callback_and_non_cas_destinations() -> crate::test::TestResult<()> {
++        let base = Url::parse("https://cas.hnu.edu.cn/sprcialapp/zf_form/index.zf")?;
++        for loc in ["?other=x", "?s_ticket=", "?s_ticket=a&s_ticket=b"] {
++            assert!(ticket(&redirect(&base, loc)?).is_err());
++        }
++        for loc in ["", "//elsewhere.invalid/cas/login", "//ll.hnu.edu.cn/", "https://cas.hnu.edu.cn:1234/x", "https://user@cas.hnu.edu.cn/x"] {
++            assert!(redirect(&base, loc).is_err());
++        }
++        assert_eq!(redirect(&base,"http://cas.hnu.edu.cn/cas/login")?.scheme(), "https");
++        assert!(ticket(&redirect(&base, "index.zf.other?s_ticket=x")?)?.is_none());
++        Ok(())
++    }
++
++    #[test]
++    fn only_a_recognizable_cas_login_form_indicates_expiry() -> crate::test::TestResult<()> {
++        let login = Url::parse("https://cas.hnu.edu.cn/cas/login?service=synthetic")?;
++        let fields = "<form><input name=username><input name=execution><input name=_eventId></form>";
++        assert!(requires_login(&login, fields));
++        assert!(!requires_login(&login, "<html>maintenance</html>"));
++        assert!(!requires_login(&login, "<form><input name=username></form>"));
++        assert!(!requires_login(&login.join("/application/sso.zf")?, fields));
++        for n in [301,302,303,307,308] { assert!(is_redirect(StatusCode::from_u16(n)?)); }
++        for n in [200,304,401,503] { assert!(!is_redirect(StatusCode::from_u16(n)?)); }
++        Ok(())
++    }
++}
+diff --git a/src/netflow/this_month/parse.rs b/src/netflow/this_month/parse.rs
+index c3ede3f..782f277 100644
+--- a/src/netflow/this_month/parse.rs
++++ b/src/netflow/this_month/parse.rs
+@@ -1,7 +1,5 @@
+ use super::ThisMonthInfo;
+-use crate::error::{MapParseErr, parse_err};
+ use serde::Deserialize;
+-use serde_json::Value;
+ use std::convert::Infallible;
+ 
+ #[derive(Deserialize, Debug)]
+@@ -28,12 +26,7 @@ fn try_add_gb_suffix(s: &mut String) {
+ 
+ /// `json_str` 为 [super::fetch::this_month_info] 的返回数据
+ pub fn this_month_info(json_str: &str) -> Result<ThisMonthInfo, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<RawThisMonthInfo>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析本月网络流量信息", json_str))?;
++    let raw_data: RawThisMonthInfo = super::super::response::data(json_str)?;
+     let mut res = ThisMonthInfo {
+         total_usage: raw_data.allTraffic,
+         upload_usage: raw_data.uploadTraffic,
+@@ -58,6 +51,14 @@ mod tests {
+     use super::*;
+     use crate::test::TestResult;
+ 
++    #[test]
++    fn nonzero_code_overrides_valid_data() -> TestResult<()> {
++        let mut reply: serde_json::Value = serde_json::from_str(include_str!("test_data/gettrafficinfobythismonth.json"))?;
++        reply["code"] = 7.into();
++        assert!(matches!(this_month_info(&reply.to_string()), Err(crate::Error::Unexpected(e)) if e.service_rejected()));
++        Ok(())
++    }
++
+     #[test]
+     fn test_extract_this_month() -> TestResult<()> {
+         let info = this_month_info(include_str!("test_data/gettrafficinfobythismonth.json"))?;
+diff --git a/src/netflow/user_info/parse.rs b/src/netflow/user_info/parse.rs
+index e6f619d..c5b7fa1 100644
+--- a/src/netflow/user_info/parse.rs
++++ b/src/netflow/user_info/parse.rs
+@@ -1,18 +1,17 @@
+-use crate::error::{MapParseErr, parse_err};
+-use serde_json::Value;
++use serde::Deserialize;
+ use std::convert::Infallible;
+ 
+ use super::UnlockStatus;
+ 
+ /// - `json_str`: 由 [super::fetch::user_info] 返回的数据
+ pub fn unlock_status(json_str: &str) -> Result<UnlockStatus, crate::Error<Infallible>> {
+-    let is_locked = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .and_then(|d| d.get("IsLocked"))
+-        .and_then(|v| v.as_i64())
+-        .ok_or(parse_err("无法解析解锁状态", json_str))?;
+-    match is_locked {
++    #[derive(Deserialize)]
++    struct Account {
++        #[serde(rename = "IsLocked")]
++        is_locked: i64,
++    }
++    let account: Account = super::super::response::data(json_str)?;
++    match account.is_locked {
+         0 => Ok(UnlockStatus::Unlocked),
+         1 => Ok(UnlockStatus::Locked),
+         _ => Ok(UnlockStatus::Unknown),
+@@ -24,6 +23,22 @@ mod tests {
+     use super::*;
+     use crate::test::TestResult;
+ 
++    #[test]
++    fn unknown_lock_value_is_not_unlocked() -> TestResult<()> {
++        assert_eq!(unlock_status(r#"{"code":0,"data":{"IsLocked":3}}"#)?, UnlockStatus::Unknown);
++        assert_eq!(unlock_status(r#"{"code":0,"data":{"IsLocked":1}}"#)?, UnlockStatus::Locked);
++        assert!(unlock_status(r#"{"code":0,"data":{}}"#).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn nonzero_code_overrides_valid_data() -> TestResult<()> {
++        let mut reply: serde_json::Value = serde_json::from_str(include_str!("test_data/getuserinfo.json"))?;
++        reply["code"] = 7.into();
++        assert!(matches!(unlock_status(&reply.to_string()), Err(crate::Error::Unexpected(e)) if e.service_rejected()));
++        Ok(())
++    }
++
+     #[test]
+     fn test_extract_unlock_status() -> TestResult<()> {
+         let result = unlock_status(include_str!("test_data/getuserinfo.json"))?;
+diff --git a/src/pt/card/fetch.rs b/src/pt/card/fetch.rs
+index 4b1cc05..2b44996 100644
+--- a/src/pt/card/fetch.rs
++++ b/src/pt/card/fetch.rs
+@@ -41,18 +41,12 @@ pub async fn card_info(pt_token: &PtToken) -> Result<String, crate::Error<Infall
+ pub async fn card_history(
+     pt_token: &PtToken,
+     csrf_token: &str,
+-    year: u16,
+-    month: u8,
++    dates: &(String, String),
+     trancode: &str,
+ ) -> Result<String, crate::Error<Infallible>> {
+-    // 字符串格式化默认是左对齐，这里要手动改成右对齐，并且两位宽左侧补0
+-    let begin_date = format!("{}-{:0>2}-01", year, month);
+-    // 这里没有必要精确查询日历好像是？直接取31号
+-    let end_date = format!("{}-{:0>2}-31", year, month);
+-
+     let form_data = [
+-        ("beginDate", begin_date.as_str()),
+-        ("endDate", end_date.as_str()),
++        ("beginDate", dates.0.as_str()),
++        ("endDate", dates.1.as_str()),
+         ("pageSize", "100000"),
+         ("trancode", trancode),
+     ];
+diff --git a/src/pt/card/mod.rs b/src/pt/card/mod.rs
+index 7a27eda..1b55f92 100644
+--- a/src/pt/card/mod.rs
++++ b/src/pt/card/mod.rs
+@@ -1,5 +1,6 @@
+ mod fetch;
+-mod parse;
++pub(super) mod parse;
++pub(super) mod period;
+ 
+ use crate::{
+     pt::login::PtToken,
+@@ -98,6 +99,7 @@ pub async fn get_card_history(
+     month: u8,
+     history_type: CardHistoryType,
+ ) -> Result<CardHistory, crate::Error<Infallible>> {
++    let dates = period::month_bounds(year, month)?;
+     let trancode = match history_type {
+         CardHistoryType::Consumption => "15",
+         CardHistoryType::Recharge => "16",
+@@ -105,7 +107,7 @@ pub async fn get_card_history(
+     let json_str = fetch_time!(fetch::csrf_token(pt_token).await)?;
+     let csrf_token = parse_time!(parse::csrf_token(&json_str))?;
+     let json_str =
+-        fetch_time!(fetch::card_history(pt_token, &csrf_token, year, month, trancode).await)?;
++        fetch_time!(fetch::card_history(pt_token, &csrf_token, &dates, trancode).await)?;
+     let history = parse_time!(parse::card_history(&json_str))?;
+     Ok(history)
+ }
+@@ -122,8 +124,7 @@ mod tests {
+     #[ignore]
+     async fn test_get_card_info() -> TestResult<()> {
+         let token = get_pt_token().await?;
+-        let res = get_card_info(&token).await?;
+-        println!("{:#?}", res);
++        get_card_info(&token).await?;
+         Ok(())
+     }
+ 
+@@ -131,14 +132,13 @@ mod tests {
+     #[ignore]
+     async fn test_get_card_history() -> TestResult<()> {
+         let token = get_pt_token().await?;
+-        let card_history = get_card_history(
++        get_card_history(
+             &token,
+             *TEST_YEAR,
+             *TEST_MONTH,
+             CardHistoryType::Consumption,
+         )
+         .await?;
+-        println!("{:#?}", card_history);
+         Ok(())
+     }
+ }
+diff --git a/src/pt/card/parse.rs b/src/pt/card/parse.rs
+index d284ef4..7c13df9 100644
+--- a/src/pt/card/parse.rs
++++ b/src/pt/card/parse.rs
+@@ -1,108 +1,130 @@
+ use super::{CardHistory, CardHistoryItem, CardInfo};
+-use crate::error::{MapParseErr, parse_err};
++use crate::pt::response::{PortalResult, data, invalid};
+ use chrono::NaiveDateTime;
+-use serde::Deserialize;
+ use serde_json::Value;
+-use std::convert::Infallible;
+ 
+-#[derive(Deserialize, Debug)]
+-struct RawCardInfo {
+-    account: u32,
+-    balance: String,
++// Keep cent resolution even though the public desktop API uses f64 yuan.
++fn yuan(cents: i64) -> Option<f64> {
++    (cents.unsigned_abs() <= 1 << 52).then(|| cents as f64 / 100.0)
+ }
+ 
+-#[derive(Deserialize, Debug)]
+-#[expect(non_snake_case)]
+-struct RawCardHistory {
+-    amt: f64,
+-    count: f64,
+-    webTrjnDTO: Option<Vec<RawCardHistoryItem>>,
++fn digits(s: &str) -> bool {
++    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+ }
+ 
+-#[derive(Deserialize, Debug)]
+-#[expect(non_snake_case)]
+-struct RawCardHistoryItem {
+-    fTranAmt: String,
+-    jndatetime: String,
+-    effectdate: String,
+-    jourName: String,
+-    usedcardnum: u32,
+-    nowAmt: String,
+-    sysname1: Option<String>,
+-    tranname: String,
+-}
+-
+-/// `json_str` 为 [super::fetch::csrf_token] 的返回数据
+-pub fn csrf_token(json_str: &str) -> Result<String, crate::Error<Infallible>> {
+-    serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .and_then(|v| v.as_str().map(|s| s.to_string()))
+-        .ok_or_else(|| parse_err("找不到 CSRF 令牌", json_str))
+-}
+-
+-/// `json_str` 为 [super::fetch::card_info] 的返回数据
+-pub fn card_info(json_str: &str) -> Result<CardInfo, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<RawCardInfo>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析校园卡信息", json_str))?;
+-
+-    let raw_balance = raw_data
+-        .balance
+-        .parse::<f64>()
+-        .parse_err(&raw_data.balance)?;
+-
+-    Ok(CardInfo {
+-        id: raw_data.account,
+-        balance: raw_balance / 100.0,
+-    })
+-}
+-
+-/// `json_str` 为 [super::fetch::card_history] 的返回数据
+-pub fn card_history(json_str: &str) -> Result<CardHistory, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<RawCardHistory>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析校园卡历史记录", json_str))?;
+-    let raw_items = raw_data.webTrjnDTO.unwrap_or_default();
+-    let mut items = Vec::with_capacity(raw_items.len());
+-    for item in raw_items {
+-        let date_time = NaiveDateTime::parse_from_str(&item.effectdate, "%Y/%m/%d %H:%M:%S")
+-            .parse_err(&item.effectdate)?;
+-        let journal_time = NaiveDateTime::parse_from_str(&item.jndatetime, "%Y/%m/%d %H:%M:%S")
+-            .parse_err(&item.jndatetime)?;
+-        let now_balance = item
+-            .nowAmt
+-            .trim()
+-            // 可能会有 1,359.30 这种情况
+-            .replace([',', ' '], "")
+-            .parse::<f64>()
+-            .parse_err(&item.nowAmt)?;
+-        let amount = item.fTranAmt.parse::<f64>().parse_err(&item.fTranAmt)?;
+-        items.push(CardHistoryItem {
+-            date_time,
+-            journal_time,
+-            status: item.jourName,
+-            id: item.usedcardnum,
+-            now_balance,
+-            amount,
+-            location: item.sysname1.map(|s| s.trim().to_string()),
+-            name: item.tranname,
+-        });
++fn text_cents(s: &str) -> Option<i64> {
++    if !digits(s.strip_prefix('-').unwrap_or(s)) {
++        return None;
+     }
++    s.parse().ok()
++}
+ 
+-    Ok(CardHistory {
+-        total: raw_data.amt / 100.0,
+-        count: raw_data.count as u32,
+-        items,
++// Row amounts are formatted yuan strings; only nowAmt is known to allow grouping.
++// Validate the grouping before removing commas, never repair arbitrary embedded whitespace.
++fn row_yuan(s: &str, grouped: bool) -> Option<f64> {
++    let s = s.trim();
++    let unsigned = s.strip_prefix('-').unwrap_or(s);
++    let (whole, fraction) = match unsigned.split_once('.') {
++        Some((w, f)) if digits(f) && f.len() <= 2 => (w, f),
++        Some(_) => return None,
++        None => (unsigned, ""),
++    };
++    if !digits(whole) {
++        let mut groups = whole.split(',');
++        let first = groups.next()?;
++        if !grouped || !digits(first) || first.len() > 3
++            || !groups.all(|g| g.len() == 3 && digits(g))
++        {
++            return None;
++        }
++    }
++    let cents = whole.replace(',', "").parse::<i64>().ok()?.checked_mul(100)?;
++    let sub = match fraction.len() {
++        0 => 0,
++        1 => fraction.parse::<i64>().ok()? * 10,
++        _ => fraction.parse().ok()?,
++    };
++    let cents = cents.checked_add(sub)?;
++    yuan(if s.starts_with('-') { -cents } else { cents })
++}
++
++// Numeric encodings must preserve units and the exact identifier.
++fn integer(v:&Value)->Option<i64>{
++    v.as_i64().or_else(||v.as_str().and_then(|s|text_cents(s.trim())))
++}
++fn whole_number(v:&Value)->Option<i64>{
++    v.as_i64().or_else(||v.as_f64().filter(|n|n.is_finite() && n.fract()==0.0 && n.abs()<=(1u64<<52) as f64).map(|n|n as i64))
++}
++fn uint(data:&Value,key:&'static str)->PortalResult<u32>{
++    let v=data.get(key).ok_or_else(||invalid(key))?;
++    if let Some(s)=v.as_str(){if s.len()>1 && s.trim().starts_with('0'){return Err(invalid(key))}}
++    integer(v).and_then(|n|u32::try_from(n).ok()).ok_or_else(||invalid(key))
++}
++fn text<'a>(data: &'a Value, key: &'static str) -> PortalResult<&'a str> {
++    data.get(key).and_then(Value::as_str).ok_or_else(|| invalid(key))
++}
++
++pub fn csrf_token(body: &str) -> PortalResult<String> {
++    let data = data(body)?;
++    let token = data
++        .as_str()
++        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
++        .ok_or_else(|| invalid("门户 CSRF 令牌缺失或格式错误"))?;
++    Ok(token.to_owned())
++}
++
++pub fn card_info(body: &str) -> PortalResult<CardInfo> {
++    let data = data(body)?;
++    Ok(CardInfo {
++        id: uint(&data, "account")?,
++        balance: data.get("balance").and_then(integer)
++            .and_then(yuan)
++            .ok_or_else(|| invalid("balance"))?,
+     })
+ }
+ 
++fn history_item(row: &Value) -> PortalResult<CardHistoryItem> {
++    let datetime = |key| {
++        NaiveDateTime::parse_from_str(text(row, key)?, "%Y/%m/%d %H:%M:%S")
++            .map_err(|_| invalid(key))
++    };
++    let amount = |key, grouped| row_yuan(text(row, key)?, grouped).ok_or_else(|| invalid(key));
++    let location = match row.get("sysname1") {
++        None | Some(Value::Null) => None,
++        Some(Value::String(s)) => Some(s.trim().to_owned()),
++        _ => return Err(invalid("sysname1")),
++    };
++    Ok(CardHistoryItem {
++        date_time: datetime("effectdate")?,
++        journal_time: datetime("jndatetime")?,
++        status: text(row, "jourName")?.to_owned(),
++        id: uint(row, "usedcardnum")?,
++        amount: amount("fTranAmt", false)?,
++        now_balance: amount("nowAmt", true)?,
++        location,
++        name: text(row, "tranname")?.to_owned(),
++    })
++}
++
++pub fn card_history(body: &str) -> PortalResult<CardHistory> {
++    let data = data(body)?;
++    let total = data.get("amt")
++        .and_then(whole_number)
++        .and_then(yuan)
++        .ok_or_else(|| invalid("amt"))?;
++    let count=data.get("count").and_then(whole_number).and_then(|n|u32::try_from(n).ok()).ok_or_else(||invalid("count"))?;
++    let rows = match data.get("webTrjnDTO") {
++        Some(Value::Array(rows)) if rows.len() == count as usize => rows.as_slice(),
++        None | Some(Value::Null) if count == 0 => &[],
++        _ => return Err(invalid("webTrjnDTO 缺失或与 count 不符")),
++    };
++    if count == 0 && total != 0.0 {
++        return Err(invalid("零笔流水的 amt 非零"));
++    }
++    let items = rows.iter().map(history_item).collect::<PortalResult<_>>()?;
++    Ok(CardHistory { total, count, items })
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/pt/card/period.rs b/src/pt/card/period.rs
+new file mode 100644
+index 0000000..4fac766
+--- /dev/null
++++ b/src/pt/card/period.rs
+@@ -0,0 +1,11 @@
++use crate::pt::response::{PortalResult, invalid};
++use chrono::{Months, NaiveDate};
++
++pub(in crate::pt) fn month_bounds(year: u16, month: u8) -> PortalResult<(String, String)> {
++    let begin = NaiveDate::from_ymd_opt(year.into(), month.into(), 1)
++        .filter(|_| (1..=9999).contains(&year))
++        .ok_or_else(|| invalid("校园卡查询年月无效"))?;
++    let end = begin.checked_add_months(Months::new(1)).and_then(|next| next.pred_opt())
++        .ok_or_else(|| invalid("校园卡查询月末无效"))?;
++    Ok((begin.to_string(), end.to_string()))
++}
+diff --git a/src/pt/email/mod.rs b/src/pt/email/mod.rs
+index d85d643..6155cd4 100644
+--- a/src/pt/email/mod.rs
++++ b/src/pt/email/mod.rs
+@@ -1,5 +1,5 @@
+ mod fetch;
+-mod parse;
++pub(super) mod parse;
+ 
+ use crate::{
+     pt::login::PtToken,
+@@ -35,8 +35,7 @@ mod tests {
+     #[ignore]
+     async fn test_get_unread_email_count() -> TestResult<()> {
+         let token = get_pt_token().await?;
+-        let unread_email_count = get_unread_email_count(&token).await?;
+-        println!("{:#?}", unread_email_count);
++        get_unread_email_count(&token).await?;
+         Ok(())
+     }
+ }
+diff --git a/src/pt/email/parse.rs b/src/pt/email/parse.rs
+index 1cc1acc..46fc88f 100644
+--- a/src/pt/email/parse.rs
++++ b/src/pt/email/parse.rs
+@@ -1,23 +1,20 @@
+-use crate::error::{MapParseErr, parse_err};
+-use serde::Deserialize;
++use crate::pt::response::{PortalResult, data, invalid};
+ use serde_json::Value;
+-use std::convert::Infallible;
+ 
+-#[derive(Deserialize, Debug)]
+-#[expect(non_snake_case)]
+-struct RawUnreadEmail {
+-    unReadCount: Option<u32>,
+-}
+-
+-/// `json_str` 为 [super::fetch::unread_email_count] 的返回数据
+-pub fn email_unread_count(json_str: &str) -> Result<Option<u32>, crate::Error<Infallible>> {
+-    let raw_data = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .map(|v| serde_json::from_value::<RawUnreadEmail>(v.clone()).parse_err(json_str))
+-        .transpose()?
+-        .ok_or_else(|| parse_err("无法解析未读邮件数量", json_str))?;
+-    Ok(raw_data.unReadCount)
++/// Only the documented-by-fixture unbound shape is None. A missing count alone is not evidence.
++pub fn email_unread_count(body: &str) -> PortalResult<Option<u32>> {
++    let data = data(body)?;
++    let obj = data.as_object().ok_or_else(|| invalid("邮箱 data 不是对象"))?;
++    if let Some(value) = obj.get("unReadCount") {
++        return value.as_u64()
++            .and_then(|n| u32::try_from(n).ok())
++            .map(Some)
++            .ok_or_else(|| invalid("邮箱 unReadCount 类型或范围错误"));
++    }
++    if obj.len() == 1 && obj.get("expiresIn").and_then(Value::as_i64) == Some(-1) {
++        return Ok(None);
++    }
++    Err(invalid("无法从邮箱响应确定未读数或绑定状态"))
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/pt/login.rs b/src/pt/login.rs
+index 9b23154..c933423 100644
+--- a/src/pt/login.rs
++++ b/src/pt/login.rs
+@@ -1,12 +1,10 @@
+ use crate::{
+     cas::{self, login::CasToken},
+-    error::{CheckStatusCodeErr, MapNetworkErr, MapParseErr, MapUnexpectedErr},
+-    utils::{client, request::cookie_parser},
+-};
+-use reqwest::{
+-    StatusCode,
+-    header::{COOKIE, HeaderMap, SET_COOKIE},
++    error::{CheckStatusCodeErr, MapNetworkErr, MapUnexpectedErr},
++    pt::session::portal_headers,
++    utils::client,
+ };
++use reqwest::{StatusCode, header::HeaderMap};
+ 
+ // WARN 注意这个url后面必须带`/`，不然无法正常跳转
+ const PT_URL: &str = "http://cas.hnu.edu.cn/cas/login?service=https://pt.hnu.edu.cn/";
+@@ -48,17 +46,9 @@ impl PtToken {
+             .await?;
+         let status = res.status();
+         if status != StatusCode::FOUND {
+-            #[cfg(feature = "tracing")]
+-            {
+-                use crate::utils::obs;
+-                let body = res.text().await.unwrap_or_default();
+-                obs::error!(status = %status, body = %body, "unexpected_status");
+-            }
+             return Err(format!("登录个人门户失败，HTTP 状态码: {}", status)).unexpected_err();
+         }
+-        let cookies = cookie_parser(res.headers().get_all(SET_COOKIE)).join("; ");
+-        let mut headers = HeaderMap::new();
+-        headers.insert(COOKIE, cookies.parse().parse_err(&cookies)?);
++        let headers = portal_headers(res.headers())?;
+         Ok(Self { headers })
+     }
+     /// 从 [HeaderMap] 创建 [PtToken]
+@@ -89,8 +79,8 @@ mod tests {
+ 
+     #[tokio::test]
+     #[ignore]
+-    async fn test_pt() {
+-        let pt_token = get_pt_token().await;
+-        println!("{:#?}", pt_token);
++    async fn test_pt() -> crate::test::TestResult<()> {
++        get_pt_token().await?;
++        Ok(())
+     }
+ }
+diff --git a/src/pt/mod.rs b/src/pt/mod.rs
+index 258b531..ec0fcb9 100644
+--- a/src/pt/mod.rs
++++ b/src/pt/mod.rs
+@@ -1,7 +1,11 @@
+ pub mod card;
+ pub mod email;
+ pub mod login;
++mod response;
++mod session;
+ 
++#[cfg(test)]
++mod offline_tests;
+ #[cfg(test)]
+ mod test;
+ 
+diff --git a/src/pt/offline_tests.rs b/src/pt/offline_tests.rs
+new file mode 100644
+index 0000000..08ff80e
+--- /dev/null
++++ b/src/pt/offline_tests.rs
+@@ -0,0 +1,152 @@
++//! Synthetic protocol cases only. No sample files, account configuration, HTTP calls or test logging.
++use super::{card::{parse::{card_history, card_info, csrf_token}, period::month_bounds}, email::parse::email_unread_count, session::portal_headers};
++use crate::Error;
++use reqwest::header::{HeaderMap, HeaderValue, COOKIE, SET_COOKIE};
++use serde_json::{Value, json};
++
++fn success(data: Value) -> String { json!({"error_code":0,"data":data}).to_string() }
++fn row() -> Value {
++    json!({"fTranAmt":"-0.37", "jndatetime":"2044/04/12 07:08:09", "effectdate":"2044/04/11 04:05:06",
++           "jourName":"fixture-status", "usedcardnum":7, "nowAmt":"4,321.09", "tranname":"fixture-row"})
++}
++fn history(rows: Value) -> String {success(json!({"amt":-37,"count":1,"webTrjnDTO":rows}))}
++
++#[test]
++fn business_rejection_precedes_data_on_all_four_endpoints() {
++    for code in [json!(-7), json!(42), json!(u64::MAX)] {
++        let body = json!({"error_code":code, "message":"fixture-private", "data":{"unReadCount":0,"account":7,"balance":"0","count":0,"amt":0}}).to_string();
++        for err in [card_info(&body).unwrap_err(), card_history(&body).unwrap_err(),
++                    csrf_token(&body).unwrap_err(), email_unread_count(&body).unwrap_err()] {
++            assert!(matches!(err, Error::Unexpected(ref e) if e.service_rejected() && e.status().is_none()));
++            assert!(!format!("{err:?}").contains("fixture-private"));
++        }
++    }
++}
++
++#[test]
++fn missing_or_ill_typed_status_and_data_are_not_business_rejections() {
++    for body in ["not-json", "null", r#"{"data":{"unReadCount":0}}"#, r#"{"error_code":"0","data":{}}"#,
++                 r#"{"error_code":false}"#, r#"{"error_code":0.0}"#, r#"{"error_code":0}"#, r#"{"error_code":0,"data":null}"#] {
++        assert!(matches!(email_unread_count(body), Err(Error::Parse(_))));
++    }
++}
++
++#[test]
++fn unread_zero_nonzero_and_unbound_are_distinct() {
++    for n in [0, 13, u32::MAX] {
++        assert_eq!(email_unread_count(&success(json!({"expiresIn":-1,"unReadCount":n,"ssoUrl":"fixture"}))).unwrap(), Some(n));
++    }
++    assert_eq!(email_unread_count(&success(json!({"unReadCount":0}))).unwrap(), Some(0));
++    assert_eq!(email_unread_count(&success(json!({"expiresIn":-1}))).unwrap(), None);
++}
++
++#[test]
++fn missing_or_invalid_unread_count_is_not_unbound() {
++    for d in [json!({}), json!([]), json!({"expiresIn":0}), json!({"expiresIn":"-1"}),
++              json!({"ssoUrl":"fixture","expiresIn":-1}), json!({"unReadCount":null,"expiresIn":-1}),
++              json!({"unReadCount":"0"}), json!({"unReadCount":-1}), json!({"unReadCount":1.25}), json!({"unReadCount":4294967296u64})] {
++        assert!(matches!(email_unread_count(&success(d)), Err(Error::Parse(_))));
++    }
++}
++
++#[test]
++fn card_account_and_cent_balance_are_strict() {
++    for (cents, yuan) in [("0",0.0),("-37",-0.37),("7008",70.08)] {
++        let info = card_info(&success(json!({"account":7, "balance":cents}))).unwrap();
++        assert_eq!((info.id, info.balance), (7, yuan));
++    }
++    for id in [json!("007"),json!(-1),json!(1.0),json!(4294967296u64),Value::Null] {
++        assert!(card_info(&success(json!({"account":id,"balance":"0"}))).is_err());
++    }
++    for bad in [json!(true),json!("1.0"),json!("NaN"), json!("9007199254740993"),Value::Null] {
++        assert!(card_info(&success(json!({"account":0,"balance":bad}))).is_err());
++    }
++}
++
++#[test]
++fn totals_are_cents_but_row_amounts_are_yuan() {
++    let h = card_history(&history(json!([row()]))).unwrap();
++    assert_eq!((h.count,h.items.len(),h.total), (1,1,-0.37));
++    let r = &h.items[0];
++    assert_eq!((r.id,r.amount,r.now_balance), (7,-0.37,4321.09));
++    assert_eq!(r.location,None);
++    assert_ne!(r.date_time,r.journal_time);
++    let mut r = row(); r["fTranAmt"] = json!("0.08"); r["sysname1"] = json!(" fixture ");
++    let h = card_history(&success(json!({"amt":8,"count":1,"webTrjnDTO":[r]}))).unwrap();
++    assert_eq!((h.total,h.items[0].amount), (0.08,0.08)); assert_eq!(h.items[0].location.as_deref(),Some("fixture"));
++}
++
++#[test]
++fn empty_history_requires_explicit_consistent_totals() {
++    for d in [json!({"amt":0,"count":0,"webTrjnDTO":[]}),json!({"amt":0,"count":0}),json!({"amt":0,"count":0,"webTrjnDTO":null})] {
++        let h = card_history(&success(d)).unwrap(); assert_eq!((h.total,h.count,h.items.len()), (0.0,0,0));
++    }
++    for d in [json!({}),json!({"count":0}),json!({"amt":0}),json!({"amt":0,"count":"0"}),json!({"amt":"0","count":0}),
++              json!({"amt":1,"count":0}),json!({"amt":0,"count":-1}),json!({"amt":0,"count":0.5}),json!({"amt":0,"count":4294967296u64}),
++              json!({"amt":0,"count":1}),json!({"amt":0,"count":1,"webTrjnDTO":[]}), json!({"amt":0,"count":0,"webTrjnDTO":{}}),
++              json!({"amt":0,"count":0,"webTrjnDTO":[row()]})] {
++        assert!(matches!(card_history(&success(d)), Err(Error::Parse(_))));
++    }
++}
++
++#[test]
++fn malformed_rows_fail_without_leaking_values() {
++    for (key,value) in [("fTranAmt", json!(123)), ("fTranAmt",json!("NaN")),("fTranAmt",json!("1e2")),("nowAmt",json!("1,23.40")),
++                        ("nowAmt",json!("12 3.40")),("nowAmt",json!("0.001")),("usedcardnum",json!("07")),("jndatetime",json!("fixture-private"))] {
++        let mut r=row(); r[key]=value; r["tranname"]=json!("fixture-private");
++        let err=card_history(&history(json!([r]))).unwrap_err();
++        assert!(matches!(&err, Error::Parse(e) if e.data().is_empty()));
++        assert!(!format!("{err:?}").contains("fixture-private"));
++    }
++}
++
++#[test]
++fn csrf_requires_success_and_nonblank_token() {
++    assert_eq!(csrf_token(&success(json!("fixture-token"))).unwrap(), "fixture-token");
++    for v in [Value::Null, json!(true), json!({}), json!(""), json!("  "), json!("a\nb")] {
++        assert!(matches!(csrf_token(&success(v)),Err(Error::Parse(_))));
++    }
++}
++
++#[test]
++fn actual_last_day_including_gregorian_centuries_and_december() {
++    for (y,m,b,e) in [(2100,2,"2100-02-01","2100-02-28"),(2000,2,"2000-02-01","2000-02-29"),
++                      (2044,4,"2044-04-01","2044-04-30"),(9999,12,"9999-12-01","9999-12-31")] {
++        assert_eq!(month_bounds(y,m).unwrap(), (b.to_owned(),e.to_owned()));
++    }
++    for (y,m) in [(0,1),(10000,1),(2044,0),(2044,13)] {assert!(month_bounds(y,m).is_err());}
++}
++
++fn cookies(lines: &[&'static str]) -> HeaderMap {
++    let mut headers=HeaderMap::new(); for line in lines {headers.append(SET_COOKIE,HeaderValue::from_static(line));} headers
++}
++#[test]
++fn redirect_needs_a_nonempty_session_candidate() {
++    for lines in [&[][..], &["XSRF-TOKEN=fixture"], &["route=fixture"], &["SESSION=; Path=/"], &["broken"],
++                  &["SESSION=fixture; Max-Age=0"], &["SESSION=fixture; Expires=Thu, 01 Jan 1970 00:00:00 GMT"],
++                  &["SESSION=fixture", "SESSION=; Max-Age=0"]] {
++        assert!(portal_headers(&cookies(lines)).is_err());
++    }
++    for name in ["SESSION=fixture==; HttpOnly; Secure", "JSESSIONID=fixture==; Path=/", "future-portal-cookie=fixture==; Expires=unknown-date-format"] {
++        let headers=portal_headers(&cookies(&[name,"XSRF-TOKEN=companion; Path=/"])).unwrap();
++        let outgoing=&headers[COOKIE]; assert!(outgoing.is_sensitive());
++        let pairs:Vec<_>=outgoing.to_str().unwrap().split("; ").collect();
++        assert!(pairs.contains(&name.split(';').next().unwrap()) && pairs.contains(&"XSRF-TOKEN=companion"));
++    }
++}
++
++#[test]
++fn malformed_companion_cookies_are_ignored_and_max_age_takes_precedence() {
++    let mut input = cookies(&["broken", "bad name=123", "bad=value with spaces", "x=", "companion=gone; Max-Age=0",
++                              "future-name=fixture==; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=900"]);
++    input.append(SET_COOKIE, HeaderValue::from_bytes(b"not-text=\xff").unwrap());
++    let result = portal_headers(&input).unwrap();
++    assert_eq!(result[COOKIE].to_str().unwrap(), "future-name=fixture==");
++    assert!(portal_headers(&cookies(&["future-name=\"\"", "CSRF-TOKEN=test"])).is_err());
++}
++
++#[test]
++fn compatible_integer_encodings_preserve_units(){
++    let c=card_info(&success(json!({"balance":125,"account":"73"}))).unwrap(); assert_eq!((c.id,c.balance),(73,1.25));
++    let h=card_history(&success(json!({"amt":0.0,"count":0.0}))).unwrap();assert_eq!((h.total,h.count),(0.0,0));
++}
+diff --git a/src/pt/response.rs b/src/pt/response.rs
+new file mode 100644
+index 0000000..7536cce
+--- /dev/null
++++ b/src/pt/response.rs
+@@ -0,0 +1,25 @@
++use crate::error::{parse_err, service_rejected};
++use serde_json::Value;
++use std::convert::Infallible;
++
++pub(super) type PortalResult<T> = Result<T, crate::Error<Infallible>>;
++
++// Neither the original body nor serde errors (which may quote field values) are diagnostic data.
++pub(super) fn invalid(field: &'static str) -> crate::Error<Infallible> {
++    parse_err(field, "")
++}
++
++/// Check the business envelope before interpreting even a plausible-looking payload.
++pub(super) fn data(body: &str) -> PortalResult<Value> {
++    let mut envelope: Value = serde_json::from_str(body).map_err(|_| crate::error::invalid_json("门户响应不是 JSON",body))?;
++    match envelope.get("error_code") {
++        Some(code) if code.as_u64() == Some(0) => (),
++        Some(code) if code.is_i64() || code.is_u64() => return Err(service_rejected()),
++        _ => return Err(invalid("门户 error_code 缺失或类型错误")),
++    }
++    envelope
++        .get_mut("data")
++        .filter(|v| !v.is_null())
++        .map(Value::take)
++        .ok_or_else(|| invalid("门户成功响应缺少 data"))
++}
+diff --git a/src/pt/session.rs b/src/pt/session.rs
+new file mode 100644
+index 0000000..ec10fe7
+--- /dev/null
++++ b/src/pt/session.rs
+@@ -0,0 +1,68 @@
++use crate::{cas::error::TokenExpired, error::MapUnexpectedErr};
++use chrono::{DateTime, Utc};
++use reqwest::header::{COOKIE, HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
++use std::collections::BTreeMap;
++
++// There is no documented portal session-cookie name. Exclude only recognizably
++// auxiliary cookies as proof of a session; still forward them alongside it.
++fn auxiliary(name: &str) -> bool {
++    ["XSRF-TOKEN", "CSRF-TOKEN", "csrftoken", "_csrf", "route"]
++        .iter()
++        .any(|known| name.eq_ignore_ascii_case(known))
++}
++
++pub(super) fn portal_headers(response: &HeaderMap) -> Result<HeaderMap, crate::Error<TokenExpired>> {
++    let mut cookies = BTreeMap::new();
++    let now = Utc::now();
++    for header in response.get_all(SET_COOKIE) {
++        let Ok(line) = header.to_str() else { continue };
++        let mut parts = line.split(';');
++        let Some((name, value)) = parts.next().and_then(|pair| pair.trim().split_once('=')) else {
++            continue;
++        };
++        if HeaderName::from_bytes(name.as_bytes()).is_err() {
++            continue;
++        }
++        let unquoted = value.strip_prefix('"')
++            .and_then(|v| v.strip_suffix('"'))
++            .unwrap_or(value);
++        if !unquoted.bytes().all(|b| {
++            matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)
++        }) {
++            continue;
++        }
++        let mut max_age = None;
++        let mut expires = None;
++        for (attr, arg) in parts.filter_map(|s| s.trim().split_once('=')) {
++            if attr.eq_ignore_ascii_case("Max-Age") {
++                if let Ok(age) = arg.parse::<i64>() {
++                    max_age = Some(age);
++                }
++            } else if attr.eq_ignore_ascii_case("Expires") {
++                if let Ok(date) = DateTime::parse_from_rfc2822(arg) {
++                    expires = Some(date);
++                }
++            }
++        }
++        let expired = max_age.map_or_else(|| expires.is_some_and(|date| date <= now), |age| age <= 0);
++        if unquoted.is_empty() || expired {
++            cookies.remove(name);
++        } else {
++            cookies.insert(name, value);
++        }
++    }
++    if !cookies.keys().any(|name| !auxiliary(name)) {
++        return Err("门户重定向未返回可用会话 Cookie").unexpected_err();
++    }
++    let cookie = cookies.into_iter()
++        .map(|(k, v)| format!("{k}={v}"))
++        .collect::<Vec<_>>()
++        .join("; ");
++    let mut cookie = HeaderValue::from_str(&cookie)
++        .map_err(|_| "门户 Cookie 格式无效")
++        .unexpected_err()?;
++    cookie.set_sensitive(true);
++    let mut headers = HeaderMap::new();
++    headers.insert(COOKIE, cookie);
++    Ok(headers)
++}
+diff --git a/src/utils/request/mod.rs b/src/utils/request/mod.rs
+index 6db9e0f..bbb468d 100644
+--- a/src/utils/request/mod.rs
++++ b/src/utils/request/mod.rs
+@@ -44,22 +44,24 @@ pub fn cookie_parser(cookie: GetAll<HeaderValue>) -> Vec<String> {
+ 
+ #[inline]
+ fn cookie_parser_inner(cookie: &HeaderValue) -> Option<String> {
+-    let cookie = cookie
+-        .to_str()
+-        .expect("异常cookie")
+-        .split(';')
+-        .collect::<Vec<&str>>();
+-    let pair: Vec<&str> = cookie[0].split('=').collect();
+-    if pair[1].is_empty() {
+-        return None;
+-    }
+-    Some(format!("{}={}", pair[0], pair[1]))
++    // The value is opaque and can contain '=' (e.g. padded tokens). A malformed
++    // Set-Cookie is ignored, not a reason to crash the whole desktop application.
++    let pair=cookie.to_str().ok()?.split(';').next()?.trim();
++    let (name,value)=pair.split_once('=')?;
++    if name.is_empty() || value.is_empty(){return None;}
++    Some(pair.to_owned())
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::test::TestResult;
++    #[test]
++    fn padded_cookie_is_intact_and_malformed_cookie_is_ignored(){
++        let fields=HeaderValue::from_static("session=synthetic==; Path=/");
++        assert_eq!(cookie_parser_inner(&fields).as_deref(),Some("session=synthetic=="));
++        for v in ["no-delimiter", "=value", "gone=; Max-Age=0"] {assert!(cookie_parser_inner(&HeaderValue::from_static(v)).is_none());}
++    }
+ 
+     #[tokio::test]
+     async fn test_init_request() -> TestResult<()> {
+@@ -81,7 +83,7 @@ impl reqwest_middleware::Middleware for SchoolTransport {
+     async fn handle(&self, mut req: reqwest::Request, ext: &mut http::Extensions, next: reqwest_middleware::Next<'_>) -> reqwest_middleware::Result<reqwest::Response> {
+         let u=req.url_mut();
+         if !u.host_str().is_some_and(|h| h.ends_with(".hnu.edu.cn")) || !matches!(u.scheme(), "https"|"http") || u.port().is_some() || !u.username().is_empty() || u.password().is_some() {
+-            return Err(reqwest_middleware::Error::middleware(std::io::Error::other("unapproved school destination")));
++            return Err(reqwest_middleware::Error::middleware(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"unapproved school destination")));
+         }
+         if u.scheme()=="http" { u.set_scheme("https").map_err(|_|reqwest_middleware::Error::middleware(std::io::Error::other("HTTPS unavailable")))?; }
+         next.run(req,ext).await
+diff --git a/src/wxpay/electricity/parse.rs b/src/wxpay/electricity/parse.rs
+index 4a903ec..cb3f1b1 100644
+--- a/src/wxpay/electricity/parse.rs
++++ b/src/wxpay/electricity/parse.rs
+@@ -1,5 +1,5 @@
+ use crate::{
+-    error::{MapParseErr, parse_err},
++    error::parse_err,
+     xgxt::personal_info::Dormitory,
+ };
+ use serde_json::Value;
+@@ -151,14 +151,13 @@ pub fn convert_dormitory(
+ 
+ /// `json_str` 为 [super::fetch::electricity] 的返回数据
+ pub fn electricity(json_str: &str) -> Result<String, crate::Error<Infallible>> {
+-    let res = serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .and_then(|data| data.get("Balance"))
+-        .and_then(|balance| balance.as_str())
+-        .ok_or(parse_err("解析余额失败", json_str))?
+-        .to_string();
+-    Ok(res)
++    let body:Value=serde_json::from_str(json_str).map_err(|_|crate::error::invalid_json("电量响应不是 JSON",json_str))?;
++    match body.get("res").and_then(Value::as_str){
++        Some("success")=>(), Some(s) if !s.trim().is_empty()=>return Err(crate::error::service_rejected()),
++        _=>return Err(parse_err("电量响应缺少有效业务状态","")),
++    }
++    body.get("data").and_then(|d|d.get("Balance")).and_then(Value::as_str)
++        .filter(|s|!s.trim().is_empty()).map(str::to_owned).ok_or_else(||parse_err("缺少电量余额",""))
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/xgxt/mod.rs b/src/xgxt/mod.rs
+index ff10608..4c63930 100644
+--- a/src/xgxt/mod.rs
++++ b/src/xgxt/mod.rs
+@@ -4,4 +4,4 @@ pub mod personal_info;
+ #[cfg(test)]
+ mod test;
+ 
+-pub use personal_info::get_person_info;
++pub use personal_info::{get_own_dormitory, get_person_info};
+diff --git a/src/xgxt/personal_info/dormitory.rs b/src/xgxt/personal_info/dormitory.rs
+index 36f3b2e..2623c8b 100644
+--- a/src/xgxt/personal_info/dormitory.rs
++++ b/src/xgxt/personal_info/dormitory.rs
+@@ -156,9 +156,9 @@ pub fn parse_dormitory(dormitory: String, room: String) -> Dormitory {
+         });
+         build = REGEX.find_iter(&dormitory).map(|mat| mat.as_str()).next();
+     }
+-    // 园区或楼栋解析不出来时输出原始宿舍信息
++    // 仅记录解析状态，不记录住宿地址。
+     if park.is_none() || build.is_none() {
+-        obs::warning!(raw_dormitory = %dormitory, "dormitory_parse_incomplete");
++        obs::warning!("dormitory_parse_incomplete");
+     }
+     Dormitory {
+         park: park.map(|s| s.to_string()),
+diff --git a/src/xgxt/personal_info/fields.rs b/src/xgxt/personal_info/fields.rs
+new file mode 100644
+index 0000000..af00718
+--- /dev/null
++++ b/src/xgxt/personal_info/fields.rs
+@@ -0,0 +1,159 @@
++use super::dormitory::{Dormitory, parse_dormitory};
++use crate::error::parse_err;
++use serde_json::Value;
++use std::convert::Infallible;
++
++pub(super) const BUILDING: &str = "寝室楼";
++pub(super) const ROOM: &str = "寝室号";
++
++pub(super) fn group_fields(document: &Value) -> Option<&[Value]> {
++    document
++        .get("data")?
++        .get("groupFields")?
++        .get(0)?
++        .get("fields")?
++        .as_array()
++        .map(Vec::as_slice)
++}
++
++/// 学工资料的 defaultValue 允许字符串或有符号整数；保留字符串中的前导零。
++pub(super) fn default_value(field: &Value) -> Option<String> {
++    let value = field.get("defaultValue")?;
++    value
++        .as_str()
++        .map(str::to_owned)
++        .or_else(|| value.as_i64().map(|n| n.to_string()))
++}
++
++pub(super) fn dormitory_from_values(building: String, room: String) -> Option<Dormitory> {
++    if building.is_empty() || room.is_empty() {
++        None
++    } else {
++        Some(parse_dormitory(building, room))
++    }
++}
++
++pub(super) fn own_dormitory(body: &str) -> Result<Option<Dormitory>, crate::Error<Infallible>> {
++    // 不把含有其他在校资料的响应放入解析错误。
++    let document: Value =
++        serde_json::from_str(body).map_err(|_| crate::error::invalid_json("在校信息不是有效 JSON",body))?;
++    let fields = group_fields(&document).ok_or_else(|| parse_err("找不到在校信息字段列表", ""))?;
++    let (mut building, mut room) = (None, None);
++    for field in fields {
++        let slot = match field.get("fieldName").and_then(Value::as_str) {
++            Some(BUILDING) => &mut building,
++            Some(ROOM) => &mut room,
++            _ => continue,
++        };
++        if slot.is_some() {
++            return Err(parse_err("宿舍字段重复", ""));
++        }
++        let value = default_value(field)
++            .ok_or_else(|| parse_err("宿舍字段的值缺失或类型未知", ""))?;
++        *slot = Some(value);
++    }
++    let building = building.ok_or_else(|| parse_err("找不到寝室楼", ""))?;
++    let room = room.ok_or_else(|| parse_err("找不到寝室号", ""))?;
++    Ok(dormitory_from_values(building, room))
++}
++
++#[cfg(test)]
++mod own_dormitory_tests {
++    use super::*;
++    use serde_json::json;
++
++    fn field(name: &str, value: Value) -> Value {
++        json!({"fieldName": name, "defaultValue": value})
++    }
++
++    fn group(fields: Vec<Value>) -> String {
++        json!({"data": {"groupFields": [{"fields": fields}]}}).to_string()
++    }
++
++    fn assert_parse_error(body: &str) {
++        let Err(crate::Error::Parse(error)) = own_dormitory(body) else {
++            panic!("expected a schema error, not an unregistered dormitory");
++        };
++        assert!(error.data().is_empty());
++    }
++
++    #[test]
++    fn needs_only_the_two_dormitory_fields() {
++        // 字段名是接口约定；下列值专为测试构造。
++        for (room, expected) in [(json!("00042"), "00042"), (json!(42), "42")] {
++            let body = group(vec![
++                field("寝室号", room),
++                field("无关字段", json!({})),
++                field("寝室楼", json!("合成-天马二区99栋")),
++            ]);
++            let dorm = own_dormitory(&body)
++                .expect("valid group")
++                .expect("registered");
++            assert_eq!(dorm.park(), Some("天马园区"));
++            assert_eq!(dorm.build(), Some("二区99栋"));
++            assert_eq!(dorm.room(), expected);
++        }
++    }
++
++    #[test]
++    fn explicit_empty_strings_follow_profile_rules() {
++        for (building, room) in [("", "unit-test"), ("synthetic", ""), ("", "")] {
++            let body = group(vec![
++                field("寝室楼", json!(building)),
++                field("寝室号", json!(room)),
++            ]);
++            assert!(own_dormitory(&body).expect("explicit empty value").is_none());
++        }
++    }
++
++    #[test]
++    fn missing_invalid_or_ambiguous_is_not_empty() {
++        for (target, other) in [("寝室楼", "寝室号"), ("寝室号", "寝室楼")] {
++            let empty = field(other, json!(""));
++            assert_parse_error(&group(vec![empty.clone()]));
++            assert_parse_error(&group(vec![
++                empty.clone(),
++                json!({"fieldName": target, "value": ""}),
++            ]));
++            for invalid in [Value::Null, json!(false), json!([]), json!({}), json!(1.5)] {
++                assert_parse_error(&group(vec![empty.clone(), field(target, invalid)]));
++            }
++            assert_parse_error(&group(vec![
++                field(target, json!("")),
++                empty,
++                field(target, json!("nonempty")),
++            ]));
++        }
++    }
++
++    #[test]
++    fn malformed_or_wrong_group_is_not_empty() {
++        for body in [
++            "not-json",
++            "{}",
++            r#"{"data":{"groupFields":[]}}"#,
++            r#"{"data":{"groupFields":{"0":{"fields":[]}}}}"#,
++            r#"{"data":{"groupFields":[{"fields":{}}]}}"#,
++        ] {
++            assert_parse_error(body);
++        }
++        let fields = [field("寝室号", json!("")), field("寝室楼", json!(""))];
++        let wrong_group = json!({"data":{"groupFields":[{"fields":[]},{"fields":fields}]}});
++        assert_parse_error(&wrong_group.to_string());
++    }
++
++    #[test]
++    fn unknown_building_is_registered_but_unrecognized() {
++        for building in ["合成-未识别楼栋", "   "] {
++            let body = group(vec![
++                field("寝室楼", json!(building)),
++                field("寝室号", json!("unit-test")),
++            ]);
++            let dorm = own_dormitory(&body)
++                .expect("valid fields")
++                .expect("registered");
++            assert!(!dorm.successfully_parsed());
++            assert_eq!(dorm.raw_dormitory(), building);
++        }
++    }
++}
+diff --git a/src/xgxt/personal_info/mod.rs b/src/xgxt/personal_info/mod.rs
+index 9cdd4da..1bc5d5d 100644
+--- a/src/xgxt/personal_info/mod.rs
++++ b/src/xgxt/personal_info/mod.rs
+@@ -1,5 +1,6 @@
+ mod dormitory;
+ mod fetch;
++mod fields;
+ mod parse;
+ 
+ use crate::{
+@@ -87,6 +88,19 @@ pub enum Gender {
+     Female,
+ }
+ 
++/// 只读取当前学工令牌对应的在校信息分组，不请求个人信息或联系方式分组。
++///
++/// 两个宿舍字段均存在且类型受支持时，任一为空字符串返回 `Ok(None)`；
++/// 字段缺失或响应结构异常返回解析错误。非空但无法识别的楼栋仍返回 `Some`，
++/// 可用 [`Dormitory::successfully_parsed`] 判断是否适合查询电量。
++#[traced(subsystem = "xgxt", skip(xgxt_token))]
++pub async fn get_own_dormitory(
++    xgxt_token: &XgxtToken,
++) -> Result<Option<Dormitory>, crate::Error<Infallible>> {
++    let body = fetch_time!(fetch::in_school_info(xgxt_token).await)?;
++    parse_time!(fields::own_dormitory(&body))
++}
++
+ /// 从学工系统获取个人信息
+ ///
+ /// # Arguments
+diff --git a/src/xgxt/personal_info/parse.rs b/src/xgxt/personal_info/parse.rs
+index 14835df..437f20e 100644
+--- a/src/xgxt/personal_info/parse.rs
++++ b/src/xgxt/personal_info/parse.rs
+@@ -1,4 +1,4 @@
+-use super::dormitory::parse_dormitory;
++use super::fields::{BUILDING, ROOM, default_value, dormitory_from_values, group_fields};
+ use super::{Gender, Level, PersonalInfo};
+ use crate::error::{MapParseErr, parse_err};
+ use serde_json::Value;
+@@ -10,30 +10,17 @@ use std::convert::Infallible;
+ pub fn extract_xgxt_entry(
+     json_str: &str,
+ ) -> Result<HashMap<String, String>, crate::Error<Infallible>> {
+-    let mut parsed_entries = HashMap::<String, String>::new();
+-    serde_json::from_str::<Value>(json_str)
+-        .parse_err(json_str)?
+-        .get("data")
+-        .and_then(|data| data.get("groupFields"))
+-        .and_then(|group_field_list| group_field_list.get(0))
+-        .and_then(|group_field_item| group_field_item.get("fields"))
+-        .and_then(|fields| fields.as_array())
+-        .ok_or(parse_err("无法解析学工系统个人信息", json_str))?
+-        .iter()
+-        .for_each(|field| {
+-            if let Some(field_name) = field.get("fieldName")
+-                && let Some(value) = field.get("defaultValue")
+-            {
+-                let Some(field_name) = field_name.as_str() else {
+-                    return;
+-                };
+-                if let Some(v) = value.as_str() {
+-                    parsed_entries.insert(field_name.to_string(), v.to_string());
+-                } else if let Some(v) = value.as_i64() {
+-                    parsed_entries.insert(field_name.to_string(), v.to_string());
+-                }
+-            }
+-        });
++    let document = serde_json::from_str::<Value>(json_str).parse_err(json_str)?;
++    let fields = group_fields(&document)
++        .ok_or_else(|| parse_err("无法解析学工系统个人信息", json_str))?;
++    let mut parsed_entries = HashMap::new();
++    for field in fields {
++        if let Some(name) = field.get("fieldName").and_then(Value::as_str)
++            && let Some(value) = default_value(field)
++        {
++            parsed_entries.insert(name.to_string(), value);
++        }
++    }
+ 
+     Ok(parsed_entries)
+ }
+@@ -95,16 +82,12 @@ pub fn person_info(
+         .remove("班级")
+         .ok_or(parse_err("找不到班级", &entries_str))?;
+     let dormitory = entries
+-        .remove("寝室楼")
++        .remove(BUILDING)
+         .ok_or(parse_err("找不到寝室楼", &entries_str))?;
+     let room = entries
+-        .remove("寝室号")
++        .remove(ROOM)
+         .ok_or(parse_err("找不到寝室号", &entries_str))?;
+-    let dormitory = if dormitory.is_empty() || room.is_empty() {
+-        None
+-    } else {
+-        Some(parse_dormitory(dormitory, room))
+-    };
++    let dormitory = dormitory_from_values(dormitory, room);
+     let res = PersonalInfo {
+         name,
+         enter_year,
