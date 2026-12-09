@@ -1,7 +1,8 @@
 import {useMemo} from 'react';
 import {addDays,conflicts,courseSlots,datedCourses,dayNames,examEntry,inTerm,labEntry,order,readCourses,readExams,readLabs,readTerm,semester,termLabel,termText,weekDay,type Call,type Entry} from './model';
-import {Entries,Panel,Sources,Status} from './parts';
+import {Entries,SchedulePanel,Sources,type QuerySource} from './parts';
 import {ops,useQuery} from './query';
+
 export function Today({call,date,time,prefs,locals,select}: {call:Call;date:string;time:string;prefs:{tomorrow:boolean;exams:boolean;labs:boolean};locals:Entry[];select:(e:Entry)=>void}) {
   const tomorrow=addDays(date,1), last=addDays(date,6);
   const term=useQuery(call,ops.term,{date},true,v=>readTerm(v,date)), t=term.value, sem=semester(t);
@@ -31,26 +32,38 @@ export function Today({call,date,time,prefs,locals,select}: {call:Call;date:stri
   const todayMarked=conflicts(todayItems), tomorrowMarked=conflicts(tomorrowItems);
   const waitingTomorrow=tomorrowTerm.value && !semester(tomorrowTerm.value) ? '明天处于门户公布的假期。' : '明日学期尚未确认。';
   const upcoming=(e:Entry)=>!!e.date && e.date>=date && e.date<=last && (e.date>date || !(e.end || e.start) || (e.end || e.start)! >= time);
-  const courseState=(name:string)=> <><Status q={term} name="校历"/><Status q={classes} name={name} waiting={schoolWait}/></>;
+  const examSource = {name: '考试', result: exams, waiting: schoolWait};
+  const labSource = {name: '实验', result: labs};
+  const todaySources: QuerySource[] = [{name: '校历', result: term}, {name: '课表', result: classes, waiting: schoolWait}];
+  const tomorrowSources: QuerySource[] = [{name: '校历', result: tomorrowTerm}, {name: '课表', result: tomorrowClasses, waiting: waitingTomorrow}];
+  if (prefs.exams) {
+    todaySources.push(examSource);
+    tomorrowSources.push({name: '考试', result: tomorrowExams, waiting: waitingTomorrow});
+  }
+  if (prefs.labs) {
+    todaySources.push(labSource);
+    tomorrowSources.push(labSource);
+  }
   return <>
     <section className="pl-focus" aria-label="下一节课"><div className="pl-focus-top"><span className="pl-kicker">下一节课</span><span>{date} · {dayNames[weekDay(date)]} · 北京时间</span></div>
       {next ? <><h2>{next.title}</h2><p className="pl-focus-meta">{next.date===date?'今天':next.date===tomorrow?'明天':next.date}　{next.timeText}　·　{next.place || '地点未公布'}</p><button className="pl-focus-link" onClick={()=>select(next)}>查看{next.localId?'本机日程':'安排'}详情 →</button></> : <><h2>{unknown?'下一节待确认':'暂无已知后续课程'}</h2><p>仅统计已取得具体日期和开始时间的课程、启用的实验及本机课程。</p></>}
       {next && unknown && <p className="pl-focus-note">部分来源尚未就绪，仅显示已知安排中最早的一节。</p>}
       <div className="pl-focus-foot">{t ? `${termLabel(t)}${sem ? ` · 第 ${t.week} 周` : ' · 非教学周'}` : '校历尚未确认'}{unknown ? '　·　部分来源待确认' : ''}</div>
     </section>
-    <Panel title="今日安排" kicker="DAY LIST" tools={<span className="pl-count">已知 {todayItems.length} 项</span>}>
-      {courseState('课表')}{prefs.exams && <Status q={exams} name="考试" waiting={schoolWait}/>}{prefs.labs && <Status q={labs} name="实验"/>}
+    <SchedulePanel title="今日安排" kicker="DAY LIST" meta={`已知 ${todayItems.length} 项`} sources={todaySources}>
       <Entries items={todayItems} marked={todayMarked} onSelect={select} empty={unknown || (prefs.exams && !!sem && exams.state!=='ready')?'已取得的数据中暂无今日安排。':'今天没有已记录的安排。'}/>
-    </Panel>
-    {prefs.tomorrow && <Panel title="明日预览" kicker="TOMORROW" tools={<span className="pl-count">{tomorrow}</span>}>
-      <Status q={tomorrowTerm} name="明日校历"/><Status q={tomorrowClasses} name="明日课表" waiting={waitingTomorrow}/>{prefs.exams && <Status q={tomorrowExams} name="明日考试" waiting={waitingTomorrow}/>}{prefs.labs && <Status q={labs} name="明日实验"/>}
+    </SchedulePanel>
+    {prefs.tomorrow && <SchedulePanel title="明日预览" kicker="TOMORROW" meta={tomorrow} sources={tomorrowSources} refreshPrefix="明日">
       <Entries items={tomorrowItems} marked={tomorrowMarked} onSelect={select} empty="已取得的数据中暂无明日安排。"/>
-    </Panel>}
+    </SchedulePanel>}
     {(prefs.exams || prefs.labs) && <div className="pl-summaries">
-      {prefs.exams && <Panel title="近期考试" kicker="本学期 · 未来七天"><Status q={exams} name="考试" waiting={schoolWait}/><Entries items={[...fullExams,...locals.filter(e=>e.kind==='exam')].filter(upcoming)} showDate onSelect={select} empty={exams.state==='ready'?'未来七天没有已排定的考试。':undefined}/>
+      {prefs.exams && <SchedulePanel title="近期考试" kicker="本学期 · 未来七天" sources={[examSource]}>
+        <Entries items={[...fullExams,...locals.filter(e=>e.kind==='exam')].filter(upcoming)} showDate onSelect={select} empty={exams.state==='ready'?'未来七天没有已排定的考试。':undefined}/>
         {fullExams.some(e=>!e.date) && <details><summary>日期待公布（{fullExams.filter(e=>!e.date).length}）</summary><Entries items={fullExams.filter(e=>!e.date)} onSelect={select}/></details>}
-      </Panel>}
-      {prefs.labs && <Panel title="大物实验" kicker="实验平台 · 未来七天"><Status q={labs} name="实验安排"/><Entries items={fullLabs.filter(upcoming)} showDate onSelect={select} empty={labs.state==='ready'?'未来七天没有已排定的实验。':undefined}/></Panel>}
+      </SchedulePanel>}
+      {prefs.labs && <SchedulePanel title="大物实验" kicker="实验平台 · 未来七天" sources={[labSource]}>
+        <Entries items={fullLabs.filter(upcoming)} showDate onSelect={select} empty={labs.state==='ready'?'未来七天没有已排定的实验。':undefined}/>
+      </SchedulePanel>}
     </div>}
     <Sources call={call} xn={t ? +t.year.slice(0,4) : undefined} termText={t ? termText(t) : undefined}/>
   </>;

@@ -11,6 +11,12 @@ function text(error: unknown): string {
   const obj = error as Record<string, unknown>;
   return [obj.code, obj.message, typeof obj.error === 'string' ? obj.error : undefined].filter(v => typeof v === 'string').join(' ');
 }
+function casExpired(value: unknown) {
+  const typed = (s: unknown) => typeof s === 'string' && /^auth-expired(?:$|:)/i.test(s.trim());
+  if (!value || typeof value !== 'object') return typed(value);
+  const {code, message} = value as {code?: unknown; message?: unknown};
+  return typed(code) || typed(message);
+}
 function expired(value: unknown) {
   const message = text(value).trim();
   // A single school service can lose its own ticket without losing the CAS session.
@@ -33,7 +39,7 @@ function readable(error: unknown, fallback: string) {
   return s.slice(0, 360);
 }
 function checked(a: Auth) {
-  if (!a || !['guest', 'sms', 'authenticated'].includes(a.state) || (a.state === 'authenticated' && (typeof a.account !== 'string' || !a.account.trim()))) throw new Error('学校认证未返回有效账号，请重新登录。');
+  if (!a || !['guest', 'sms', 'authenticated'].includes(a.state) || (a.state !== 'guest' && (typeof a.account !== 'string' || !a.account.trim()))) throw new Error('学校认证未返回有效账号，请重新登录。');
   return a;
 }
 
@@ -47,6 +53,9 @@ export function useSession() {
   const [authError, setAuthError] = useState('');
   const [notice, setNotice] = useState('');
   const [retryExit, setRetryExit] = useState(false);
+  const [autoReloginError, setAutoReloginError] = useState('');
+  const credentialWrite = useRef<Promise<boolean> | null>(null);
+  const recoveredOps = useRef(new Set<string>());
   const replace = useCallback((auth: Auth) => {
     if(scope.current)clearQueryMemory(scope.current);
     current.current = {auth, version: current.current.version + 1};
@@ -60,7 +69,7 @@ export function useSession() {
         const a = checked(await diagnostics.run('auth_status',()=>bridge.status()));
         if (!mounted) return;
         replace(a); setLoginOpen(a.state === 'sms');
-        if (a.state === 'guest' && a.message) setNotice(readable(a.message, '请重新登录学校账号。'));
+        if (a.state !== 'sms' && a.message) setNotice(readable(a.message, '请重新登录学校账号。'));
       } catch (e) {
         if (mounted) setNotice(readable(e, '暂时无法读取学校会话。你仍可浏览首页，在桌面应用中登录后即可查询。'));
       } finally { if (mounted) working(false); }
@@ -71,11 +80,17 @@ export function useSession() {
     if (lock.current) return;
     working(true);
     // Invalidate all callbacks before awaiting the native logout, including pending queries.
-    diagnostics.clear(); replace(guest); setLoginOpen(false); setAuthError(''); setRetryExit(false);
+    diagnostics.clear(); replace(guest); setLoginOpen(false); setAuthError(''); setRetryExit(false); setAutoReloginError('');
     setNotice(reason === 'expired' ? '登录已过期，个人查询已收起。请重新登录。' : '');
     try {
-      await bridge.logout();
-      if (reason === 'logout') setNotice('已退出登录，并清除保存的会话。');
+      if (reason === 'logout') {
+        await bridge.logout();
+        setNotice('已退出登录，并清除保存的会话与自动登录密码。');
+      } else {
+        const auth = checked(await bridge.clearSession());
+        replace(auth);
+        setNotice(reason === 'expired' ? '登录已过期，个人查询已收起。请重新登录。' : '已取消本次验证。');
+      }
     } catch {
       setNotice('已收起个人数据，但未确认本机保存的会话已清除。请重试退出。'); setRetryExit(true);
     } finally { working(false); }
@@ -90,10 +105,55 @@ export function useSession() {
       else if (a.state === 'guest') setAuthError(readable(a.message, '登录未完成，请核对账号并重试。'));
     } catch (e) {
       if (current.current.auth.state === 'sms' && expired(e)) {
-        replace(guest); setAuthError('本次验证已过期，请重新输入账号和密码。');
+        replace({...guest, autoRelogin: current.current.auth.autoRelogin}); setAuthError('本次验证已过期，请重新输入账号和密码。');
       } else setAuthError(readable(e, '无法完成认证，请确认已在桌面应用中连接校园网或学校 VPN 后重试。'));
     } finally { working(false); }
   };
+  const resume = useCallback(async (op: string) => {
+    if (lock.current) return;
+    if (recoveredOps.current.has(op)) {await end('expired'); return;}
+    recoveredOps.current.add(op);
+    working(true);
+    const previous = current.current.auth;
+    // Invalidate the prior workspace synchronously, so concurrent and late
+    // responses from the expired native session cannot start another recovery.
+    diagnostics.clear(); replace({...guest, autoRelogin: true});
+    setAuthError(''); setAutoReloginError(''); setNotice('正在重新登录学校账号…');
+    const fallback = '暂时无法自动重新登录。你可以手动登录，或在设置中关闭自动重新登录。';
+    try {
+      const auth = checked(await bridge.resumeLogin());
+      if (auth.state !== 'guest' && auth.account !== previous.account) {
+        replace(checked(await bridge.clearSession()));
+        setNotice('自动登录返回了其他账号，请手动登录。');
+        return;
+      }
+      replace(auth); setLoginOpen(auth.state === 'sms');
+      setNotice(auth.state === 'sms' ? '' : auth.state === 'guest'
+        ? readable(auth.message, fallback)
+        : auth.message ? readable(auth.message, '') : '学校会话已恢复。');
+    } catch {
+      setNotice(fallback);
+    } finally { working(false); }
+  }, [end, replace, working]);
+  function changeAutoRelogin(password?: string): Promise<boolean> {
+    const auth = current.current.auth;
+    const enabled = password !== undefined;
+    if (lock.current || retryExit || (enabled && auth.state !== 'authenticated')) return Promise.resolve(false);
+    working(true); setAutoReloginError('');
+    const write = enabled ? bridge.enableAutoRelogin(password) : bridge.disableAutoRelogin();
+    const pending = write.then(value => {
+      if (value !== enabled) return false;
+      current.current = {...current.current, auth: {...auth, autoRelogin: enabled}};
+      setSession(current.current);
+      if (enabled) recoveredOps.current.clear();
+      return true;
+    }, () => false).then(ok => {
+      if (!ok) setAutoReloginError(enabled ? '未能安全保存密码，请重试。' : '未能删除保存的密码，请重试。');
+      return ok;
+    }).finally(() => {credentialWrite.current = null; working(false);});
+    credentialWrite.current = pending;
+    return pending;
+  }
   const {version} = session;
   const active = useCallback(() => current.current.version === version && current.current.auth.state === 'authenticated', [version]);
   const call = useCallback(async (op: string, args?: Record<string, unknown>): Promise<unknown> => {
@@ -102,22 +162,34 @@ export function useSession() {
       return await diagnostics.run(op, async()=>{
         const value = await bridge.call(op, args);
         if (!active()) throw new Error('账号已切换，本次查询已取消。');
-        if (authFailureResult(value)) throw new Error('not logged in');
+        if (authFailureResult(value)) {
+          const details = value as {error?: unknown};
+          throw new Error(casExpired(value) || casExpired(details.error) ? 'auth-expired' : 'not logged in');
+        }
+        recoveredOps.current.delete(op);
         return value;
       });
     } catch (e) {
       if (!active()) throw new Error('账号已切换，本次查询已取消。');
-      if (expired(e)) void end('expired');
+      if (casExpired(e) || expired(e)) {
+        if (credentialWrite.current) await credentialWrite.current;
+        if (active()) {
+          if (casExpired(e) && current.current.auth.autoRelogin === true) void resume(op);
+          else void end('expired');
+        }
+      }
       throw e;
     }
-  }, [active, end]);
+  }, [active, end, resume]);
   scope.current=call;
   return {
-    ...session, active, call, end, busy, notice, setNotice, retryExit, loginOpen, authError,
+    ...session, active, call, end, busy, notice, setNotice, retryExit, loginOpen, authError, autoReloginError,
     open: () => {if (!lock.current && !retryExit) {setAuthError(''); setLoginOpen(true);}},
     close: () => {if (!lock.current) {if (current.current.auth.state === 'sms') void end('cancel'); else {setLoginOpen(false); setAuthError('');}}},
-    login: (account: string, password: string, remember: boolean) => authenticate(() => {diagnostics.clear();return diagnostics.run('login',()=>bridge.login(account,password,remember));}),
+    login: (account: string, password: string, remember: boolean) => authenticate(() => {recoveredOps.current.clear();diagnostics.clear();return diagnostics.run('login',()=>bridge.login(account,password,remember));}),
     verify: (code: string) => authenticate(() => diagnostics.run('verify',()=>bridge.verify(code))),
+    changeAutoRelogin,
+    clearAutoReloginError: () => setAutoReloginError(''),
   };
 }
 export type Session = ReturnType<typeof useSession>;

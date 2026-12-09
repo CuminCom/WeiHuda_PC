@@ -34,6 +34,10 @@
 .sv-tablewrap {overflow-x:auto;max-width:100%;margin-top:10px;border:1px solid var(--sv-line);border-radius:8px}
 .sv-tablewrap table {width:100%;border-collapse:collapse;font-size:.88rem;line-height:1.5;text-align:left;font-variant-numeric:tabular-nums}
 .sv-tablewrap th {font-size:.79rem;white-space:nowrap;background:#f2f5ef;color:#43594a}.sv-tablewrap td,.sv-tablewrap th {padding:9px 11px;border-bottom:1px solid #e4e9e1;vertical-align:top}
+.sv-sort {display:inline-flex;align-items:center;gap:5px;padding:2px 3px;border:0;border-radius:3px;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.sv-sort span {min-width:1em;text-align:center;color:var(--sv-muted)}
+.sv-sort:hover,.sv-tablewrap th[aria-sort] .sv-sort span {color:var(--sv-green)}
+.sv-sort:focus-visible {outline:2px solid var(--sv-green);outline-offset:2px}
 .sv-tablewrap td {overflow-wrap:anywhere;min-width:3.9em}.sv-tablewrap tbody tr:last-child td {border-bottom:none}.sv-tablewrap tbody tr:hover {background:#fafbf8}
 .sv-link {padding:2px 3px;border:0;background:transparent;color:#225a40;text-decoration:underline;text-underline-offset:3px;font-size:.85rem;white-space:nowrap}
 .sv-actions {gap:4px 8px}.sv-pages {margin-top:12px;justify-content:flex-end}.sv-trail {font-size:.85rem;margin-bottom:12px;gap:5px}

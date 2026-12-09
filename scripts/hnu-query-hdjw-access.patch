@@ -1,0 +1,371 @@
+diff --git a/src/error.rs b/src/error.rs
+index 899333c..ac685f6 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -56,6 +56,18 @@ struct ServiceRejected;
+ #[derive(Debug,thiserror::Error)]
+ #[error("HTML document where JSON was expected")]
+ struct HtmlReply;
++#[derive(Debug, thiserror::Error)]
++#[error("school access gateway requires interactive verification")]
++pub(crate) struct SchoolAccessGateway;
++
++pub(crate) fn is_school_access_gateway(url: &reqwest::Url) -> bool {
++    url.scheme() == "https"
++        && url.host_str() == Some("webvpn2.hnu.edu.cn")
++        && url.port().is_none()
++        && url.username().is_empty()
++        && url.password().is_none()
++        && url.path() == "/controller/v1/public/verify"
++}
+ // Classify a non-JSON document without retaining or returning its contents.
+ #[track_caller]
+ pub(crate) fn invalid_json<E: StdError>(reason:&str,body:&str)->Error<E>{
+@@ -72,6 +84,7 @@ pub(crate) fn service_rejected<E: StdError>() -> Error<E> {
+ }
+ impl UnexpectedError {
+     pub fn status(&self)->Option<u16>{self.error.downcast_ref::<SchoolStatus>().map(|s|s.0)}
++    pub fn access_gateway(&self) -> bool { self.error.is::<SchoolAccessGateway>() }
+     pub fn returned_html(&self)->bool{self.error.is::<HtmlReply>()}
+     pub fn service_rejected(&self)->bool{self.error.is::<ServiceRejected>()}
+     pub fn blocked_destination(&self)->bool{self.error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied)}
+@@ -246,9 +259,22 @@ impl CheckStatusCodeErr for reqwest::Response {
+             let status = self.status();
+             // A 3xx is normal during SSO, not when a documented JSON data endpoint is read.
+             let url=self.url();
++            if status.is_redirection()
++                && url.host_str() == Some("hdjw.hnu.edu.cn")
++                && self.headers().get(reqwest::header::LOCATION)
++                    .and_then(|location| location.to_str().ok())
++                    .and_then(|location| url.join(location).ok())
++                    .is_some_and(|target| is_school_access_gateway(&target))
++            {
++                return Err(SchoolAccessGateway).unexpected_err();
++            }
+             let data_api=match url.host_str(){
+                 Some("pt.hnu.edu.cn"|"ll.hnu.edu.cn"|"wxpay.hnu.edu.cn")=>url.path().starts_with("/api/"),
+                 Some("xgxt.hnu.edu.cn")=>url.path().starts_with("/zftal-xgxt-web/dynamic/form/group/"),
++                Some("hdjw.hnu.edu.cn") => matches!(url.path(),
++                    "/jsxsd/xskb/xskb_list.do" | "/jsxsd/xsks/xsksap_list"
++                    | "/jsxsd/kscj/cjcx_list" | "/jsxsd/kscj/pscj_list.do"
++                    | "/jsxsd/xscjsq/cjpmcx_list.do" | "/jsxsd/kbxx/jsjy_query2"),
+                 _=>false,
+             };
+             if status.is_client_error() || status.is_server_error() || (data_api && status.is_redirection()) {
+diff --git a/src/hdjw/login.rs b/src/hdjw/login.rs
+index 36d0e53..346bb34 100644
+--- a/src/hdjw/login.rs
++++ b/src/hdjw/login.rs
+@@ -1,16 +1,84 @@
+ use crate::{
+     cas::{self, login::CasToken},
+-    error::{CheckStatusCodeErr, MapNetworkErr, MapParseErr, MapUnexpectedErr},
+-    utils::{client, request::cookie_parser},
++    error::{
++        CheckStatusCodeErr, MapNetworkErr, MapParseErr, MapUnexpectedErr,
++        SchoolAccessGateway, is_school_access_gateway,
++    },
++    utils::client,
+ };
+ use reqwest::{
+-    StatusCode,
+-    header::{COOKIE, HeaderMap, LOCATION, SET_COOKIE},
++    Response, StatusCode, Url,
++    header::{COOKIE, HeaderMap, HeaderValue, LOCATION, SET_COOKIE},
+ };
+ 
+ const HDJW_FROM_CAS_URL: &str =
+     "http://cas.hnu.edu.cn/cas/login?service=http://hdjw.hnu.edu.cn/gld/sso.jsp";
+-const HDJW_ENTER_URL: &str = "http://hdjw.hnu.edu.cn/gld/sso.jsp";
++const HDJW_ENTER_URL: &str = "https://hdjw.hnu.edu.cn/gld/sso.jsp";
++
++type LoginResult<T> = Result<T, crate::Error<cas::error::TokenExpired>>;
++
++fn hdjw_target(mut url: Url) -> LoginResult<Url> {
++    if is_school_access_gateway(&url) {
++        return Err(SchoolAccessGateway).unexpected_err();
++    }
++    if url.host_str() != Some("hdjw.hnu.edu.cn")
++        || !matches!(url.scheme(), "http" | "https")
++        || url.port().is_some()
++        || !url.username().is_empty()
++        || url.password().is_some()
++    {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::PermissionDenied,
++            "unapproved HDJW destination",
++        )).unexpected_err();
++    }
++    url.set_scheme("https").map_err(|_| "invalid HDJW scheme").unexpected_err()?;
++    Ok(url)
++}
++
++fn hdjw_redirect(response: &Response) -> LoginResult<Option<Url>> {
++    if !response.status().is_redirection() {
++        return Ok(None);
++    }
++    let location = response.headers().get(LOCATION).ok_or("missing HDJW redirect").unexpected_err()?;
++    let target = response.url().join(location.to_str().unexpected_err()?).unexpected_err()?;
++    hdjw_target(target).map(Some)
++}
++
++fn cookie_header(cookies: &[String]) -> LoginResult<HeaderValue> {
++    let mut header = HeaderValue::from_str(&cookies.join("; ")).parse_err("")?;
++    header.set_sensitive(true);
++    Ok(header)
++}
++
++async fn send_to_hdjw(url: Url, cookie: Option<HeaderValue>) -> LoginResult<Response> {
++    let mut request = client.get(url);
++    if let Some(cookie) = cookie {
++        request = request.header(COOKIE, cookie);
++    }
++    request.send().await.network_err()
++}
++
++async fn hdjw_get(
++    url: Url,
++    cookies: &[String],
++    send: &impl AsyncFn(Url, Option<HeaderValue>) -> LoginResult<Response>,
++) -> LoginResult<Response> {
++    let cookie = (!cookies.is_empty()).then(|| cookie_header(cookies)).transpose()?;
++    send(hdjw_target(url)?, cookie).await?.status_code_err().await
++}
++
++fn collect_cookies(cookies: &mut Vec<String>, response: &Response) {
++    for cookie in response.headers().get_all(SET_COOKIE) {
++        let Some(pair) = cookie.to_str().ok().and_then(|value| value.split(';').next()) else { continue; };
++        let Some((name, value)) = pair.trim().split_once('=') else { continue; };
++        if name.is_empty() { continue; }
++        cookies.retain(|existing| !existing.split_once('=').is_some_and(|(known, _)| known == name));
++        if !value.is_empty() {
++            cookies.push(pair.trim().to_owned());
++        }
++    }
++}
+ 
+ /// 教务系统的令牌
+ #[derive(Debug, Clone)]
+@@ -39,76 +107,12 @@ impl HdjwToken {
+     pub async fn acquire_by_cas_login(
+         cas_token: &CasToken,
+     ) -> Result<Self, crate::Error<cas::error::TokenExpired>> {
+-        // 需要先请求 hdjw 的登录页面，获取到相关的 cookie
+-        let cookies = cookie_parser(
+-            client
+-                .get(HDJW_ENTER_URL)
+-                .send()
+-                .await
+-                .network_err()?
+-                .status_code_err()
+-                .await?
+-                .headers()
+-                .get_all(SET_COOKIE),
+-        )
+-        .join("; ");
+-        let ticket_url = cas_token.get_ticket_url(HDJW_FROM_CAS_URL).await?;
+-        // 这里需要带着之前拿到的 cookies 去访问 ticket_url，不然会返回 500 internal server
+-        // error
+-        client
+-            .get(ticket_url)
+-            .header(COOKIE, &cookies)
+-            .send()
+-            .await
+-            .network_err()?
+-            .status_code_err()
+-            .await?;
+-        // 上面的请求会重定向到 HDJW_ENTER_URL，我们再访问一下。
+-        let res = client
+-            .get(HDJW_ENTER_URL)
+-            .header(COOKIE, &cookies)
+-            .send()
+-            .await
+-            .network_err()?
+-            .status_code_err()
+-            .await?;
+-        // 随后又会被重定向到一个新的链接，再请求一下就会得到 hdjw 鉴权的 cookie
+-        let status = res.status();
+-        if status != StatusCode::FOUND {
+-            #[cfg(feature = "tracing")]
+-            {
+-                use crate::utils::obs;
+-                let body = res.text().await.unwrap_or_default();
+-                obs::error!(status = %status, body = %body, "unexpected_status");
+-            }
+-            return Err(format!("获取教务系统失败，HTTP代码 {}", status)).unexpected_err();
+-        }
+-        let target_url = res
+-            .headers()
+-            .get(LOCATION)
+-            .ok_or("获取重定向链接失败")
+-            .unexpected_err()?
+-            .to_str()
+-            .unexpected_err()?;
+-        let new_cookies = cookie_parser(
+-            client
+-                .get(target_url)
+-                .header(COOKIE, &cookies)
+-                .send()
+-                .await
+-                .network_err()?
+-                .status_code_err()
+-                .await?
+-                .headers()
+-                .get_all(SET_COOKIE),
+-        )
+-        .join("; ");
+-        // 保险起见，将两次 cookie 合并一下
+-        let cookies = format!("{}; {}", cookies, new_cookies);
+-        let mut headers = HeaderMap::new();
+-        headers.insert(COOKIE, cookies.parse().parse_err(&cookies)?);
+-        Ok(Self { headers })
++        establish_session(
++            async || cas_token.get_ticket_url(HDJW_FROM_CAS_URL).await,
++            &send_to_hdjw,
++        ).await
+     }
++
+     /// 从 [HeaderMap] 创建 [HdjwToken]
+     ///
+     /// # Arguments
+@@ -135,6 +139,140 @@ impl HdjwToken {
+     }
+ }
+ 
++async fn establish_session(
++    ticket: impl AsyncFnOnce() -> LoginResult<String>,
++    send: &impl AsyncFn(Url, Option<HeaderValue>) -> LoginResult<Response>,
++) -> LoginResult<HdjwToken> {
++    let entry_url = Url::parse(HDJW_ENTER_URL).expect("fixed HDJW entry");
++    let entry = hdjw_get(entry_url.clone(), &[], send).await?;
++    let mut cookies = Vec::new();
++    collect_cookies(&mut cookies, &entry);
++
++    let ticket_url = Url::parse(&ticket().await?).unexpected_err()?;
++    let validated = hdjw_get(ticket_url, &cookies, send).await?;
++    collect_cookies(&mut cookies, &validated);
++
++    // Some servers only complete the handoff when the entry is revisited.
++    let mut next = hdjw_redirect(&validated)?.unwrap_or_else(|| entry_url.clone());
++    for _ in 0..4 {
++        let response = hdjw_get(next, &cookies, send).await?;
++        collect_cookies(&mut cookies, &response);
++        if let Some(target) = hdjw_redirect(&response)? {
++            next = target;
++            continue;
++        }
++        if response.status() != StatusCode::OK || response.url().path() == entry_url.path() || cookies.is_empty() {
++            return Err("HDJW did not finish establishing the session").unexpected_err();
++        }
++        let mut headers = HeaderMap::new();
++        headers.insert(COOKIE, cookie_header(&cookies)?);
++        return Ok(HdjwToken { headers });
++    }
++    Err("HDJW redirect limit reached").unexpected_err()
++}
++
++#[cfg(test)]
++mod offline_tests {
++    use super::*;
++    use reqwest::ResponseBuilderExt;
++    use std::{cell::Cell, convert::Infallible};
++
++    const GATEWAY: &str = "https://webvpn2.hnu.edu.cn/controller/v1/public/verify?source=fixture";
++
++    fn response(url: Url, status: u16, location: Option<&str>, cookies: &[&str]) -> Response {
++        let mut reply = http::Response::builder().status(status).url(url);
++        if let Some(location) = location {
++            reply = reply.header(LOCATION, location);
++        }
++        for cookie in cookies {
++            reply = reply.header(SET_COOKIE, *cookie);
++        }
++        reply.body("").unwrap().into()
++    }
++
++    #[tokio::test]
++    async fn follows_relative_handoff_and_replaces_rotated_session_cookies() {
++        let step = Cell::new(0);
++        let send = async |url: Url, cookie: Option<HeaderValue>| {
++            assert_eq!(url.scheme(), "https");
++            assert_eq!(url.host_str(), Some("hdjw.hnu.edu.cn"));
++            assert!(cookie.as_ref().is_none_or(HeaderValue::is_sensitive));
++            let header = cookie.as_ref().map(|value| value.to_str().unwrap());
++            let current = step.get();
++            step.set(current + 1);
++            let reply = match current {
++                0 => {
++                    assert_eq!(url.path(), "/gld/sso.jsp");
++                    assert_eq!(header, None);
++                    response(url, 200, None, &["JSESSIONID=initial; Path=/", "transient=1"])
++                }
++                1 => {
++                    assert_eq!(url.query(), Some("ticket=fixture"));
++                    assert_eq!(header, Some("JSESSIONID=initial; transient=1"));
++                    response(url, 302, Some("/gld/sso.jsp"), &["JSESSIONID=ticket==; Path=/"])
++                }
++                2 => {
++                    assert_eq!(url.path(), "/gld/sso.jsp");
++                    assert_eq!(header, Some("transient=1; JSESSIONID=ticket=="));
++                    response(url, 302, Some("../jsxsd/framework/xsMain.jsp"), &["JSESSIONID=ready; Path=/", "transient=; Max-Age=0"])
++                }
++                3 => {
++                    assert_eq!(url.path(), "/jsxsd/framework/xsMain.jsp");
++                    assert_eq!(header, Some("JSESSIONID=ready"));
++                    response(url, 200, None, &["route=fixture"])
++                }
++                _ => panic!("unexpected HDJW request"),
++            };
++            Ok(reply)
++        };
++        let token = establish_session(async || {
++            Ok("http://hdjw.hnu.edu.cn/gld/sso.jsp?ticket=fixture".into())
++        }, &send).await.unwrap();
++        assert_eq!(token.headers().get(COOKIE).unwrap(), "JSESSIONID=ready; route=fixture");
++        assert_eq!(step.get(), 4);
++    }
++
++    #[tokio::test]
++    async fn gateway_redirect_stops_before_ticket_or_cookie_can_leave_hdjw() {
++        let entry_blocked = async |url: Url, cookie: Option<HeaderValue>| {
++            assert_eq!(url.as_str(), HDJW_ENTER_URL);
++            assert!(cookie.is_none());
++            Ok(response(url, 302, Some(GATEWAY), &[]))
++        };
++        let entry = establish_session(async || panic!("must not request a ticket after the gateway"), &entry_blocked).await;
++        assert!(matches!(entry, Err(crate::Error::Unexpected(error)) if error.access_gateway()));
++
++        let ticket_blocked = async |url: Url, _| {
++            assert_eq!(url.as_str(), HDJW_ENTER_URL);
++            Ok(response(url, 200, None, &["JSESSIONID=initial"]))
++        };
++        let ticket = establish_session(async || Ok(GATEWAY.into()), &ticket_blocked).await;
++        assert!(matches!(ticket, Err(crate::Error::Unexpected(error)) if error.access_gateway()));
++    }
++
++    #[tokio::test]
++    async fn data_redirect_is_classified_without_parsing_the_response_as_json() {
++        let data_url = Url::parse("https://hdjw.hnu.edu.cn/jsxsd/xsks/xsksap_list").unwrap();
++        let gateway = response(data_url.clone(), 302, Some(GATEWAY), &[]).status_code_err::<Infallible>().await;
++        assert!(matches!(gateway, Err(crate::Error::Unexpected(error)) if error.access_gateway()));
++        let ordinary = response(data_url, 302, Some("/jsxsd/"), &[]).status_code_err::<Infallible>().await;
++        assert!(matches!(ordinary, Err(crate::Error::Unexpected(error)) if error.status() == Some(302)));
++    }
++
++    #[test]
++    fn certificate_transport_and_destination_are_checked_before_sending_cookies() {
++        for destination in [
++            "https://hdjw.hnu.edu.cn.example.invalid/gld/sso.jsp",
++            "https://xgxt.hnu.edu.cn/gld/sso.jsp",
++            "https://hdjw.hnu.edu.cn:8080/gld/sso.jsp",
++            "https://account@hdjw.hnu.edu.cn/gld/sso.jsp",
++        ] {
++            let error = hdjw_target(Url::parse(destination).unwrap()).unwrap_err();
++            assert!(matches!(error, crate::Error::Unexpected(error) if error.blocked_destination()));
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::hdjw::test::get_hdjw_token;

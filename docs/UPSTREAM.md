@@ -15,3 +15,5 @@
 0.1.5：scripts/hnu-query-summary.patch 增加学校个人门户单项摘要适配。只读取当前会话目标项；没有接口接受前端指定的学号、数据标识或 URL。
 
 0.1.6 的 scripts/hnu-query-electric-once.patch 仅增加按次同意、固定学校端点的无认证 HTTP 电量读取；共享 HTTPS 认证层不降级。本项目未使用小程序后端或工作室密钥。
+
+教务补丁 `scripts/hnu-query-hdjw-access.patch` 在现有补丁之后应用。它更新教务登录过程中轮换的会话 Cookie，处理教务站内相对跳转，并识别学校 WebVPN 网关返回的验证跳转。教务登录与数据读取均通过 HTTPS，网关错误只记录固定诊断码。

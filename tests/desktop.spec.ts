@@ -9,6 +9,11 @@ const EXPIRED = 'auth-expired: 学校统一认证票据已失效，请重新登�
 const RESTRICTED = 'restricted: 大物实验平台使用独立认证，本版不接收实验平台口令，请到学校官方实验平台人工查看。';
 type Args = Record<string, unknown>;
 type Hook = (args: Args, owner: string) => unknown | Promise<unknown>;
+const HTTP_QUERIES: Record<string, Args> = {
+  net_usage: {}, net_month_detail: {year:2026,month:12},
+  net_day_detail: {year:2026,month:12,day:7}, net_orders: {year:2026},
+  net_overdue: {}, net_lock: {}, electricity_compatible: {},
+};
 const common = {course_id:'F-001', course_name:LONG, course_type:'必修', class_name:'测试班', area:'测试校区', teacher:'离线教师', credit:2, extra:null, people:20};
 function queryData(op: string, args: Args, owner: string) {
   const autumn = args.xn === 2026 && args.xq === 1;
@@ -23,7 +28,12 @@ function queryData(op: string, args: Args, owner: string) {
       {...common, course_id:'F-003', course_name:'离线甲 · 明日课', schedule:[{week:15, day:2, time:[3,4], place:'测试楼 103'}]},
     ] : [];
     case 'get_class_table_extra': return autumn && owner === A ? [{...common,course_id:'X-000',course_name:'离线自主研读'}] : [];
-    case 'grades':case 'exams':case 'get_exam_schedule':case 'net_orders':return [];
+    case 'grades':case 'exams':case 'get_exam_schedule':return [];
+    case 'net_month_detail':case 'net_day_detail': return {total:1024 ** 2,download:768,upload:256 * 1024,items:[{app:op==='net_month_detail'?'离线月度应用':'离线日度应用',total:1024,download:768,upload:256,percentage:1}]};
+    case 'net_orders': return [{time:'2026-12',should_pay:0,total_usage_bytes:1073741824}];
+    case 'net_overdue': return 3.75; case 'net_lock': return 'Unlocked';
+    case 'electricity': return '31.25度'; case 'electricity_compatible': return {value:'42.5度',transport:'http'};
+    case 'net_usage': return {total_usage:'6GB',upload_usage:'1GB',download_usage:'5GB',base_package_surplus:14};
     case 'card_balance':return {id:'test',balance:0,source:'pt'};case 'net_portal_usage':return {value:'0',unit:'GB'};case 'email_portal_unread':return null;
     case 'get_lab_schedule': throw RESTRICTED; // restricted at the real adapter; do not invent accessible lab records
     default: throw new Error(`Missing query fixture: ${op}`);
@@ -31,6 +41,9 @@ function queryData(op: string, args: Args, owner: string) {
 }
 class Desktop {
   owner = ''; pending = ''; requireSMS = false;
+  autoRelogin = false; startupAuth: {state:string;account:string;message?:string;autoRelogin?:boolean} | null = null;
+  resumeAuth: {state:string;account:string;message?:string;autoRelogin?:boolean} | null = null;
+  private netHttpAllowed = false;
   seen: {cmd: string; op?: string; args?: Args; owner: string; remember?: boolean}[] = [];
   savedReport='';
   hooks = new Map<string, Hook>();
@@ -39,22 +52,60 @@ class Desktop {
   private async invoke(cmd: string, data: Args) {
     const op = String(data.op), args = data.args as Args;
     this.seen.push({cmd, owner:this.owner, ...(cmd === 'query' && {op,args}), ...(cmd === 'login' && {remember:data.remember === true})});
-    const auth = {state:'authenticated',account:this.owner};
+    const auth = {state:'authenticated',account:this.owner,autoRelogin:this.autoRelogin};
     switch (cmd) {
       case 'save_diagnostics':this.savedReport=String(data.text);return true;
-      case 'auth_status': return this.owner ? auth : {state:'guest',account:''};
+      case 'auth_status':
+        if (!this.startupAuth) return this.owner ? auth : {state:'guest',account:'',autoRelogin:this.autoRelogin};
+        this.owner = this.startupAuth.state === 'authenticated' ? this.startupAuth.account : '';
+        this.pending = this.startupAuth.state === 'sms' ? this.startupAuth.account : '';
+        return this.startupAuth;
+      case 'enable_auto_relogin':
+        if (!this.owner || data.password !== PASSWORD || Object.keys(data).length !== 1) throw new Error('Unexpected credential settings payload');
+        this.autoRelogin = true; return true;
+      case 'disable_auto_relogin':
+        if (Object.keys(data).length) throw new Error('Credential removal IPC must have no payload');
+        this.autoRelogin = false; return false;
+      case 'resume_login':
+        if (!this.autoRelogin) return {state:'guest',account:'',message:'自动登录未开启。'};
+        if (Object.keys(data).length) throw new Error('Recovery IPC must have no payload');
+        if (this.resumeAuth) {
+          const next = this.resumeAuth;
+          this.owner = next.state === 'authenticated' ? next.account : '';
+          this.pending = next.state === 'sms' ? next.account : '';
+          this.autoRelogin = next.autoRelogin === true;
+          return next;
+        }
+        return {...auth,autoRelogin:true};
+      case 'clear_session': this.owner=this.pending=''; this.netHttpAllowed=false; return {state:'guest',account:'',autoRelogin:this.autoRelogin};
       case 'login': {
         if (![A,B].includes(String(data.account)) || data.password !== PASSWORD) throw '学号或密码不正确。';
         if (this.requireSMS) {this.pending = String(data.account); return {state:'sms',account:this.pending,message:'验证码已发送至学校绑定手机。'};}
+        this.netHttpAllowed = false;
         this.owner = String(data.account); return {...auth,account:this.owner};
       }
       case 'verify':
         if (!this.pending || data.code !== SMS) throw '验证码不正确，请重新输入。';
+        this.netHttpAllowed = false;
         this.owner = this.pending; this.pending = ''; return {...auth,account:this.owner};
-      case 'logout': this.owner = this.pending = ''; return null;
+      case 'logout': this.netHttpAllowed = false; this.owner = this.pending = ''; this.autoRelogin=false; return null;
       case 'query': {
         if (!this.owner) throw new Error('Unexpected query without authenticated fixture');
+        if (op === 'net_http_status') return this.netHttpAllowed;
         const hook = this.hooks.get(op);
+        if (op === 'net_http_enable') {
+          if (args?.confirmed !== true) throw new Error('Missing explicit consent');
+          const allowed = hook ? await hook(args,this.owner) : true;
+          this.netHttpAllowed = allowed === true;
+          return this.netHttpAllowed;
+        }
+        if (op === 'net_http_disable') {
+          this.netHttpAllowed = false;
+          return false;
+        }
+        if (Object.hasOwn(HTTP_QUERIES,op) && !this.netHttpAllowed) {
+          throw new Error(`Unexpected HTTP query while disabled: ${op}`);
+        }
         return hook ? hook(args,this.owner) : queryData(op,args,this.owner);
       }
       default: throw new Error(`Unexpected command: ${cmd}`);
@@ -62,6 +113,10 @@ class Desktop {
   }
   delivered(op:string) {
     return this.page.evaluate(key=>(window as Window & {desktopReplyCounts: Record<string,number>}).desktopReplyCounts[key] ?? 0, op);
+  }
+  async restart() {
+    this.netHttpAllowed = false;
+    await this.page.reload();
   }
   async open(owner = '') {
     this.owner = owner;
@@ -122,8 +177,25 @@ async function signIn(p:Page, name:string, password = PASSWORD) {
 const account = (p:Page, name:string) => p.getByRole('button',{name:`管理账号 ${name}`,exact:true});
 async function signOut(p:Page) {
   await go(p,'设置'); await p.getByRole('button',{name:'退出登录',exact:true}).click();
-  await expect(p.getByText('已退出登录，并清除保存的会话。',{exact:true})).toBeVisible();
+  await expect(p.getByText('已退出登录，并清除保存的会话与自动登录密码。',{exact:true})).toBeVisible();
 }
+const serviceButton = (p:Page, name:string) => p.getByRole('button',{name,exact:true});
+const httpSwitch = (p:Page) => p.getByRole('switch',{name:'允许通过 HTTP 查询',exact:true});
+const resultFor = (p:Page, name:string) => p.getByRole('region',{name:`${name}查询结果`,exact:true});
+const httpCalls = (d:Desktop, from=0) => d.seen.slice(from).filter(x=>x.op && Object.hasOwn(HTTP_QUERIES,x.op));
+async function expectHttpBatch(d:Desktop, from:number, owner:string) {
+  const expected = Object.entries(HTTP_QUERIES).map(([op,args])=>({cmd:'query',op,args,owner}));
+  await expect.poll(()=>httpCalls(d,from)).toEqual(expect.arrayContaining(expected));
+  expect(httpCalls(d,from)).toHaveLength(expected.length);
+}
+async function enterCampus(p:Page) {
+  await go(p,'校园生活');
+  await serviceButton(p,'校园网').click();
+}
+async function settleReplies(p:Page) {
+  await p.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+}
+
 async function layout(p:Page) {
   const widths = await p.evaluate(() => [document.documentElement, document.querySelector('main')!].map(e=>e.scrollWidth-e.clientWidth));
   expect(widths, 'No page-wide horizontal scroll (inner timetable/table may scroll)').toEqual([0,0]);
@@ -175,7 +247,7 @@ test('password and SMS errors, keyboard verification, cancel and logout', async 
   await code.fill('000000'); await p.keyboard.press('Enter');
   await expect(dialog.getByRole('alert')).toContainText('验证码不正确'); await expect(code).toHaveValue('');
   await p.keyboard.press('Escape'); await expect(dialog).toHaveCount(0);
-  await expect.poll(()=>d.seen.filter(x=>x.cmd==='logout').length).toBe(1);
+  await expect.poll(()=>d.seen.filter(x=>x.cmd==='clear_session').length).toBe(1);
   expect(d.seen.some(x=>x.cmd==='query')).toBe(false);
   await signIn(p,A); await code.fill(SMS); await p.keyboard.press('Enter');
   await expect(account(p,A)).toBeVisible(); await expect(nextClass(p)).toContainText(LONG);
@@ -183,6 +255,120 @@ test('password and SMS errors, keyboard verification, cancel and logout', async 
   await signOut(p); await expect(account(p,A)).toHaveCount(0);
   const stored = await p.evaluate(()=>JSON.stringify([localStorage,sessionStorage]));
   for (const secret of [PASSWORD,SMS]) expect(stored).not.toContain(secret);
+});
+
+test('auto re-login settings save only on demand and remove stored credentials',async({page:p,desktop:d})=>{
+  await d.open(A); await go(p,'设置');
+  await p.getByRole('button',{name:'开启自动重新登录'}).click();
+  const dlg=p.getByRole('dialog',{name:'开启自动重新登录'});
+  await expect(dlg).toContainText('当前 Windows 用户的凭据管理器');
+  await dlg.getByLabel('学校密码').fill(PASSWORD); await dlg.getByRole('button',{name:'保存密码并开启'}).click();
+  await expect(p.getByRole('button',{name:'关闭并删除密码'})).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='enable_auto_relogin')).toHaveLength(1);
+  expect(d.seen.some(x=>x.cmd==='login')).toBe(false);
+  expect(JSON.stringify(await p.evaluate(()=>[localStorage,sessionStorage]))).not.toContain(PASSWORD);
+  expect(JSON.stringify(d.seen.filter(x=>x.cmd==='query'))).not.toContain(PASSWORD);
+  await expect(p.getByRole('textbox',{name:/导出文本预览/})).not.toHaveValue(new RegExp(PASSWORD));
+  await p.getByRole('button',{name:'关闭并删除密码'}).click();
+  await expect(p.getByRole('button',{name:'开启自动重新登录'})).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='disable_auto_relogin')).toHaveLength(1);
+});
+
+test('startup auth status can finish auto-login or surface SMS challenge',async({page:p,desktop:d})=>{
+  d.owner=A; d.autoRelogin=true; d.startupAuth={state:'authenticated',account:A,autoRelogin:true};
+  await d.open(); await expect(account(p,A)).toBeVisible(); await go(p,'设置');
+  await expect(p.getByRole('button',{name:'关闭并删除密码'})).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='auth_status')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(0);
+
+  d.startupAuth={state:'sms',account:A,message:'自动登录需要短信验证码。',autoRelogin:true}; await p.reload();
+  await expect(p.getByRole('dialog',{name:'验证学校账号'})).toBeVisible();
+  await expect(p.getByText('自动登录需要短信验证码。')).toBeVisible();
+  await p.getByLabel('验证码',{exact:true}).fill(SMS); await p.getByRole('button',{name:'提交验证'}).click();
+  await expect(account(p,A)).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='verify')).toHaveLength(1);
+});
+
+test('CAS expiry resumes once and reloads the account workspace',async({page:p,desktop:d})=>{
+  d.autoRelogin=true;
+  let reads=0;
+  d.hooks.set('get_class_table', (args,owner) => {
+    if (++reads === 1) throw EXPIRED;
+    return queryData('get_class_table',args,owner);
+  });
+  d.resumeAuth={state:'authenticated',account:A,autoRelogin:true};
+  await d.open(A);
+  await expect(nextClass(p)).toContainText(LONG);
+  await expect(p.getByText('学校会话已恢复。')).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(0);
+});
+
+test('CAS expiry can require SMS and cancel preserves the credential',async({page:p,desktop:d})=>{
+  d.autoRelogin=true;
+  d.resumeAuth={state:'sms',account:A,message:'自动登录需要短信验证码。',autoRelogin:true};
+  d.hooks.set('get_class_table',()=>{throw EXPIRED;});
+  await d.open(A);
+  const dialog = p.getByRole('dialog',{name:'验证学校账号'});
+  await expect(dialog).toContainText('自动登录需要短信验证码。');
+  await dialog.getByRole('button',{name:'取消本次验证'}).click();
+  await expect(p.getByText('已取消本次验证。')).toBeVisible();
+  await go(p,'设置');
+  await expect(p.getByRole('button',{name:'关闭并删除密码'})).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='clear_session')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(0);
+});
+
+test('CAS expiry with persistent errors does not loop after recovery',async({page:p,desktop:d})=>{
+  d.autoRelogin=true;
+  d.resumeAuth={state:'authenticated',account:A,autoRelogin:true};
+  d.hooks.set('get_class_table',()=>{throw EXPIRED;});
+  await d.open(A);
+  await expect(p.getByText(/登录已过期，个人查询已收起/)).toBeVisible();
+  await expect(account(p,A)).toHaveCount(0);
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
+});
+
+test('temporary recovery failure permits guest credential removal',async({page:p,desktop:d})=>{
+  d.autoRelogin=true;
+  d.resumeAuth={state:'guest',account:'',message:'校园网暂时不可用，请稍后再试。',autoRelogin:true};
+  d.hooks.set('get_class_table',()=>{throw EXPIRED;});
+  await d.open(A);
+  await expect(p.getByText('校园网暂时不可用，请稍后再试。')).toBeVisible();
+  await go(p,'设置');
+  await p.getByRole('button',{name:'关闭并删除密码'}).click();
+  await expect(p.getByRole('region',{name:'自动重新登录'})).toContainText('已关闭');
+  expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(0);
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
+});
+
+test('rejected saved password prompts manual login without a second attempt',async({page:p,desktop:d})=>{
+  d.autoRelogin=true;
+  d.resumeAuth={state:'guest',account:'',message:'保存的密码已失效，请使用新密码登录。',autoRelogin:false};
+  let reads=0;
+  d.hooks.set('get_class_table',(args,owner)=>{if (++reads===1) throw EXPIRED; return queryData('get_class_table',args,owner);});
+  await d.open(A);
+  await expect(p.getByText('保存的密码已失效，请使用新密码登录。')).toBeVisible();
+  await signIn(p,A);
+  await expect(nextClass(p)).toContainText(LONG);
+  await go(p,'设置');
+  await expect(p.getByRole('button',{name:'开启自动重新登录'})).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
+});
+
+test('explicit logout clears the auto-login opt-in across restart',async({page:p,desktop:d})=>{
+  d.autoRelogin=true;
+  await d.open(A);
+  await expect(account(p,A)).toBeVisible();
+  await signOut(p);
+  expect(d.autoRelogin).toBe(false);
+  await d.restart();
+  await expect(p.getByRole('main').getByRole('button',{name:'登录学校账号',exact:true})).toBeEnabled();
+  await go(p,'设置');
+  await expect(p.getByRole('region',{name:'自动重新登录'})).toContainText('已关闭');
+  expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(0);
 });
 
 test('next class, seven columns, conflicts, keyboard details, week and semester', async ({page:p,desktop:d}, info) => {
@@ -199,6 +385,24 @@ test('next class, seven columns, conflicts, keyboard details, week and semester'
   const mon = grid.getByRole('region',{name:`周一 ${DATE}`});
   await expect(mon.getByText('时间冲突',{exact:true})).toHaveCount(2); await expect(days.nth(6)).toContainText('无已排课程');
   await expect(panel(p,'无课表课程')).toContainText('离线自主研读');
+  for (const [title, name] of [
+    ['2026–2027 · 秋季学期', '刷新校历'], ['第 15 周', '刷新本科课表'], ['无课表课程', '刷新无课表课程'],
+  ]) {
+    const refresh = panel(p,title).locator('.pl-panel-head').getByRole('button',{name,exact:true});
+    await expect(refresh).toBeEnabled();
+    await expect(refresh).toHaveClass('pl-refresh');
+  }
+  await expect(panel(p,'2026–2027 · 秋季学期').locator('.pl-panel-head').getByRole('button',{name:'回到本周'})).toBeVisible();
+  const sourceDetails = p.locator('details.pl-sources');
+  const sourceSummary = sourceDetails.getByText('校历、节次与数据来源',{exact:true});
+  const sourceRefresh = sourceDetails.getByRole('button',{name:'刷新官方校历来源',exact:true});
+  await expect(sourceRefresh).toBeHidden();
+  await sourceSummary.click();
+  await expect(sourceRefresh).toBeEnabled();
+  await expect(sourceRefresh).toHaveClass('pl-refresh');
+  await expect(sourceDetails.getByRole('link',{name:/湖南大学教学周历/})).toBeVisible();
+  await expect(p.getByRole('main')).not.toContainText(/最近更新|上次成功/);
+  await sourceSummary.click();
   await grid.evaluate(e=>e.scrollIntoView({block:'start'})); await capture(p,info,'week');
   await grid.focus(); await p.keyboard.press('Tab'); const entry = mon.getByRole('button',{name:new RegExp(LONG)});
   await expect(entry).toBeFocused(); await p.keyboard.press('Enter');
@@ -240,6 +444,30 @@ test('account isolation includes local events, preferences and late replies', as
   await expect(panel(p,'近期考试')).toContainText(OLD); await expect(p.getByRole('heading',{name:'明日预览'})).toHaveCount(0);
 });
 
+test('HDJW gateway after SMS leaves the account signed in and allows a course retry', async ({page:p,desktop:d}) => {
+  d.requireSMS = true;
+  d.autoRelogin = true;
+  d.hooks.set('get_class_table',()=>{throw 'life:hdjw-login:access-gateway';});
+  await d.open(); await signIn(p,A);
+  await p.getByLabel('验证码',{exact:true}).fill(SMS);
+  await p.getByRole('button',{name:'提交验证'}).click();
+  await expect(account(p,A)).toBeVisible();
+  const today = panel(p,'今日安排');
+  const note = today.getByRole('status');
+  await expect(note).toContainText('教务系统要求通过学校 WebVPN 验证');
+  await expect(note).toContainText('个人门户的「教务系统」');
+  await expect(note).toContainText('桌面客户端仍需能独立连接');
+  await expect(note).toContainText('life:hdjw-login:access-gateway');
+  d.hooks.delete('get_class_table');
+  await today.getByRole('button',{name:'重试课表',exact:true}).click();
+  await expect(nextClass(p)).toContainText(LONG);
+  await expect(today.getByText('life:hdjw-login:access-gateway',{exact:false})).toHaveCount(0);
+  await expect(account(p,A)).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='verify')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='query' && x.op==='get_class_table')).toHaveLength(2);
+  expect(d.seen.filter(x=>['resume_login','clear_session','logout'].includes(x.cmd))).toHaveLength(0);
+});
+
 test('independent source failure, retry and unconfirmed versus empty week', async ({page:p,desktop:d}, info) => {
   d.hooks.set('get_exam_schedule',()=>{throw 'network: 无法连接学校服务，请检查校园网或学校 VPN 后重试。';});
   await d.open(A); const exams = panel(p,'近期考试');
@@ -247,13 +475,30 @@ test('independent source failure, retry and unconfirmed versus empty week', asyn
   await expect(exams).not.toContainText('未来七天没有已排定的考试');
   await expect(nextClass(p)).toContainText(ROOM); await expect(panel(p,'本机日程')).toContainText('还没有本机日程');
   await exams.evaluate(e=>e.scrollIntoView({block:'center'})); await capture(p,info,'partial-error');
+  d.hooks.set('get_exam_schedule',()=>{throw 'upstream-unavailable: 学校服务暂不可用或返回的数据无法解析，请稍后重试。';});
+  await exams.getByRole('button',{name:'重试考试'}).click();
+  await expect(exams.getByRole('status')).toContainText('学校服务暂不可用');
+  await expect(exams.getByRole('status')).not.toContainText('数据格式或日期不符');
   d.hooks.delete('get_exam_schedule'); await exams.getByRole('button',{name:'重试考试'}).click();
   await expect(exams).toContainText('未来七天没有已排定的考试'); await expect(exams.getByRole('button',{name:'重试考试'})).toHaveCount(0);
-  d.hooks.set('get_class_table',()=>null); await go(p,'周课表'); const grid = p.getByRole('region',{name:/七天课表/});
-  await expect(p.getByRole('status').filter({hasText:'本科课表'})).toContainText('格式');
-  await expect(grid.getByRole('button',{name:new RegExp(LONG)})).toBeVisible(); await expect(p.getByRole('status').filter({hasText:'本科课表'})).toContainText('上次成功'); await expect(grid).not.toContainText('无已排课程');
-  d.hooks.set('get_class_table',()=>[]); await p.getByRole('button',{name:'重试本科课表'}).click();
+  d.hooks.set('get_class_table',()=>{throw 'life:hdjw-read:format';});
+  await go(p,'周课表'); const grid = p.getByRole('region',{name:/七天课表/});
+  const weekCard = panel(p,'第 15 周');
+  const note = weekCard.getByRole('status');
+  await expect(note).toContainText('life:hdjw-read:format');
+  await expect(note).toContainText('当前显示上次取得的结果');
+  await expect(note).not.toContainText('北京时间');
+  await expect(grid.getByRole('button',{name:new RegExp(LONG)})).toBeVisible();
+  await expect(grid).not.toContainText('无已排课程');
+  d.hooks.set('get_class_table',()=>null);
+  await weekCard.getByRole('button',{name:'重试本科课表',exact:true}).press('Enter');
+  await expect(note).toContainText('来源返回的数据格式或日期不符');
+  await expect(grid.getByRole('button',{name:new RegExp(LONG)})).toBeVisible();
+  d.hooks.set('get_class_table',()=>[]);
+  await weekCard.locator('.pl-panel-head').getByRole('button',{name:'重试本科课表',exact:true}).press('Enter');
   await expect(grid.getByText('无已排课程',{exact:true})).toHaveCount(7);
+  await expect(weekCard.getByRole('button',{name:'刷新本科课表',exact:true})).toBeFocused();
+  await expect(note).toHaveCount(0);
 });
 
 async function openGrades(p:Page,d:Desktop) {
@@ -287,9 +532,15 @@ test('academic results filter, detail drawer and component scores', async ({page
 });
 
 test('empty bill, upstream and service errors, global session expiry', async ({page:p,desktop:d}, info) => {
-  await d.open(A); await go(p,'校园生活'); await p.getByRole('button',{name:'校园网',exact:true}).click();
-  await p.getByRole('button',{name:'网络账单',exact:true}).click();
-  const results = p.getByRole('region',{name:'网络账单查询结果'}); await expect(results).toContainText('0 条记录');
+  d.hooks.set('net_orders',()=>[]);
+  await d.open(A); await go(p,'设置'); await httpSwitch(p).click();
+  await expect.poll(()=>d.delivered('net_orders')).toBe(1);
+  await enterCampus(p); await serviceButton(p,'网络账单').click();
+  const results = resultFor(p,'网络账单');
+  await expect(results).toContainText('0 条记录');
+  expect(d.seen.filter(x=>x.op==='net_http_enable' || x.op==='net_orders').map(x=>[x.op,x.args])).toEqual([
+    ['net_http_enable',{confirmed:true}],['net_orders',{year:2026}],
+  ]);
   await expect(results.getByText('暂无记录',{exact:true})).toBeVisible(); await expect(p.getByRole('alert')).toHaveCount(0);
   await results.evaluate(e=>e.scrollIntoView({block:'center'})); await capture(p,info,'empty-bill');
   d.hooks.set('net_orders',()=>{throw 'upstream-unavailable: 学校服务暂不可用或返回的数据无法解析，请稍后重试。';});
@@ -299,7 +550,7 @@ test('empty bill, upstream and service errors, global session expiry', async ({p
   d.hooks.set('net_orders',()=>{throw EXPIRED;}); await p.getByRole('button',{name:'重试本次查询'}).click();
   await expect(p.getByText(/登录已过期，个人查询已收起/)).toBeVisible(); await expect(p.getByRole('heading',{name:'登录后查看生活服务'})).toBeVisible();
   await expect(account(p,A)).toHaveCount(0); await expect(results).toHaveCount(0);
-  expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='clear_session')).toHaveLength(1);
 });
 
 test('academic query dates: automatic academic lookups wait until their required options are ready',async({page:p,desktop:d})=>{
@@ -335,8 +586,166 @@ test('campus usage and unread count reuse the signed-in desktop session without 
   d.hooks.set('net_portal_usage',()=>({value:'8.50',unit:'GB'}));d.hooks.set('email_portal_unread',()=>0);
   await d.open(A);await go(p,'校园生活');await expect(p.getByRole('region',{name:'校园卡余额查询结果'})).toBeVisible();const button=(name:string)=>p.getByRole('button',{name,exact:true});const mark=d.seen.length;
   await button('校园网').click();await expect(p.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await expect(p.getByText('8.50 GB',{exact:true})).toBeVisible();
+  await expect(button('本次登录允许 HTTP 查询')).toHaveCount(0);
   await button('校园邮箱').click();await expect(p.getByText('0 封',{exact:true})).toBeVisible();await expect(account(p,A)).toBeVisible();
-  expect(d.seen.slice(mark).filter(x=>x.cmd==='query').map(x=>x.op)).toEqual(['net_portal_usage','email_portal_unread']);expect(d.seen.slice(mark).map(x=>x.cmd)).not.toContain('login');expect(p.context().pages()).toHaveLength(1);
+  const queries=d.seen.slice(mark).filter(x=>x.cmd==='query');
+  expect(queries.filter(x=>x.op==='net_portal_usage'||x.op==='email_portal_unread').map(x=>x.op)).toEqual(['net_portal_usage','email_portal_unread']);
+  expect(httpCalls(d)).toHaveLength(0);
+  expect(d.seen.slice(mark).map(x=>x.cmd)).not.toContain('login');expect(p.context().pages()).toHaveLength(1);
+});
+
+test('older profiles keep HTTP off and portal usage and dorm HTTPS still work',async({page:p,desktop:d})=>{
+  await p.addInitScript(owner=>{
+    localStorage.setItem(`weihuda.desktop:profile:v1:${encodeURIComponent(owner)}`,
+      JSON.stringify({prefs:{tomorrow:false,exams:true,labs:true},events:[]}));
+  },A);
+  d.hooks.set('net_portal_usage',()=>({value:'8.50',unit:'GB'}));
+  await d.open(A); await go(p,'设置');
+  await expect(httpSwitch(p)).not.toBeChecked();
+  await expect(p.getByRole('switch',{name:'明日安排',exact:true})).not.toBeChecked();
+  await enterCampus(p);
+  await expect(resultFor(p,'已用流量（门户）')).toContainText('8.50 GB');
+  for (const name of ['按月用量','按日用量','网络账单','网络欠费','网络锁定状态']) {
+    await serviceButton(p,name).click();
+    await expect(p.getByText(/请在设置中开启/).first()).toBeVisible();
+    await expect(resultFor(p,name)).toHaveCount(0);
+    await expect(serviceButton(p,'本次登录允许 HTTP 查询')).toHaveCount(0);
+  }
+  await serviceButton(p,'宿舍水电').click();
+  await expect(resultFor(p,'宿舍剩余电量')).toContainText('31.25度');
+  await serviceButton(p,'手动刷新').click();
+  await expect.poll(()=>d.delivered('electricity')).toBe(2);
+  await expect(p.getByText(/单次 HTTP 电量查询/)).toHaveCount(0);
+  expect(d.seen.filter(x=>x.op==='electricity').map(x=>x.args)).toEqual([{},{}]);
+  expect(d.seen.filter(x=>x.op==='net_http_enable')).toHaveLength(0);
+  expect(httpCalls(d)).toHaveLength(0);
+});
+
+test('HTTP waits for native approval and first visits reuse all seven background results',async({page:p,desktop:d})=>{
+  const approval = Promise.withResolvers<boolean>();
+  d.hooks.set('net_http_enable',()=>approval.promise);
+  await d.open(A); await go(p,'设置');
+  const start = d.seen.length;
+  await httpSwitch(p).click();
+  await expect.poll(()=>d.seen.slice(start).filter(x=>x.op==='net_http_enable')).toEqual([
+    {cmd:'query',op:'net_http_enable',args:{confirmed:true},owner:A},
+  ]);
+  await settleReplies(p);
+  expect(httpCalls(d)).toHaveLength(0);
+  approval.resolve(true);
+  await expect(httpSwitch(p)).toBeChecked();
+  await expectHttpBatch(d,start,A);
+  for (const op of Object.keys(HTTP_QUERIES)) await expect.poll(()=>d.delivered(op)).toBe(1);
+  await enterCampus(p);
+  await expect(resultFor(p,'本月套餐')).toContainText('6GB');
+  for (const [name,reading] of [
+    ['按月用量','离线月度应用'],['按日用量','离线日度应用'],['网络账单','2026-12'],
+    ['网络欠费','3.75'],['网络锁定状态','未锁定'],
+  ]) {
+    await serviceButton(p,name).click();
+    await expect(resultFor(p,name)).toContainText(reading);
+  }
+  await serviceButton(p,'宿舍水电').click();
+  await expect(resultFor(p,'宿舍剩余电量')).toContainText('42.5度');
+  await settleReplies(p);
+  expect(httpCalls(d)).toHaveLength(Object.keys(HTTP_QUERIES).length);
+  expect(d.seen.filter(x=>x.op==='electricity')).toHaveLength(0);
+  d.hooks.set('electricity_compatible',()=>({value:'43.5度',transport:'https'}));
+  await serviceButton(p,'手动刷新').click();
+  await expect(resultFor(p,'宿舍剩余电量')).toContainText('43.5度');
+  expect(d.seen.filter(x=>x.op==='electricity_compatible').map(x=>x.args)).toEqual([{},{}]);
+
+  d.hooks.set('net_day_detail',()=>({total:512 * 1024,download:384,upload:128 * 1024,items:[{
+    app:'离线日度刷新应用',total:512,download:384,upload:128,percentage:1,
+  }]}));
+  await enterCampus(p);
+  await serviceButton(p,'按日用量').click();
+  await expect(resultFor(p,'按日用量')).toContainText('离线日度刷新应用');
+  expect(d.seen.filter(x=>x.op==='net_day_detail').map(x=>x.args)).toEqual([
+    HTTP_QUERIES.net_day_detail,HTTP_QUERIES.net_day_detail,
+  ]);
+});
+
+test('turning off HTTP drops a late reply and restores dorm HTTPS',async({page:p,desktop:d})=>{
+  const late = Promise.withResolvers<unknown>();
+  d.hooks.set('electricity_compatible',()=>late.promise);
+  await d.open(A); await go(p,'设置'); await httpSwitch(p).click();
+  await expectHttpBatch(d,0,A);
+  await expect(httpSwitch(p)).toBeChecked();
+  const off = d.seen.length;
+  const previousDisableReplies = await d.delivered('net_http_disable');
+  await httpSwitch(p).click();
+  await expect.poll(()=>d.delivered('net_http_disable')).toBeGreaterThan(previousDisableReplies);
+  expect(d.seen.slice(off).filter(x=>x.op==='net_http_disable')).toEqual([
+    {cmd:'query',op:'net_http_disable',args:{},owner:A},
+  ]);
+  await expect(httpSwitch(p)).not.toBeChecked();
+  await enterCampus(p); await serviceButton(p,'按月用量').click();
+  await expect(p.getByText(/请在设置中开启/).first()).toBeVisible();
+  await expect(resultFor(p,'按月用量')).toHaveCount(0);
+  await serviceButton(p,'宿舍水电').click();
+  const dorm = resultFor(p,'宿舍剩余电量');
+  await expect(dorm).toContainText('31.25度');
+  late.resolve({value:'99.75度',transport:'http'});
+  await expect.poll(()=>d.delivered('electricity_compatible')).toBe(1);
+  await settleReplies(p);
+  await expect(dorm).toContainText('31.25度');
+  await expect(p.getByRole('main')).not.toContainText('99.75度');
+  expect(httpCalls(d,off)).toHaveLength(0);
+
+  const next = Promise.withResolvers<unknown>();
+  d.hooks.set('electricity_compatible',()=>next.promise);
+  await go(p,'设置'); await httpSwitch(p).click();
+  await expectHttpBatch(d,off,A);
+  await go(p,'校园生活'); await serviceButton(p,'宿舍水电').click();
+  await settleReplies(p);
+  await expect(p.getByRole('main')).not.toContainText('99.75度');
+  next.resolve({value:'42.5度',transport:'http'});
+  await expect(dorm).toContainText('42.5度');
+});
+
+test('HTTP preference is account-specific and restores on sign-in and desktop restart',async({page:p,desktop:d})=>{
+  await d.open(A); await go(p,'设置');
+  await expect(httpSwitch(p)).not.toBeChecked();
+  await httpSwitch(p).click(); await expectHttpBatch(d,0,A);
+  await signOut(p);
+
+  const bravoStart = d.seen.length;
+  await signIn(p,B); await expect(account(p,B)).toBeVisible();
+  await go(p,'设置'); await expect(httpSwitch(p)).not.toBeChecked();
+  await enterCampus(p); await serviceButton(p,'网络锁定状态').click();
+  await expect(p.getByText(/请在设置中开启/).first()).toBeVisible();
+  expect(d.seen.slice(bravoStart).filter(x=>x.op==='net_http_enable')).toHaveLength(0);
+  expect(httpCalls(d,bravoStart)).toHaveLength(0);
+  await signOut(p);
+
+  const signInStart = d.seen.length;
+  await signIn(p,A); await expect(account(p,A)).toBeVisible();
+  await go(p,'设置'); await expect(httpSwitch(p)).toBeChecked();
+  await expectHttpBatch(d,signInStart,A);
+  expect(d.seen.slice(signInStart).filter(x=>x.op==='net_http_enable')).toEqual([
+    {cmd:'query',op:'net_http_enable',args:{confirmed:true},owner:A},
+  ]);
+
+  const restartStart = d.seen.length;
+  await d.restart(); await expect(account(p,A)).toBeVisible();
+  await go(p,'设置'); await expect(httpSwitch(p)).toBeChecked();
+  await expectHttpBatch(d,restartStart,A);
+  expect(d.seen.slice(restartStart).filter(x=>x.op==='net_http_enable')).toEqual([
+    {cmd:'query',op:'net_http_enable',args:{confirmed:true},owner:A},
+  ]);
+
+  const disableStart = d.seen.length;
+  await httpSwitch(p).click();
+  await expect.poll(()=>d.seen.slice(disableStart).some(x=>x.op==='net_http_disable')).toBe(true);
+  await expect(httpSwitch(p)).not.toBeChecked();
+  const restartDisabled = d.seen.length;
+  await d.restart(); await expect(account(p,A)).toBeVisible();
+  await go(p,'设置'); await expect(httpSwitch(p)).not.toBeChecked();
+  await enterCampus(p); await serviceButton(p,'宿舍水电').click();
+  await expect(resultFor(p,'宿舍剩余电量')).toContainText('31.25度');
+  expect(d.seen.slice(restartDisabled).filter(x=>x.op==='net_http_enable')).toHaveLength(0);
+  expect(httpCalls(d,restartDisabled)).toHaveLength(0);
 });
 
 test('visit refresh preserves the last reading, manual retry updates it, logs are shareable only on demand',async({page:p,desktop:d})=>{
@@ -347,9 +756,4 @@ test('visit refresh preserves the last reading, manual retry updates it, logs ar
   wait.reject('life:summary-network:connect');await expect(p.getByText(/刷新失败，保留上次成功结果/)).toBeVisible();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();await button('手动刷新').click();await expect(p.getByText('17.25 GB',{exact:true})).toBeVisible();expect(reads).toBe(3);
   await go(p,'设置');const log=p.getByRole('region',{name:'脱敏诊断日志'}), preview=log.getByRole('textbox');const report=await preview.inputValue();expect(report).toContain('summary-network');expect(report).not.toContain(A);expect(report).not.toContain('17.25');expect(report).not.toContain('12.345');expect(d.savedReport).toBe('');await log.getByRole('button',{name:'另存为 .txt'}).click();await expect(log.getByRole('status')).toContainText('已保存');expect(d.savedReport).toBe(report);
   await signOut(p);await expect(p.getByRole('textbox',{name:/导出文本预览/})).not.toHaveValue(/summary-network/);
-});
-test('plaintext dorm read never runs on entry, retry or revisit; requires fresh informed click',async({page:p,desktop:d})=>{
-  const b=(name:string)=>p.getByRole('button',{name,exact:true});d.hooks.set('electricity',()=>{throw 'life:dorm-power:request'});d.hooks.set('electricity_http_once',()=> '42.5度');
-  await d.open(A);await go(p,'校园生活');await b('宿舍水电').click();await expect(p.getByRole('alert')).toContainText('dorm-power');const count=()=>d.seen.filter(x=>x.op==='electricity_http_once').length;
-  expect(count()).toBe(0);await p.getByText('备用方式：单次 HTTP 电量查询',{exact:true}).click();await expect(p.getByText(/明文 HTTP 发送本人的园区/)).toBeVisible();expect(count()).toBe(0);await b('我接受上述风险，仅本次用 HTTP 查询').click();await expect(p.getByText(/HTTP 兼容结果.*42.5度/)).toBeVisible();expect(count()).toBe(1);expect(d.seen.find(x=>x.op==='electricity_http_once')?.args).toEqual({confirmed:true});await b('重试本次查询').click();await expect(p.getByRole('alert')).toContainText('dorm-power');expect(count()).toBe(1);await b('校园卡').click();await b('宿舍水电').click();await expect(p.getByRole('alert')).toContainText('dorm-power');expect(count()).toBe(1);
 });

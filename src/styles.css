@@ -97,6 +97,8 @@ button:disabled, input:disabled {cursor: not-allowed}
 .wh-panel-title h2 {font-size: 18px}
 .wh-setting-row {display: flex; align-items: center; justify-content: space-between; gap: 18px; min-width: 0; padding: 14px 0; overflow-wrap: anywhere}
 .wh-setting-row + .wh-setting-row {border-top: 1px solid #e8ece5}
+.wh-credential-actions {display: flex; flex-wrap: wrap; gap: 8px; flex: 0 0 auto}
+.wh-credential-actions:empty {display: none}
 .wh-setting-row strong {font-weight: 600; font-size: 15px}
 .wh-setting-note {display: block}
 .wh-setting-row p, .wh-setting-note {font-size: 13px; margin-top: 2px}

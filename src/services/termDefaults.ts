@@ -8,7 +8,7 @@ export type LoadTerm = (date:string) => Promise<QueryTerm>;
 
 const loaders=new WeakMap<Call,LoadTerm>();
 // Scoped to one authenticated call, in memory only. Reuse an in-flight/successful lookup
-// across the three forms for this campus date, but do not cache failures or yesterday.
+// across forms for this campus date, but do not cache failures or yesterday.
 export function termLoader(call:Call):LoadTerm {
   const prior=loaders.get(call);if(prior)return prior;
   let cached: {date:string; result:Promise<QueryTerm>} | undefined;

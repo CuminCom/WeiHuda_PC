@@ -5,12 +5,34 @@ import {build} from 'esbuild';
 import {chromium,expect} from '@playwright/test';
 
 const css = await readFile(new URL('./services.css',import.meta.url),'utf8');
-const {outputFiles} = await build({stdin:{contents:`import {createRoot} from 'react-dom/client';import {Services} from './src/services/Services';import {StrictMode} from 'react';
+const {outputFiles} = await build({stdin:{contents:`import {createRoot} from 'react-dom/client';import {Services} from './src/services/Services';import {useHttpQueries} from './src/services/httpQueries';import {StrictMode} from 'react';
  const root=createRoot(document.getElementById('root'));window.calls=[];window.answers={};window.writes=[];
  Storage.prototype.setItem=(k)=>window.writes.push(k);
  window.answers.get_term_info={year:'2026-2027',term:'Autumn',week:10,start_date:'2026-09-01T00:00:00',end_date:'2027-01-15T00:00:00'};
- const call=async(op,args)=>{window.calls.push([op,args]); if(op==='restricted') throw new Error('restricted');const a=window.answers[op]; if (typeof a==='function')return a(args); if(a===undefined)throw new Error('unexpected operation: '+op);return a};
- window.mountServices=(page,key='session')=>root.render(<StrictMode><Services key={key} page={page} call={call}/></StrictMode>);window.mountServices('academic');`,loader:'tsx',resolveDir:process.cwd()},bundle:true,format:'iife',jsx:'automatic',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
+ let loginKey, call;
+ function ServicesHarness({page,call,allowed}) {
+   const http=useHttpQueries(page==='life',allowed,call);
+   return <Services page={page} call={call} http={http.queries} httpPending={allowed&&http.pending} httpFailed={allowed&&http.failed}/>;
+ }
+ window.mountServices=(page,key='session',allowed=false)=>{
+   if (key!==loginKey) {
+     loginKey=key;
+     let httpAllowed=false;
+     call=async(op,args)=>{
+       window.calls.push([op,args]);
+       if(op==='net_http_enable' && args?.confirmed===true) return (httpAllowed=true);
+       if(op==='net_http_disable') return (httpAllowed=false);
+       if((op.startsWith('net_') && op!=='net_portal_usage' || op==='electricity_compatible') && !httpAllowed) throw new Error('unexpected HTTP query');
+       if(op==='restricted') throw new Error('restricted');
+       const answer=window.answers[op];
+       if(typeof answer==='function') return answer(args);
+       if(answer===undefined) throw new Error('unexpected operation: '+op);
+       return answer;
+     };
+   }
+   root.render(<StrictMode><ServicesHarness key={key} page={page} call={call} allowed={allowed}/></StrictMode>);
+ };
+ window.mountServices('academic');`,loader:'tsx',resolveDir:process.cwd()},bundle:true,format:'iife',jsx:'automatic',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
 const browser=await chromium.launch({channel:process.env.WH_TEST_BROWSER||'msedge',headless:true});
 try {
   const page=await browser.newPage({offline:true,viewport:{width:1366,height:768}});page.setDefaultTimeout(4500);
@@ -35,17 +57,149 @@ try {
   await btn('考试与教室').click();await btn('空教室').click();await answer('empty_classrooms',[]);await page.getByLabel('学年起始年',{exact:true}).fill('2025');await page.getByLabel('教学楼').selectOption('106');await page.getByLabel('教学周').fill('8');await page.getByLabel('1–2 节',{exact:true}).check();await page.getByLabel('9–11 节',{exact:true}).check();await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['empty_classrooms',{xn:2025,xq:1,building_id:'106',week:8,day:1,time:[1,5]}]);
   await btn('大物实验').click();await page.evaluate(()=>{window.answers.lab_schedule=()=>Promise.reject('restricted: 大物实验平台使用独立认证')});await activeQuery();await expect(page.getByText('实验平台需独立认证',{exact:true})).toBeVisible();
   await btn('实验成绩').click();await answer('lab_semesters',[{xn:2024,xq:1,id:'term-id'}]);await answer('lab_courses',[{id:'course-id',name:'实验查询测试',score:null}]);await answer('lab_grades',[{lab_name:'测试实验',score:'未出',details:[]}]);await activeQuery();await btn('查看课程').click();await page.getByRole('row').filter({has:page.getByRole('cell',{name:'实验查询测试',exact:true})}).getByRole('button',{name:'实验成绩',exact:true}).click();await expect(page.getByRole('cell',{name:'测试实验',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['lab_grades',{semester_id:'term-id',course_id:'course-id'}]);
-  await btn('体育测试').click();await btn('体测标准').click();await expect(page.getByRole('link',{name:/教育部发布通知/})).toHaveAttribute('href',/^https:\/\/www\.moe\.gov\.cn\//);
+  // A date in the summer vacation belongs to the academic year starting in the previous calendar year.
+  await page.clock.setFixedTime(new Date('2027-08-02T16:05:00Z'));
+  await answer('get_term_info',{year:'2026-2027',term:'SummerVacation',week:0,start_date:'2027-08-03T00:00:00',end_date:'2027-08-03T23:59:59'});
+  const gymItem={grade:'良好',score:80,rank:'良好'};
+  await answer('gym_grade',{score:80,grade:'良好',eye:{eyesight_left:5,eyesight_right:5},
+    ...Object.fromEntries(['short_run','bmi','jump','pull_and_sit','run','sit_and_reach','vc'].map(key=>[key,gymItem]))});
+  const gymStart=(await calls()).length;
+  const testYear=page.getByLabel('测试学年起始年',{exact:true});
+  const gymResult=page.getByRole('region',{name:'体测成绩查询结果',exact:true});
+  await btn('体育测试').click();
+  await expect(testYear).toHaveValue('2026');
+  await expect(gymResult).toBeVisible();
+  assert.deepEqual((await calls()).slice(gymStart),[['get_term_info',{date:'2027-08-03'}],['gym_grade',{xn:2026}]]);
+  await btn('体测标准').click();
+  await expect(page.getByRole('link',{name:/教育部发布通知/})).toHaveAttribute('href',/^https:\/\/www\.moe\.gov\.cn\//);
+
+  await page.clock.setFixedTime(new Date('2026-12-07T04:00:00Z'));
+  await page.evaluate(()=>{window.answers.get_term_info=()=>Promise.reject('network: fixture')});
+  await btn('体测成绩').click();
+  await expect(page.getByText('暂时无法读取学校校历，请手动填写学年起始年。',{exact:true})).toBeVisible();
+  await expect(testYear).toHaveValue('');
+  await testYear.fill('2025');
+  await activeQuery();
+  await expect(gymResult).toBeVisible();
+  assert.deepEqual((await calls()).at(-1),['gym_grade',{xn:2025}]);
+  await btn('体测标准').click();
+  await btn('体测成绩').click();
+  await expect(testYear).toHaveValue('2025');
+  await expect(gymResult).toBeVisible();
   await page.evaluate(()=>window.mountServices('life'));await answer('card_balance',{id:'00042',balance:7.25,source:'iportal'});await activeQuery();await expect(page.getByText('¥7.25',{exact:true})).toBeVisible();await expect(page.getByText('00042',{exact:true})).toBeVisible();await expect(page.getByText(/余额来源：学校个人门户（iPortal）/)).toBeVisible();await btn('校园卡流水').click();await answer('card_history',{source:'iportal',total:0,count:0,items:[]});await page.getByLabel('查询月份').fill('2026-03');await page.getByLabel('流水类型').selectOption('Recharge');await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['card_history',{year:2026,month:3,history_type:'Recharge',source:'iportal'}]);
   await expect(page.getByText(/流水来源：学校个人门户/)).toBeVisible();
   await page.evaluate(()=>{window.answers.card_history=()=>Promise.reject('life:net-login:timeout')});await activeQuery();await expect(page.getByRole('alert')).toContainText('返回的诊断与本次流水查询不匹配');await expect(page.getByRole('alert')).toContainText('校园卡流水 · 学校个人门户');
   await page.getByLabel('流水来源').selectOption('pt');await answer('card_history',{source:'pt',total:0,count:0,items:[]});await activeQuery();await expect(page.getByText(/流水来源：校园门户（PT）/)).toBeVisible();assert.deepEqual((await calls()).at(-1)[1].source,'pt');
   // Changing an input invalidates the pending query. A delayed result must neither overwrite nor flash.
   await page.evaluate(()=>{window.answers.card_history=()=>new Promise(r=>window.finishOld=r)});await activeQuery();await expect(page.getByText('正在查询校园卡流水…',{exact:true})).toBeVisible();await page.getByLabel('查询月份').fill('2026-04');await page.evaluate(()=>window.finishOld({total:999,count:1,items:[{name:'旧记录不可见',date_time:'date',amount:999}]}));await expect(page.getByText('旧记录不可见')).toHaveCount(0);
-  const mark=(await calls()).length;await btn('校园网').click();await expect(page.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();
-  await answer('net_portal_usage',{value:'7.25',unit:'G'});await activeQuery();const usage=page.getByRole('region',{name:'已用流量（门户）查询结果'});await expect(usage.getByText('7.25 G',{exact:true})).toBeVisible();await expect(usage.getByRole('link')).toHaveCount(0);
-  assert.ok((await calls()).slice(mark).every(([op])=>op==='net_portal_usage'));
-  await btn('网络账单').click();await page.evaluate(()=>{window.answers.net_orders=()=>Promise.reject('life:net-validate:connect')});await activeQuery();await btn('查看门户已用流量').click();await expect(page.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await answer('net_portal_usage',null);await activeQuery();await expect(usage.getByRole('status')).toContainText('没有向当前账号提供流量数据');await expect(usage.locator('dd')).toHaveCount(0);
+  const detailsFor=name=>page.getByRole('region',{name:name+'查询结果',exact:true});
+  const httpHint=page.getByText(/请在设置中开启/);
+  const portal=detailsFor('已用流量（门户）');
+  const portalRefresh=()=>portal.locator('..').getByRole('button',{name:'手动刷新',exact:true}).click();
+  await answer('net_portal_usage',{value:'7.25',unit:'G'});
+  await answer('net_usage',{total_usage:'7GB',upload_usage:'1GB',download_usage:'6GB',base_package_surplus:13});
+  const kbPerG=1024 ** 2, bytesPerG=1024 ** 3;
+  const monthSmall='离线月记录', monthMedium='离线月记录 · 中流量', monthLarge='离线月记录 · 高流量';
+  await answer('net_month_detail',{total:1.5 * bytesPerG,upload:0.5 * bytesPerG,download:kbPerG,items:[
+    {app:monthSmall,total:128 * 1024,upload:16 * 1024,download:112 * 1024,percentage:.08},
+    ...Array.from({length:24},(_,i)=>({app:'其他应用 '+(i+1),total:256,upload:0,download:256,percentage:0})),
+    {app:monthMedium,total:272 * 1024,upload:256 * 1024,download:16 * 1024,percentage:.18},
+    {app:monthLarge,total:kbPerG,upload:144 * 1024,download:880 * 1024,percentage:.67},
+  ]});
+  await answer('net_day_detail',{total:512 * 1024,upload:128 * 1024,download:384,items:[{app:'离线日记录',total:512,upload:128,download:384,percentage:1}]});
+  await answer('net_orders',[{time:'2026-11',total_usage_bytes:9 * bytesPerG,upload_usage:0.5 * bytesPerG,download_usage:8.5 * bytesPerG,over_usage:0.25,should_pay:0}]);
+  await answer('net_overdue',0);
+  await answer('net_lock','Unknown');
+  await answer('electricity_compatible',{value:'8度',transport:'http'});
+
+  const mark=(await calls()).length;
+  await btn('校园网').click();
+  await expect(httpHint).toBeVisible();
+  await expect(portal.getByText('7.25 G',{exact:true})).toBeVisible();
+  await expect(portal.getByRole('link')).toHaveCount(0);
+  await expect(page.getByRole('heading',{name:'本月套餐',exact:true})).toBeVisible();
+  const menu=page.getByRole('navigation',{name:'校园网查询项目'});
+  await expect(menu.getByRole('button')).toHaveText(['已用流量（门户）','按月用量','按日用量','网络账单','网络欠费','网络锁定状态']);
+  await answer('net_portal_usage',null);
+  await portalRefresh();
+  await expect(portal.getByRole('status')).toContainText('没有向当前账号提供流量数据');
+  await expect(portal.locator('dd')).toHaveCount(0);
+  for(const name of ['按日用量','网络账单','网络欠费','网络锁定状态','按月用量']) {
+    await btn(name).click();
+    await expect(httpHint).toBeVisible();
+    await expect(detailsFor(name)).toHaveCount(0);
+  }
+  assert.deepEqual((await calls()).slice(mark),[['net_portal_usage',{}],['net_portal_usage',{}]]);
+
+  const afterConsent=(await calls()).length;
+  await page.evaluate(()=>window.mountServices('life','session',true));
+  const monthly=detailsFor('按月用量');
+  await expect(monthly.locator('dl dd')).toHaveText(['1.5 G','1 G','512 M']);
+  await expect(monthly.getByRole('cell',{name:'128 M',exact:true})).toBeVisible();
+  await btn('详情：离线月记录').click();
+  await expect(page.getByRole('dialog').getByText('128 M',{exact:true})).toBeVisible();
+  await page.keyboard.press('Escape');
+  const appNames=monthly.locator('tbody tr td:first-child');
+  const sortBy=column=>monthly.getByRole('button',{name:'按'+column+'排序',exact:true});
+  await monthly.getByRole('button',{name:'下一页',exact:true}).click();
+  await expect(appNames).toHaveText([monthMedium,monthLarge]);
+  await sortBy('合计').click();
+  await expect(sortBy('合计').locator('..')).toHaveAttribute('aria-sort','descending');
+  await expect(sortBy('合计').locator('span')).toHaveText('↓');
+  await expect(monthly.getByText('第 1 / 2 页',{exact:true})).toBeVisible();
+  await expect(appNames.first()).toHaveText(monthLarge);
+  await monthly.getByRole('searchbox').fill('离线月记录');
+  await sortBy('合计').press('Enter');
+  await expect(sortBy('合计').locator('..')).toHaveAttribute('aria-sort','ascending');
+  await expect(sortBy('合计').locator('span')).toHaveText('↑');
+  await expect(appNames).toHaveText([monthSmall,monthMedium,monthLarge]);
+  for (const [column,ordered] of [
+    ['上传',[monthMedium,monthLarge,monthSmall]], ['下载',[monthLarge,monthSmall,monthMedium]],
+    ['占比',[monthLarge,monthMedium,monthSmall]],
+  ]) {
+    await sortBy(column).click();
+    await expect(appNames).toHaveText(ordered);
+    await expect(monthly.locator('th[aria-sort]')).toHaveCount(1);
+    await expect(sortBy(column).locator('..')).toHaveAttribute('aria-sort','descending');
+  }
+  const batch=(await calls()).slice(afterConsent);
+  assert.deepEqual(batch,[
+    ['net_http_enable',{confirmed:true}],['net_usage',{}],['net_month_detail',{year:2026,month:12}],
+    ['net_day_detail',{year:2026,month:12,day:7}],['net_orders',{year:2026}],
+    ['net_overdue',{}],['net_lock',{}],['electricity_compatible',{}],
+  ]);
+  await page.getByLabel('查询月份').fill('2026-11');
+  await activeQuery();
+  await expect(detailsFor('按月用量')).toContainText('离线月记录');
+  assert.deepEqual((await calls()).at(-1),['net_month_detail',{year:2026,month:11}]);
+  for(const [name,message] of [
+    ['按日用量','离线日记录'],['网络账单','2026-11'],['网络欠费','¥0.00'],['网络锁定状态','状态未知'],
+  ]) {
+    await btn(name).click();
+    await expect(detailsFor(name)).toContainText(message);
+    if (name==='按日用量') {
+      const daily=detailsFor(name);
+      await expect(daily.locator('dl dd')).toHaveText(['0.5 M','0.38 M','0.13 M']);
+      await daily.getByRole('button',{name:'按占比排序',exact:true}).click();
+      await expect(daily.locator('th[aria-sort]')).toHaveAttribute('aria-sort','descending');
+      await expect(daily.getByRole('cell',{name:'0.5 M',exact:true})).toBeVisible();
+    }
+  }
+  assert.deepEqual((await calls()).slice(afterConsent),[...batch,['net_month_detail',{year:2026,month:11}]]);
+  await page.getByLabel('校园网查询项目').getByRole('button',{name:'网络账单',exact:true}).click();
+  for (const quantity of ['9 G','512 M','8.5 G','256 M','¥0.00']) {
+    await expect(detailsFor('网络账单').getByRole('cell',{name:quantity,exact:true})).toBeVisible();
+  }
+  await page.evaluate(()=>{window.answers.net_orders=()=>Promise.reject('life:net-validate:connect')});
+  await activeQuery();
+  await expect(page.getByRole('alert')).toContainText('life:net-validate:connect');
+  await expect(detailsFor('网络账单').getByRole('cell',{name:'9 G',exact:true})).toBeVisible();
+  await btn('查看门户已用流量').click();
+  await expect(portal.getByRole('status')).toContainText('没有向当前账号提供流量数据');
+  await expect(detailsFor('本月套餐')).toContainText('13 GB');
+  await answer('net_portal_usage',{value:'8.50',unit:'GB'});
+  await portalRefresh();
+  await expect(portal).toContainText('8.50 GB');
   await btn('校园邮箱').click();await answer('email_portal_unread',2);await activeQuery();const portalMail=page.getByRole('region',{name:'未读邮件数（门户）查询结果'});await expect(portalMail.getByText('2 封',{exact:true})).toBeVisible();await expect(portalMail.getByRole('link')).toHaveCount(0);await answer('email_portal_unread',null);await activeQuery();await expect(portalMail.getByRole('status')).toContainText('未向当前账号提供');await expect(portalMail.locator('dd')).toHaveCount(0);
   await btn('未读邮件（旧门户）').click(); const mail=page.getByRole('region',{name:'未读邮件（旧门户）查询结果'});
   for(const n of [0,3]) {
@@ -65,6 +219,7 @@ try {
     await rejectMail(raw);await activeQuery();await expect(alert).toContainText('查询未完成');
     await expect(alert.locator('code')).toHaveCount(0);assert.doesNotMatch(await page.locator('main').innerHTML(),/PRIVATE|life:|可回报代码/);
   }
+  await page.evaluate(()=>window.mountServices('life','session',false));
   await btn('宿舍水电').click();await page.evaluate(()=>{window.answers.electricity=()=>Promise.reject(new Error('network: private diagnostics'))});await activeQuery();await expect(page.getByRole('alert')).toContainText('无法连接学校系统');await expect(page.getByText(/private diagnostics/)).toHaveCount(0);
   await answer('electricity','仅测试的电量单位');await btn('重试本次查询').click();await expect(page.getByText('仅测试的电量单位',{exact:true})).toBeVisible();await page.evaluate(()=>window.mountServices('life','new-session'));await expect(page.getByText('仅测试的电量单位')).toHaveCount(0);await expect(page.getByRole('heading',{name:'校园卡余额'})).toBeVisible();
   assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.writes),[]);console.log('PASS: args, drilldowns, table filter, focus/Escape, read-only restriction, sources, empty/zero/error, retry, stale responses, account remount, three layouts.');

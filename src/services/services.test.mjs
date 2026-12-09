@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {catalog,groups,query} from './catalog.ts';
 import {buildings} from './buildings.ts';
-import {present,text,filterRows,ResultFormatError} from './presentation.ts';
+import {present,text,filterRows,sortTrafficRows,ResultFormatError} from './presentation.ts';
 import {problem,queryProblem} from './errors.ts';
 
 test('all query IDs agree with the native contract; query forwards exact argument object once',async()=>{
   const rust=readFileSync(new URL('../../src-tauri/src/queries.rs',import.meta.url),'utf8');
-  for(const key of Object.keys(catalog)) assert.ok(rust.includes(`"${key}"`),key);
+  const legacy=readFileSync(new URL('../../src-tauri/src/netflow_data.rs',import.meta.url),'utf8');
+  const dispatch=readFileSync(new URL('../../src-tauri/src/netflow_native.rs',import.meta.url),'utf8');
+  for(const key of Object.keys(catalog)) assert.ok(rust.includes(`"${key}"`) || (legacy.includes(`"${key}"`) && dispatch.includes(`"${key}"`)),key);
   for(const group of Object.values(groups).flat()) for(const v of group.views) assert.ok(v==='standards'||Object.hasOwn(catalog,v));
   const calls=[],args={xn:2024,xq:2}; await query(async(...a)=>calls.push(a),'grades',args); assert.deepEqual(calls,[['grades',args]]);
 });
@@ -21,6 +23,14 @@ test('building selector matches pinned vendor IDs (never send the display name)'
 test('zero, no mail count, unknown status, electricity with upstream units',()=>{
   for(const [op,v,out] of [['email_unread',0,'0 封'],['electricity','0.00元','0.00元'],['electricity','5度','5度'],['net_lock','Unknown','状态未知'],['net_overdue',0,'¥0.00']]) {
     assert.equal(present(op,v).summaryOnly,true);assert.equal(text(op,'value',v),out);
+  }
+  for (const transport of ['http','https']) {
+    const result=present('electricity',{value:'0.00元',transport});
+    assert.deepEqual(result.summary,{value:'0.00元'});
+    assert.equal(result.transport,transport);
+  }
+  for (const raw of [{value:'5度'},{value:'',transport:'http'},{value:'5度',transport:'unknown'}]) {
+    assert.throws(()=>present('electricity',raw),ResultFormatError);
   }
   assert.match(present('email_unread',null).empty,/未提供/);assert.throws(()=>present('email_unread',-1),ResultFormatError);
 });
@@ -35,12 +45,76 @@ test('both rankings preserve scopes, missing fields, and upstream rank text',()=
   const [all,must,core]=present('credential_rank',{all_gpa:'3.14',must_gpa:'3',core_gpa_rank:'2/5'}).rows;
   assert.equal(all.scope,'全部课程');assert.equal(text('credential_rank','gpa_rank',must.gpa_rank),'—');assert.equal(core.gpa_rank,'2/5');
 });
-test('network app traffic and billing units stay independent',()=>{
-  for (const op of ['net_month_detail','net_day_detail']){
-    const result=present(op,{total:8,upload:3,download:5,items:[{app:'/A',total:8,percentage:.125}]});
-    assert.equal(text(op,'total',result.summary.total),'8 KB');assert.equal(text(op,'percentage',result.rows[0].percentage),'12.5%');
+test('daily and monthly aggregate byte fields normalize before G/M formatting',()=>{
+  for (const op of ['net_month_detail','net_day_detail']) {
+    const raw={total:1_948_767_711,upload:155_597_061,download:1_751_143.21,items:[]};
+    const result=present(op,raw);
+    assert.equal(result.summary.total,raw.total/1024);
+    assert.equal(result.summary.upload,raw.upload/1024);
+    assert.equal(result.summary.download,raw.download);
+    assert.equal(text(op,'total',result.summary.total),'1.81 G');
+    assert.equal(text(op,'upload',result.summary.upload),'148.39 M');
+    assert.equal(text(op,'download',result.summary.download),'1.67 G');
+    assert.ok(Math.abs(result.summary.total - (result.summary.download + result.summary.upload)) < 0.005);
+    assert.equal(raw.total,1_948_767_711);
+    assert.equal(raw.upload,155_597_061);
   }
-  assert.equal(text('net_orders','download_usage',1024),'1,024 B');assert.equal(text('net_usage','base_package_surplus',0),'0 GB');
+});
+test('daily and monthly traffic convert detail KB to G or M at the 1 G boundary',()=>{
+  for (const op of ['net_month_detail','net_day_detail']) {
+    const oneG = 1024 ** 2;
+    const result = present(op, {
+      total: 1.5 * 1024 ** 3, download: oneG, upload: 0.5 * 1024 ** 3,
+      items: [{app:'/A', total:512, download:512, upload:0, percentage:.125}],
+    });
+    assert.equal(text(op,'total',result.summary.total),'1.5 G');
+    assert.equal(text(op,'download',result.summary.download),'1 G');
+    assert.equal(text(op,'upload',result.summary.upload),'512 M');
+    assert.equal(text(op,'total',result.rows[0].total),'0.5 M');
+    assert.equal(text(op,'upload',result.rows[0].upload),'0 M');
+    assert.equal(text(op,'total',oneG - 1024),'1,023 M');
+    assert.equal(text(op,'total',oneG - 1),'1,024 M');
+    assert.equal(text(op,'total',1),'小于 0.01 M');
+    assert.equal(text(op,'percentage',result.rows[0].percentage),'12.5%');
+  }
+  assert.equal(text('net_usage','base_package_surplus',0),'0 GB');
+});
+test('traffic row sorting is numeric, stable, reversible and keeps missing values last',()=>{
+  const rows=[{app:'middle',total:900 * 1024,percentage:.5},{app:'high',total:1024 ** 2,percentage:.9},
+    {app:'tie',total:900 * 1024,percentage:.2},{app:'missing'},{app:'zero',total:0,percentage:0}];
+  assert.deepEqual(sortTrafficRows(rows,'total','ascending').map(row=>row.app),['zero','middle','tie','high','missing']);
+  assert.deepEqual(sortTrafficRows(rows,'total','descending').map(row=>row.app),['high','middle','tie','zero','missing']);
+  assert.deepEqual(sortTrafficRows(rows,'percentage','ascending').map(row=>row.app),['zero','tie','middle','high','missing']);
+  assert.deepEqual(rows.map(row=>row.app),['middle','high','tie','missing','zero']);
+});
+test('campus-network menu keeps the overview and individual legacy pages',()=>{
+  const network=groups.life.find(group=>group.name==='校园网');
+  assert.deepEqual(network.views,['net_portal_usage','net_month_detail','net_day_detail','net_orders','net_overdue','net_lock']);
+  assert.equal(catalog.net_usage.title,'本月套餐');
+});
+test('monthly package exposes totals and both packages without a duplicate data table',()=>{
+  const payload={total_usage:'小于0.01GB',upload_usage:'0GB',download_usage:'小于0.01GB',
+    base_package_amount:20,base_package_usage:0,base_package_usage_percentage:.125,base_package_surplus:20,
+    extend_package_amount:0,extend_package_usage:0,extend_package_usage_percentage:0,extend_package_surplus:5};
+  assert.deepEqual(present('net_usage',payload),{summary:payload,rows:[],summaryOnly:true});
+  assert.equal(text('net_usage','base_package_usage_percentage',.125),'12.5%');
+  assert.equal(text('net_usage','total_usage',payload.total_usage),payload.total_usage);
+});
+test('school bills preserve actual zeros and omit unavailable fields without deriving totals',()=>{
+  const legacy={time:'2026-10',should_pay:0,over_usage:0.25,upload_usage:0,download_usage:512 * 1024 ** 2};
+  const school={time:'2026-11',total_usage_bytes:7.25 * 1024 ** 3};
+  const {rows}=present('net_orders',[legacy,{...school,over_usage:null,upload_usage:undefined,download_usage:'',ignored:'extra'}]);
+  assert.deepEqual(rows,[legacy,school]);
+  assert.equal(text('net_orders','total_usage_bytes',rows[1].total_usage_bytes),'7.25 G');
+  assert.equal(text('net_orders','download_usage',rows[0].download_usage),'512 M');
+  assert.equal(text('net_orders','upload_usage',rows[0].upload_usage),'0 M');
+  assert.equal(text('net_orders','over_usage',rows[0].over_usage),'256 M');
+  assert.equal(text('net_orders','over_usage',1),'1 G');
+  assert.equal(text('net_orders','total_usage_bytes',0),'0 M');
+  assert.equal(text('net_orders','total_usage_bytes',null),'—');
+  assert.equal(text('net_orders','total_usage_bytes',1),'小于 0.01 M');
+  assert.equal(text('net_orders','should_pay',rows[0].should_pay),'¥0.00');
+  assert.equal(text('net_orders','should_pay',rows[1].should_pay),'—');
 });
 test('fitness eyes, absent lab scores, and appointment status remain distinguishable',()=>{
   const item={rank:'等级',grade:'实测',score:0}, r={score:0,grade:'等级',eye:{eyesight_left:'4.9',eyesight_right:'5.0'}};
@@ -60,9 +134,10 @@ test('native error classifications are distinct and never expose upstream respon
 
 test('each life stage and cause has a readable diagnosis and an exact reportable code',()=>{
   const stages={
+    'hdjw-login':/建立教务系统会话/, 'hdjw-read':/读取教务系统数据/,
     'summary-login':/个人门户/,'summary-network':/已用流量/,'summary-mail':/未读邮件/,
     'card-record-login':/流水.*登录/, 'card-record-account':/流水.*本人/, 'card-record-page':/流水.*明细/,
-    'card-iportal-login':/余额来源/, 'card-iportal-balance':/校园卡余额/, 'net-sso':/统一认证票据/, 'net-validate':/流量平台/,
+    'card-iportal-login':/余额来源/, 'card-iportal-balance':/校园卡余额/, 'net-sso':/统一认证.*授权/, 'net-validate':/流量平台/,
     'portal-login':/登录.*门户/, 'card-balance':/校园卡余额/, 'card-history':/校园卡流水/, 'mail-count':/门户.*未读/,
     'dorm-login':/登录.*学工/, 'dorm-record':/宿舍登记/, 'dorm-power':/宿舍电量/, 'net-login':/登录.*校园网/,
     'net-usage':/本月.*用量/, 'net-orders':/账单/, 'net-month':/按月.*明细/, 'net-day':/按日.*明细/,
@@ -78,6 +153,30 @@ test('each life stage and cause has a readable diagnosis and an exact reportable
   }
   const code='life:mail-count:http-403';
   for(const err of [new Error(code),{message:code},{code,message:'Cookie=PRIVATE'}]) assert.deepEqual(problem(err),problem(code));
+});
+test('HDJW gateway guidance is scoped and distinguishes browser access from desktop reachability',()=>{
+  for (const stage of ['hdjw-login','hdjw-read']) {
+    const code=`life:${stage}:access-gateway`;
+    const issue=problem(new Error(code));
+    assert.equal(issue.diagnostic?.code,code);
+    assert.match(issue.title,/教务系统.*WebVPN.*验证/);
+    assert.match(issue.help,/校园网.*浏览器.*个人门户.*教务系统/);
+    assert.match(issue.help,/桌面客户端仍需能独立连接/);
+    assert.match(issue.help,/会话不会自动传给客户端/);
+    assert.equal(issue.kind,undefined);
+    assert.equal(problem(`${code}:private`).diagnostic,undefined);
+  }
+  assert.equal(problem('life:net-validate:access-gateway').diagnostic,undefined);
+});
+test('traffic authorization, session and paging errors have scoped diagnostics',()=>{
+  for(const [code,title] of [['life:net-sso:interactive','学校要求重新验证登录'],
+    ['life:net-lock:flow-expired','流量平台会话已失效'],['life:net-orders:pagination','无法确认账单已取全']]) {
+    assert.equal(problem(code).title,title);
+    assert.equal(problem(code).diagnostic.code,code);
+    assert.equal(problem(code+':private').diagnostic,undefined);
+  }
+  assert.equal(problem('life:net-month:pagination').diagnostic,undefined);
+  assert.equal(problem('life:mail-count:interactive').diagnostic,undefined);
 });
 test('untrusted messages cannot supply suffixes, spoof stages or smuggle a reportable code',()=>{
   const fallback=problem('unclassified');

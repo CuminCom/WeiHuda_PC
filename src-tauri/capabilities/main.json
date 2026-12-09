@@ -1,1 +1,10 @@
-{"identifier":"main-local","description":"Only the local application window may use its commands.","windows":["main"],"permissions":["core:default"]}
+{
+  "identifier": "main-local",
+  "description": "Only the local application window may use its commands.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default", "allow-auth-status", "allow-login", "allow-verify", "allow-logout",
+    "allow-resume-login", "allow-clear-session", "allow-enable-auto-relogin", "allow-disable-auto-relogin",
+    "allow-query", "allow-open-reference", "allow-save-diagnostics"
+  ]
+}

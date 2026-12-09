@@ -4,13 +4,14 @@ import {isRow, ResultFormatError} from './presentation.ts';
 export type Issue = {title:string;help:string;kind?:'empty'|'restricted';diagnostic?:{step:string;code:string}};
 const unknownIssue: Issue = {title:'查询未完成',help:'未收到可用的学校数据。请稍后重试，或在设置中检查登录状态。'};
 const lifeSteps: Record<string,string> = {
+  'hdjw-login':'建立教务系统会话', 'hdjw-read':'读取教务系统数据',
   'summary-login':'登录学校个人门户','summary-network':'从个人门户读取已用流量','summary-mail':'从个人门户读取未读邮件数量',
   'card-record-login':'校园卡流水：登录学校个人门户','card-record-account':'校园卡流水：读取本人校园卡账户','card-record-page':'校园卡流水：读取交易明细',
   'card-iportal-login':'登录备用余额来源（学校个人门户）','card-iportal-balance':'从学校个人门户查询校园卡余额',
-  'net-sso':'校园网登录：获取学校统一认证票据','net-validate':'校园网登录：等待流量平台确认票据',
+  'net-sso':'校园网登录：通过学校统一认证获取授权','net-validate':'校园网登录：建立流量平台会话',
   'portal-login':'登录学校门户', 'card-balance':'查询校园卡余额', 'card-history':'查询校园卡流水',
   'mail-count':'从学校门户读取未读邮件数', 'dorm-login':'登录学工系统', 'dorm-record':'读取宿舍登记信息',
-  'dorm-power':'查询宿舍电量','dorm-power-http':'单次 HTTP 电量查询', 'net-login':'登录校园网服务', 'net-usage':'查询本月网络用量',
+  'dorm-power':'查询宿舍电量','dorm-power-http':'通过 HTTP 查询宿舍电量', 'net-login':'登录校园网服务', 'net-usage':'查询本月网络用量',
   'net-orders':'查询校园网账单', 'net-month':'查询按月用量明细', 'net-day':'查询按日用量明细',
   'net-overdue':'查询校园网欠费', 'net-lock':'查询网络账户锁定状态',
 };
@@ -32,6 +33,23 @@ function lifeIssue(raw:string): Issue {
   const [prefix,stage,cause]=parts;
   if (parts.length!==3 || prefix!=='life' || !Object.hasOwn(lifeSteps,stage)) return unknownIssue;
   if(stage==='dorm-power-http' && cause==='too-large')return {title:'电量响应过大',help:'已停止读取明文响应，请使用学校官方入口。',diagnostic:{code:'life:dorm-power-http:too-large',step:lifeSteps[stage]}};
+  const netReadStages=['net-usage','net-orders','net-month','net-day','net-overdue','net-lock'];
+  const diagnostic={step:lifeSteps[stage],code:raw};
+  if ((stage==='hdjw-login' || stage==='hdjw-read') && cause==='access-gateway') {
+    return {title:'教务系统要求通过学校 WebVPN 验证',help:'请确认电脑已接入校园网，或在浏览器打开学校个人门户的「教务系统」，检查能否访问。浏览器能打开时，桌面客户端仍需能独立连接教务系统，浏览器的 WebVPN 会话不会自动传给客户端。',diagnostic};
+  }
+  if ((stage==='net-sso' || stage==='net-validate') && cause==='interactive') {
+    return {title:'学校要求重新验证登录',help:'请在设置中重新登录学校账号，然后回到校园网。若学校仍要求交互验证，可到学校个人门户查看。',diagnostic};
+  }
+  if (netReadStages.includes(stage) && cause==='flow-expired') {
+    return {title:'流量平台会话已失效',help:'请刷新此页，重新建立流量平台会话。',diagnostic};
+  }
+  if (netReadStages.includes(stage) && cause==='too-large') {
+    return {title:'流量平台响应超出读取上限',help:'请缩小查询范围或在学校流量平台查看。',diagnostic};
+  }
+  if (stage==='net-orders' && cause==='pagination') {
+    return {title:'无法确认账单已取全',help:'学校返回的账单页数或记录数不一致。请刷新或在学校流量平台核对。',diagnostic};
+  }
   if(stage==='dorm-power'){
     const transfer:Record<string,string>={request:'电量平台的请求未能完成，尚无可展示的结果。',body:'读取电量平台的响应正文时失败。',decode:'电量平台的响应未能成功解码。'};
     if(Object.hasOwn(transfer,cause)) return {title:transfer[cause],help:'本次没有读到电量。可从学校企业微信「工作台 → 岳麓生活清缴通 → 购电」查看剩余电量，不必付款。',diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
@@ -45,7 +63,7 @@ function lifeIssue(raw:string): Issue {
     else if (status.startsWith('4')) reason={title:`学校系统未接受查询请求（HTTP ${status}）`,help:'请核对查询条件，或在学校官方平台重试。'};
     else reason={title:`学校服务处理请求时出错（HTTP ${status}）`,help:'请稍后重试；若持续出现，可回报下方代码。'};
   }
-  if(stage==='net-validate' && cause==='connect') reason={title:'无法连接校园网流量平台',help:'学校统一认证已完成取票，但未能建立到流量平台的安全连接。本页明细仍需独立流量平台；如只需已用流量，请选择应用内的门户查询，无需重新登录。'};
+  if(stage==='net-validate' && cause==='connect') reason={title:'无法连接校园网流量平台',help:'学校已返回流量授权，客户端无法连接流量平台完成交接。请检查校园网连接，或先查看个人门户报告的已用流量。'};
   return {...reason,diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
 }
 
@@ -56,6 +74,7 @@ export function problem(error:unknown): Issue {
   if (life!==undefined) return lifeIssue(life);
   const msg = fields.join(' ').toLowerCase().replace(/[_-]/g,' ');
   if (/no record/.test(msg)) return {kind:'empty',title:'暂无记录',help:/宿舍/.test(msg)?'学工系统未登记宿舍，暂无可查询的宿舍电量。':'学校系统没有返回符合条件的记录。'};
+  if (/^consent required(?::|$)/.test(msg)) return {title:'HTTP 查询未启用',help:'请在设置中开启「允许通过 HTTP 查询」后重试。'};
   if (/service expired/.test(msg)) return {title:'本项服务会话已失效',help:'请单独重试此项查询；不需要退出其他学校服务。'};
   if (/auth expired|session expired|token expired|重新登录|会话.*(?:过期|失效)|登录.*(?:过期|失效)/.test(msg)) return {title:'会话已失效',help:'请前往设置重新登录，再回来查询。'};
   if (/not logged in|not authenticated|unauthenticated|login required|未登录|尚未登录|账号已切换/.test(msg)) return {title:'未登录学校账号',help:'请在设置中完成登录后重新查询。'};

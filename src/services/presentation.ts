@@ -1,8 +1,11 @@
 import {catalog, type Op} from './catalog.ts';
 
 export type Row = Record<string, unknown>;
-export type Result = {rows: Row[]; summary?: Row; summaryOnly?: boolean; balanceSource?: string; historySource?: string; empty?: string};
+export type Result = {rows: Row[]; summary?: Row; summaryOnly?: boolean; balanceSource?: string; historySource?: string; transport?: 'http' | 'https'; empty?: string};
 export const isRow = (v: unknown): v is Row => typeof v === 'object' && v !== null && !Array.isArray(v);
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
 export class ResultFormatError extends Error {}
 function bad(): never {throw new ResultFormatError('学校返回的数据格式与此版本不符。');}
 function object(v: unknown, ...keys: string[]): Row {
@@ -32,13 +35,18 @@ export function present(op: Op, raw: unknown): Result {
     const r = object(raw,'score','grade',...Object.keys(gymItems));
     return {summary:pick(r,['score','grade','report_status','report_desc','report_type']), rows:Object.entries(gymItems).map(([k,item])=>({item,...object(r[k], ...(k === 'eye' ? ['eyesight_left','eyesight_right'] : ['rank','grade','score']))}))};
   }
-  if (op === 'card_history' || op === 'net_day_detail' || op === 'net_month_detail') {
-    const isCard = op === 'card_history';
-    const keys = isCard ? ['total','count'] : ['total','download','upload'];
-    const r = object(raw, 'items', ...keys);
-    if(isCard && r.source!==undefined && r.source!=='iportal' && r.source!=='pt')return bad();
+  if (op === 'card_history') {
+    const r = object(raw, 'items', 'total', 'count');
+    if (r.source!==undefined && r.source!=='iportal' && r.source!=='pt') return bad();
     const historySource=r.source==='iportal'?'学校个人门户（iPortal）':r.source==='pt'?'校园门户（PT）':undefined;
-    return {summary:pick(r,keys),rows:list(r.items,...(isCard ? ['name','date_time','amount'] : ['app','total'])),...(isCard && historySource ? {historySource} : {})};
+    return {summary:pick(r,['total','count']), rows:list(r.items,'name','date_time','amount'), ...(historySource ? {historySource} : {})};
+  }
+  if (op === 'net_day_detail' || op === 'net_month_detail') {
+    const {total, download, upload, items} = object(raw, 'total', 'download', 'upload', 'items');
+    if (!isFiniteNumber(total) || !isFiniteNumber(download) || !isFiniteNumber(upload)) return bad();
+    // In the pinned monthly response, AllTotal / 1024 = AllDownload + AllUpload / 1024
+    // within the displayed download precision. Both detail endpoints use the same schema.
+    return {summary: {total: total / 1024, download, upload: upload / 1024}, rows: list(items, 'app', 'total')};
   }
   if (op === 'card_balance') {
     const r=object(raw,'balance','id','source');
@@ -58,7 +66,20 @@ export function present(op: Op, raw: unknown): Result {
   }
   if (op === 'net_usage') {
     const r = object(raw,...catalog[op].columns);
-    return {summary:pick(r,catalog[op].columns), rows:[r]};
+    const packageKeys = ['base_package','extend_package'].flatMap(prefix=>
+      ['amount','usage','usage_percentage','surplus'].map(field=>prefix+'_'+field));
+    return {summary:pick(r,[...catalog[op].columns,...packageKeys]),rows:[],summaryOnly:true};
+  }
+  if (op === 'net_orders') {
+    const rows = list(raw, 'time').map(row=>Object.fromEntries(catalog[op].columns
+      .filter(key=>Object.hasOwn(row,key) && row[key]!=null && row[key]!=='')
+      .map(key=>[key,row[key]])));
+    return {rows};
+  }
+  if (op === 'electricity' && isRow(raw)) {
+    const {value, transport} = raw;
+    if (typeof value !== 'string' || !value.trim() || (transport !== 'https' && transport !== 'http')) return bad();
+    return {summary: {value}, rows: [], summaryOnly: true, transport};
   }
   if (op === 'email_unread' && raw === null) return {rows:[],empty:'邮箱系统未提供未读数量，不能据此判定为 0 封。'};
   if (op === 'email_unread' || op === 'net_overdue' || op === 'electricity' || op === 'net_lock') {
@@ -75,7 +96,7 @@ const labels: Record<string,string> = {
 };
 const special: Partial<Record<Op, Record<string,string>>> = {
   grades:{score:'总成绩'},grade_detail:{name:'成绩组成',score:'分数'}, lab_schedule:{name:'实验项目'}, lab_courses:{name:'课程名称'},card_balance:{id:'校园卡账号'}, card_history:{total:'交易合计', id:'交易编号', name:'交易名称',date_time:'交易时间'},
-  net_orders:{time:'账期'},net_lock:{value:'账户状态'},net_overdue:{value:'欠费金额'},electricity:{value:'宿舍电量 / 余额'},email_unread:{value:'未读邮件数'},email_portal_unread:{value:'门户报告的未读数'},net_portal_usage:{total_usage:'门户报告的已用流量'},
+  net_orders:{time:'账期',total_usage_bytes:'账单总流量'},net_lock:{value:'账户状态'},net_overdue:{value:'欠费金额'},electricity:{value:'宿舍电量 / 余额'},email_unread:{value:'未读邮件数'},email_portal_unread:{value:'门户报告的未读数'},net_portal_usage:{total_usage:'门户报告的已用流量'},
 };
 export function label(op: Op, key: string): string {
   if (op === 'gym_grade' && key.endsWith('_detail')) return `${label(op, key.slice(0,-7))}说明`;
@@ -84,6 +105,15 @@ export function label(op: Op, key: string): string {
 const money = new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY'});
 const pct = new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:2});
 const fmt = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:5});
+const trafficNumber = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
+function formatTraffic(value: number, unitsPerG: number): string {
+  if (value === 0) return '0 M';
+  const gib = value / unitsPerG;
+  if (Math.abs(gib) >= 1) return `${trafficNumber.format(gib)} G`;
+  const mib = gib * 1024;
+  if (Math.abs(mib) < 0.01) return value > 0 ? '小于 0.01 M' : '大于 -0.01 M';
+  return `${trafficNumber.format(mib)} M`;
+}
 export function text(op: Op, k: string, v: unknown): string {
   if (v === null || v === undefined || v === '') return '—';
   if (Array.isArray(v)) return v.map(item=>text(op,k,item)).join('；') || '无分项';
@@ -98,12 +128,33 @@ export function text(op: Op, k: string, v: unknown): string {
     if ((op === 'card_history' && ['amount','total','now_balance'].includes(k)) || (op === 'card_balance' && k === 'balance') || op === 'net_overdue' || k === 'should_pay') return money.format(v);
     if (op === 'email_unread' || op === 'email_portal_unread') return `${v} 封`;
     if (k.includes('percentage')) return pct.format(v);
-    if (op === 'net_day_detail' || op === 'net_month_detail') return `${fmt.format(v)} KB`;
-    if ((op === 'net_orders' && k === 'over_usage') || (op === 'net_usage' && k.includes('package'))) return `${fmt.format(v)} GB`;
-    if (op === 'net_orders' && (k === 'upload_usage' || k === 'download_usage')) return `${fmt.format(v)} B`;
+    if ((op === 'net_day_detail' || op === 'net_month_detail') && ['total','download','upload'].includes(k)) {
+      return formatTraffic(v, 1024 ** 2); // Detail rows and normalized totals are in KB.
+    }
+    if (op === 'net_orders') {
+      if (['total_usage_bytes','upload_usage','download_usage'].includes(k)) return formatTraffic(v, 1024 ** 3);
+      if (k === 'over_usage') return formatTraffic(v, 1); // Over-quota traffic is already in G.
+    }
+    if (op === 'net_usage' && k.includes('package')) return `${fmt.format(v)} GB`;
   }
   return String(v).replace(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/, '$1 $2');
 }
+const trafficSortKeys = ['total', 'download', 'upload', 'percentage'] as const;
+export type TrafficSortKey = typeof trafficSortKeys[number];
+export type SortDirection = 'ascending' | 'descending';
+export function isTrafficSortKey(key: string): key is TrafficSortKey {
+  return trafficSortKeys.some(column => column === key);
+}
+export function sortTrafficRows(rows: Row[], key: TrafficSortKey, direction: SortDirection): Row[] {
+  const order = direction === 'ascending' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const left = a[key], right = b[key];
+    if (!isFiniteNumber(left)) return isFiniteNumber(right) ? 1 : 0;
+    if (!isFiniteNumber(right)) return -1;
+    return (left - right) * order;
+  });
+}
+
 export function filterRows(op: Op, rows: Row[], needle: string) {
   const terms = needle.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) return rows;

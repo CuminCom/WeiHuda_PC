@@ -69,18 +69,34 @@ test('native error envelopes: exact diagnostics only, no getters, stacks or nest
 });
 
 test('life codes enforce stage, cause, HTTP boundaries and the end of the wire string', async () => {
-  for (const value of ['life:mail-count:http-400', 'life:mail-count:http-599', 'life:dorm-power:decode', 'life:net-validate:connect']) {
+  for (const value of ['life:mail-count:http-400', 'life:mail-count:http-599', 'life:dorm-power:decode', 'life:net-validate:connect', 'life:net-sso:interactive',
+    'life:net-orders:pagination', 'life:net-month:flow-expired', 'life:net-lock:too-large']) {
     await fail('email_unread', new Error(value));
     const [, stage, cause] = value.split(':');
     assert.deepEqual(last(), ['失败', cause, stage]);
   }
   for (const value of ['life:mail-count:http-399', 'life:mail-count:http-600', 'life:mail-count:http-0403',
     'life:mail-count:http-403\n', 'life:mail-count:http-403:extra', 'life:mail-count:decode',
+    'life:mail-count:interactive', 'life:net-sso:pagination', 'life:net-day:too-large:fixture',
+    'life:mail-count:access-gateway', 'life:hdjw-login:access-gateway:private',
+    'life:hdjw-read:access-gateway?ticket=PRIVATE', 'life:hdjw-read:auth-expired',
     'life:constructor:format', 'life:mail-count:toString', 'life:mail-count:format:',
     'auth-expiredX: anything', 'unrelated: network', 'network\n: text', ' network',
     ...bait.flatMap(s => [`life:${s}:timeout`, `life:mail-count:${s}`, `life:mail-count:timeout${s}`, `${s}: auth-expired`])]) {
     await fail('email_unread', {message: value});
     assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  }
+  assertNoBait();
+});
+
+test('HDJW query failures retain only the allowlisted stage and cause', async () => {
+  for (const [op, stage, cause] of [
+    ['get_class_table', 'hdjw-login', 'access-gateway'],
+    ['get_exam_schedule', 'hdjw-read', 'access-gateway'],
+    ['get_class_table_extra', 'hdjw-read', 'format'],
+  ]) {
+    await fail(op, {code: `life:${stage}:${cause}`, message: bait[0]});
+    assert.deepEqual(last(), ['失败', cause, stage]);
   }
   assertNoBait();
 });

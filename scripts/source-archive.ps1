@@ -19,13 +19,13 @@ function AddVendorRust([string]$file){
  try{$bytes=[Text.Encoding]::UTF8.GetBytes($text);$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
 }
 try {
- $names='.gitignore','.gitattributes','LICENSE','AGENTS.md','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json'
+ $names='.gitignore','.gitattributes','LICENSE','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json','src-tauri/tauri.netflow-preview.conf.json'
  foreach($name in $names){AddSource "$root/$name"}
  foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs'){
   Get-ChildItem -LiteralPath "$root/$dir" -Recurse -File | Where-Object {$_.Extension -in '.md','.ts','.tsx','.js','.jsx','.mjs','.json','.rs','.css','.ps1','.patch','.ico','.svg','.png' -and $_.FullName -notmatch '[\\/](\.browser-tmp|test-results|node_modules)[\\/]'} | ForEach-Object {AddSource $_.FullName}
  }
  foreach($name in 'Cargo.toml','Cargo.lock','LICENSE','build.rs','README.md','macros/Cargo.toml','docs/hdjw/time.md','docs/hdjw/building.md'){AddSource "$up/$name"}
  Get-ChildItem "$up/src","$up/macros/src" -Recurse -File -Filter '*.rs' | Where-Object {$_.FullName -notmatch '[\\/]test_data[\\/]'} | ForEach-Object {AddVendorRust $_.FullName}
- $zip.CreateEntry("vendor/hnu_query/.desktop-source-$rev-life6")|Out-Null
+ $zip.CreateEntry("vendor/hnu_query/.desktop-source-$rev-life7")|Out-Null
 }finally{$zip.Dispose();$fs.Dispose()}
 Write-Host "Bundled source: $zipPath"

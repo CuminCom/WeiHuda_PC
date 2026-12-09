@@ -1,1 +1,8 @@
-fn main() { tauri_build::build() }
+fn main() {
+    let manifest = tauri_build::AppManifest::new().commands(&[
+        "auth_status", "login", "verify", "logout", "resume_login", "clear_session",
+        "enable_auto_relogin", "disable_auto_relogin", "query", "open_reference", "save_diagnostics",
+    ]);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
+        .expect("failed to build Tauri application manifest");
+}

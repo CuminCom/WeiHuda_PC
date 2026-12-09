@@ -1,7 +1,7 @@
 import type { LocalEvent } from '../planner/Planner';
 
-export type Prefs = {tomorrow: boolean; exams: boolean; labs: boolean};
-export const defaults: Prefs = {tomorrow: true, exams: true, labs: true};
+export const defaults = {tomorrow: true, exams: true, labs: true, allowHttpQueries: false};
+export type Prefs = typeof defaults;
 export type Profile = {prefs: Prefs; events: LocalEvent[]};
 const prefix = 'weihuda.desktop:profile:v1:';
 const key = (account: string) => {
@@ -20,8 +20,9 @@ export function readProfile(account: string): Profile {
   if (raw === null) return emptyProfile();
   const p = JSON.parse(raw);
   if (!p || !Array.isArray(p.events) || !p.events.every(isEvent) || !p.prefs ||
-    !Object.keys(defaults).every(k => typeof p.prefs[k] === 'boolean')) throw new Error('本机记录格式异常');
-  return {prefs: {tomorrow: p.prefs.tomorrow, exams: p.prefs.exams, labs: p.prefs.labs}, events: p.events};
+    !['tomorrow', 'exams', 'labs'].every(k => typeof p.prefs[k] === 'boolean')) throw new Error('本机记录格式异常');
+  const {tomorrow, exams, labs, allowHttpQueries} = p.prefs;
+  return {prefs: {tomorrow, exams, labs, allowHttpQueries: allowHttpQueries === true}, events: p.events};
 }
 export function writeProfile(account: string, value: Profile) { localStorage.setItem(key(account), JSON.stringify(value)); }
 export function clearProfile(account: string) { localStorage.removeItem(key(account)); }

@@ -1,11 +1,6 @@
-import {timeLabel} from '../queryMemory';
 import {useEffect, useId, useRef, useState, type ReactNode} from 'react';
 import {kindName, order, readCalendar, validateEvent, type Call, type Entry, type LocalEvent} from './model';
 import {useQuery, type Result} from './query';
-export function Status({name,q,waiting}: {name:string;q:Result<unknown>;waiting?:string}) {
-  const stamp=q.time ? ` · ${q.state==='ready'?'最近更新':'上次成功'} ${timeLabel(q.time)}（北京时间）` : '';
-  return <div className={'pl-status'+(q.state==='error'?' pl-error':'')} role="status">{q.state==='idle'?waiting||`等待${name}查询条件。`:q.state==='ready'?`${name}${stamp}`:q.state==='loading'?`正在读取${name}…${stamp}`:`${name}：${q.error}${stamp}`} {q.retry && (q.state==='ready'||q.state==='error') && <button type="button" className="pl-text" onClick={q.retry}>{q.state==='error'?'重试':'刷新'}{name}</button>}</div>;
-}
 export function Entries({items,marked,onSelect,empty,showDate=false,compact=false}: {items:Entry[];marked?:Set<string>;onSelect:(e:Entry)=>void;empty?:string;showDate?:boolean;compact?:boolean}) {
   return items.length ? <ul className={'pl-entries'+(compact?' pl-compact':'')}>{[...items].sort(order).map(e=><li key={e.id}>
     <button className={`pl-entry pl-${e.kind}`} type="button" onClick={()=>onSelect(e)}>
@@ -17,6 +12,67 @@ export function Entries({items,marked,onSelect,empty,showDate=false,compact=fals
 export function Panel({title,kicker,children,tools}: {title:string;kicker?:string;children:ReactNode;tools?:ReactNode}) {
   return <section className="pl-panel"><div className="pl-panel-head"><div>{kicker && <div className="pl-kicker">{kicker}</div>}<h2>{title}</h2></div>{tools}</div>{children}</section>;
 }
+export type QuerySource = {name: string; result: Result<unknown>; waiting?: string};
+
+function QueryTools({label, sources, meta, actions, refreshPrefix = ''}: {
+  label: string;
+  sources: QuerySource[];
+  meta?: string;
+  actions?: ReactNode;
+  refreshPrefix?: string;
+}) {
+  const controls = sources.filter(({result}) => result.state !== 'idle' && result.retry);
+  if (!meta && !actions && controls.length === 0) return null;
+
+  return <div className="pl-panel-tools">
+    {meta && <span className="pl-count">{meta}</span>}
+    {actions}
+    {controls.length > 0 && <div className="pl-refreshes" role="group" aria-label={label}>
+      {controls.map(({name, result}) => {
+        const busy = result.state === 'loading';
+        const action = (result.state === 'error' ? '重试' : '刷新') + refreshPrefix + name;
+        return <button key={name} type="button" className="pl-refresh" aria-label={action}
+          title={busy ? '正在' + action : action} aria-busy={busy || undefined} aria-disabled={busy || undefined}
+          onClick={busy ? undefined : result.retry}>
+          <span aria-hidden="true">↻</span>{name}
+        </button>;
+      })}
+    </div>}
+  </div>;
+}
+
+function QueryNotes({sources}: {sources: QuerySource[]}) {
+  const pending = sources.filter(({result}) => result.state === 'loading' && result.value === undefined);
+  const errors = sources.filter(({result}) => result.state === 'error');
+  const waiting = new Set(sources.flatMap(source => source.result.state === 'idle' && source.waiting ? [source.waiting] : []));
+  if (pending.length === 0 && errors.length === 0 && waiting.size === 0) return null;
+
+  return <div className="pl-query-notes" role="status">
+    {pending.length > 0 && <p>正在读取{pending.map(({name}) => name).join('、')}…</p>}
+    {errors.map(({name, result}) => <p key={name} className="pl-query-warning">
+      {name} · {result.error}{result.value !== undefined && ' 当前显示上次取得的结果。'}
+    </p>)}
+    {[...waiting].map(note => <p key={note}>{note}</p>)}
+  </div>;
+}
+
+export function SchedulePanel({title, kicker, meta, sources, actions, refreshPrefix, children}: {
+  title: string;
+  kicker: string;
+  meta?: string;
+  sources: QuerySource[];
+  actions?: ReactNode;
+  refreshPrefix?: string;
+  children: ReactNode;
+}) {
+  return <Panel title={title} kicker={kicker} tools={
+    <QueryTools label={`${title}刷新选项`} sources={sources} meta={meta} actions={actions} refreshPrefix={refreshPrefix}/>
+  }>
+    {children}
+    <QueryNotes sources={sources}/>
+  </Panel>;
+}
+
 function Popup({title,children,onClose}: {title:string;children:ReactNode;onClose:()=>void}) {
   const ref=useRef<HTMLDialogElement>(null), id=useId();
   useEffect(()=>{
@@ -52,7 +108,16 @@ export function EventForm({initial,existing,onClose,onSave,onRemove}: {initial:L
 }
 export function Sources({termText,call,xn}: {termText?:string;call:Call;xn?:number}) {
   const q=useQuery(call,'calendar_source',{xn},xn!==undefined,v=>readCalendar(v,xn!));
-  return <details className="pl-sources"><summary>校历、节次与数据来源</summary><p>{termText || '校历未核实，不能将教学周换算成具体日期。'}</p><p>日期与周次：湖南大学校园门户（iportal），仅用于返回的学期及起止日期；周日为每周第一天。调休及临时调课不作自动推算，请以学校通知为准。</p>
-    <Status q={q} name="官方校历来源" waiting="学年未确认，尚不能定位官方校历版本。"/>
-    {q.value && <p>官方周历：<a href={q.value.url} target="_blank" rel="noreferrer">{q.value.title}（{q.value.version}）</a> · {q.value.publisher}。{q.value.scope}<br/><small>{q.value.url}</small></p>}<p>课程和考试：本科教务系统；大物实验：大物实验平台；自定义安排：本机。节次时间依据随应用分发的 hnu_query 文档 docs/hdjw/time.md（版本 7892da98），不是实时作息公告。</p></details>;
+  const sources: QuerySource[] = [{name: '官方校历来源', result: q, waiting: '学年未确认，尚不能定位官方校历版本。'}];
+  return <details className="pl-sources">
+    <summary>校历、节次与数据来源</summary>
+    <div className="pl-panel-head">
+      <p>{termText || '校历未核实，不能将教学周换算成具体日期。'}</p>
+      <QueryTools label="官方校历刷新选项" sources={sources}/>
+    </div>
+    <p>日期与周次：湖南大学校园门户（iportal），仅用于返回的学期及起止日期；周日为每周第一天。调休及临时调课不作自动推算，请以学校通知为准。</p>
+    {q.value && <p>官方周历：<a href={q.value.url} target="_blank" rel="noreferrer">{q.value.title}（{q.value.version}）</a> · {q.value.publisher}。{q.value.scope}<br/><small>{q.value.url}</small></p>}
+    <p>课程和考试：本科教务系统；大物实验：大物实验平台；自定义安排：本机。节次时间依据随应用分发的 hnu_query 文档 docs/hdjw/time.md（版本 7892da98），不是实时作息公告。</p>
+    <QueryNotes sources={sources}/>
+  </details>;
 }

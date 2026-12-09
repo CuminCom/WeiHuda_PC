@@ -7,9 +7,10 @@ import {DiagnosticsPanel} from './ui/DiagnosticsPanel';
 import {diagnostics} from './ui/diagnostics';
 import {clearQueryMemory} from './queryMemory';
 import {saveReport} from './bridge';
-import {AuthDialog, Dialog} from './ui/Dialog';
+import {AuthDialog, AutoReloginDialog, Dialog} from './ui/Dialog';
 import {clearAllProfiles, clearProfile, emptyProfile, readProfile, writeProfile, type Prefs, type Profile} from './ui/profile';
 import {useSession, type Session} from './ui/useSession';
+import {useHttpQueries} from './services/httpQueries';
 
 type Page = 'today' | 'week' | 'academic' | 'life' | 'settings';
 const pages = {
@@ -17,7 +18,7 @@ const pages = {
   week: {title: '周课表', en: 'WEEKLY PLANNER', no: '02', lead: '按学期与周次查看课程，整理自己的安排。'},
   academic: {title: '学业中心', en: 'ACADEMIC DESK', no: '03', lead: '课程成绩、考试与实验，集中查询。'},
   life: {title: '校园生活', en: 'CAMPUS LIFE', no: '04', lead: '校园卡、电量与网络服务，一处查看。'},
-  settings: {title: '设置', en: 'PREFERENCES', no: '05', lead: '管理学校账号、首页偏好与本机记录。'},
+  settings: {title: '设置', en: 'PREFERENCES', no: '05', lead: '管理学校账号、查询偏好与本机记录。'},
 } as const;
 const workPages: Page[] = ['today', 'week', 'academic', 'life'];
 const shortcuts = [
@@ -57,20 +58,55 @@ function LockedPage({page, s}: {page: 'week'|'academic'|'life'; s: Session}) {
   const descriptions = {week:'登录后可按学期与周次查看七天课表，添加只在本机保存的日程。',academic:'登录后可查询成绩、排名、考试、实验与体测记录。',life:'登录后可查询校园卡余额与流水、电量、网络账单及未读邮件。'};
   return <section className="wh-locked"><div className={`wh-chip wh-chip-${x.tone}`}><Icon name={x.icon} size={28}/></div><span className="wh-micro">{x.en}</span><h2>登录后查看{page === 'week' ? '个人课表' : page === 'life' ? '生活服务' : '学业记录'}</h2><p>{descriptions[page]}</p><LoginButton s={s}/><div className="wh-locked-note"><Icon name="shield" size={15}/>仅在本机连接学校服务</div></section>;
 }
-const options: {key: keyof Prefs; title: string; caption: string}[] = [
+const options: {key: Exclude<keyof Prefs, 'allowHttpQueries'>; title: string; caption: string}[] = [
   {key:'tomorrow', title:'明日安排', caption:'在今日总览中预览次日的安排。'},
   {key:'exams', title:'近期考试', caption:'在首页单独显示考试摘要。'},
   {key:'labs', title:'大物实验', caption:'在首页单独显示实验安排。'},
 ];
-function Settings({s, profile, onPrefs, onClear, blocked}: {s: Session; profile: Profile; onPrefs: (p: Prefs) => void; onClear: () => void; blocked: boolean}) {
+function Settings({s, profile, onPrefs, http, onClear, blocked}: {
+  s: Session;
+  profile: Profile;
+  onPrefs: (p: Prefs) => void;
+  http: ReturnType<typeof useHttpQueries>;
+  onClear: () => void;
+  blocked: boolean;
+}) {
   const signed = s.auth.state === 'authenticated';
+  const enabled = s.auth.autoRelogin === true;
+  const [credentialOpen, setCredentialOpen] = useState(false);
+  function openCredential() {
+    s.clearAutoReloginError();
+    setCredentialOpen(true);
+  }
   return <div className="wh-settings">
-    <section className="wh-panel"><div className="wh-panel-title"><Icon name="person"/><h2>学校账号</h2></div><div className="wh-setting-row"><div><strong>{signed ? s.auth.account : '尚未登录'}</strong><p>{signed ? '退出会清除会话，保留此账号的本机日程和偏好。' : '连接校园网或学校 VPN 后，使用学校账号登录。'}</p></div>{signed ? <button className="wh-btn wh-outline" disabled={s.busy} onClick={() => void s.end()}>退出登录</button> : <LoginButton s={s}/>}</div></section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="person"/><h2>学校账号</h2></div><div className="wh-setting-row"><div><strong>{signed ? s.auth.account : '尚未登录'}</strong><p>{signed ? '退出会清除学校会话和自动登录密码。' : '连接校园网或学校 VPN 后，使用学校账号登录。'}</p></div>{signed ? <button className="wh-btn wh-outline" disabled={s.busy} onClick={() => void s.end()}>退出登录</button> : <LoginButton s={s}/>}</div></section>
+    <section className="wh-panel" aria-labelledby="auto-relogin-heading">
+      <div className="wh-panel-title"><Icon name="shield"/><h2 id="auto-relogin-heading">自动重新登录</h2><span className="wh-badge">{enabled ? '已开启' : '已关闭'}</span></div>
+      <div className="wh-setting-row">
+        <p>默认关闭。开启后，当前 Windows 用户的凭据管理器会保存学校密码。学校要求二次验证时，仍需手动输入验证码。</p>
+        <div className="wh-credential-actions">
+          {signed && <button type="button" className="wh-btn wh-outline" onClick={openCredential} disabled={s.busy || s.retryExit}>{enabled ? '更新自动登录密码' : '开启自动重新登录'}</button>}
+          {enabled && <button type="button" className="wh-btn wh-outline" disabled={s.busy || s.retryExit} onClick={() => void s.changeAutoRelogin()}>关闭并删除密码</button>}
+        </div>
+      </div>
+      {!credentialOpen && s.autoReloginError && <p className="wh-form-error" role="alert">{s.autoReloginError}</p>}
+      {credentialOpen && signed && <AutoReloginDialog updating={enabled} busy={s.busy} error={s.autoReloginError} onClose={() => {setCredentialOpen(false); s.clearAutoReloginError();}} onSave={async password => {if (await s.changeAutoRelogin(password)) setCredentialOpen(false);}}/>}
+    </section>
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="today"/><h2>首页偏好</h2><span className="wh-badge">{signed ? '仅当前账号' : '登录后可设置'}</span></div>{options.map(x => <label key={x.key} className="wh-setting-row wh-switch-row"><span><strong>{x.title}</strong><span className="wh-setting-note">{x.caption}</span></span><input aria-label={x.title} type="checkbox" role="switch" className="wh-switch" checked={profile.prefs[x.key]} disabled={!signed || blocked} onChange={e => onPrefs({...profile.prefs, [x.key]:e.target.checked})}/></label>)}</section>
-    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit} onClick={onClear}>清除本机记录</button></div></section>
+    <section className="wh-panel">
+      <div className="wh-panel-title"><Icon name="shield"/><h2>网络查询</h2><span className="wh-badge">{signed ? '仅当前账号' : '登录后可设置'}</span></div>
+      <label className="wh-setting-row wh-switch-row">
+        <span><strong>允许通过 HTTP 查询</strong><span className="wh-setting-note" id="http-query-description">开启后自动查询校园网明细和宿舍电量，当前账号重新登录后会沿用设置。宿舍电量优先使用 HTTPS。</span></span>
+        <input aria-label="允许通过 HTTP 查询" aria-describedby="http-query-description http-query-risk" type="checkbox" role="switch" className="wh-switch" checked={profile.prefs.allowHttpQueries} disabled={!signed || blocked || s.busy || http.pending} onChange={e => onPrefs({...profile.prefs, allowHttpQueries:e.target.checked})}/>
+      </label>
+      <div className="wh-setting-row"><p id="http-query-risk">HTTP 为明文连接。网络中的第三方可能看到校园网授权码、会话、查询数据和宿舍位置，也可能篡改结果。</p></div>
+      {http.pending && <div className="wh-setting-row" role="status">正在应用 HTTP 查询设置…</div>}
+      {http.failed && <div className="wh-setting-row" role="alert"><p>未能确认 HTTP 查询设置已生效。</p><button type="button" className="wh-btn wh-outline" onClick={http.retry}>重试应用设置</button></div>}
+    </section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div></section>
     <DiagnosticsPanel saveReport={saveReport}/>
     <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>
-    <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。成绩和账单不写入本机记录；密码与验证码不保存。</p></div>
+    <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。成绩和账单不写入本机记录。验证码不保存。</p></div>
   </div>;
 }
 class QueryBoundary extends Component<{children: ReactNode}, {failed: boolean}> {
@@ -91,6 +127,7 @@ function Workspace({page, s, navigate}: {page: Page; s: Session; navigate: (p: P
   const [blocked, setBlocked] = useState(initial.blocked);
   const [feedback, setFeedback] = useState(initial.blocked ? '本机记录无法读取。为避免覆盖，已暂停保存；可在设置中清除后重新开始。' : '');
   const [confirm, setConfirm] = useState(false);
+  const httpQueries = useHttpQueries(signed, profile.prefs.allowHttpQueries && !blocked, s.call);
   function update(patch: Partial<Profile>) {
     if (!s.active() || blocked) return;
     const next = {...latest.current, ...patch};
@@ -98,18 +135,19 @@ function Workspace({page, s, navigate}: {page: Page; s: Session; navigate: (p: P
     catch {setFeedback('本次更改未保存。请检查本机存储空间或访问权限后重试。');}
   }
   function clear() {
+    if (httpQueries.pending) return;
     diagnostics.clear();clearQueryMemory(s.call);
     setConfirm(false);
     if (signed && !s.active()) return;
     try {
       if (signed) clearProfile(owner); else clearAllProfiles();
       latest.current = emptyProfile(); setProfile(latest.current); setBlocked(false);
-      setFeedback(signed ? '此账号的本机日程已清除，首页偏好已恢复默认。' : '本机所有账号的日程与偏好已清除。');
+      setFeedback(signed ? '此账号的本机日程已清除，偏好已恢复默认。' : '本机所有账号的日程与偏好已清除。');
     } catch {setFeedback('未能完成清除，请检查本机存储权限并重试。');}
   }
   return <>{feedback && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{feedback}</span></div>}
-    {page === 'settings' ? <Settings s={s} profile={profile} blocked={blocked} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call}/>}</QueryBoundary>}
-    {confirm && <Dialog title={signed ? '清除当前账号的本机记录？' : '清除本机所有账号的记录？'} onClose={() => setConfirm(false)}><p className="wh-dialog-intro">{signed ? `账号 ${owner} 的自定义日程将被删除，首页偏好将恢复默认。其他账号不会受到影响。` : '这台电脑上所有账号的自定义日程和首页偏好将被移除。'}此操作不可撤销，不影响学校记录。</p><div className="wh-dialog-actions"><button className="wh-btn wh-outline" autoFocus onClick={() => setConfirm(false)}>取消</button><button className="wh-btn wh-danger" onClick={clear}>确认清除</button></div></Dialog>}
+    {page === 'settings' ? <Settings s={s} profile={profile} blocked={blocked} http={httpQueries} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call} http={httpQueries.queries} httpPending={profile.prefs.allowHttpQueries && httpQueries.pending} httpFailed={profile.prefs.allowHttpQueries && httpQueries.failed} openSettings={() => navigate('settings')}/>}</QueryBoundary>}
+    {confirm && <Dialog title={signed ? '清除当前账号的本机记录？' : '清除本机所有账号的记录？'} onClose={() => setConfirm(false)}><p className="wh-dialog-intro">{signed ? `账号 ${owner} 的自定义日程将被删除，偏好将恢复默认。其他账号不会受到影响。` : '这台电脑上所有账号的自定义日程和偏好将被移除。'}此操作不可撤销，不影响学校记录。</p><div className="wh-dialog-actions"><button className="wh-btn wh-outline" autoFocus onClick={() => setConfirm(false)}>取消</button><button className="wh-btn wh-danger" onClick={clear}>确认清除</button></div></Dialog>}
   </>;
 }
 export default function App() {

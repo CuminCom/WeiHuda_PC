@@ -9,16 +9,28 @@ const operations = words(`
   grades get_grade grade_detail exams rank credential_rank empty_classrooms
   gym_grade gym_appointments calendar_source fitness_standards
   lab_schedule lab_semesters lab_courses lab_grades lab_virtual_grades
-  card_balance card_history electricity electricity_http_once email_unread email_portal_unread
-  net_portal_usage net_usage net_orders net_month_detail net_day_detail net_overdue net_lock`);
-const codes = words('auth-expired not-logged-in service-expired network upstream-unavailable invalid-args restricted no-record unknown-op');
-const stages = words(`summary-login summary-network summary-mail card-record-login card-record-account
+  card_balance card_history electricity electricity_compatible email_unread email_portal_unread
+  net_http_status net_http_enable net_http_disable net_portal_usage net_usage net_orders net_month_detail net_day_detail net_overdue net_lock`);
+const codes = words('auth-expired not-logged-in service-expired network upstream-unavailable invalid-args restricted no-record unknown-op consent-required');
+const stages = words(`hdjw-login hdjw-read summary-login summary-network summary-mail card-record-login card-record-account
   card-record-page card-iportal-login card-iportal-balance portal-login card-balance card-history
   mail-count dorm-login dorm-record dorm-power dorm-power-http net-sso net-validate net-login net-usage net-orders
   net-month net-day net-overdue net-lock`);
 const causes = words('timeout connect network redirect html format protocol policy rejected');
 for (let n = 400; n <= 599; n++) causes.set(`http-${n}`, `http-${n}`);
 const dormCauses = words('request body decode');
+const netReadStages = words('net-usage net-orders net-month net-day net-overdue net-lock');
+function specificCause(stage: string, cause: string): string | undefined {
+  if ((stage==='hdjw-login' || stage==='hdjw-read') && cause==='access-gateway') return 'access-gateway';
+  if ((stage==='net-sso' || stage==='net-validate') && cause==='interactive') return 'interactive';
+  if (netReadStages.has(stage)) {
+    if (cause==='flow-expired') return 'flow-expired';
+    if (cause==='too-large') return 'too-large';
+  }
+  if (stage==='net-orders' && cause==='pagination') return 'pagination';
+  if (stage==='dorm-power-http' && cause==='too-large') return 'too-large';
+  if (stage==='dorm-power') return dormCauses.get(cause);
+}
 
 type Issue = Readonly<{code: string; stage: string}>;
 const unknown: Issue = {code: 'unknown', stage: '-'};
@@ -28,7 +40,7 @@ function wireIssue(value: unknown): Issue | undefined {
     const parts = value.split(':', 4);
     if (parts.length !== 3) return;
     const stage = stages.get(parts[1]);
-    const code = (stage==='dorm-power-http' && parts[2]==='too-large'?'too-large':undefined) ?? causes.get(parts[2]) ?? (stage === 'dorm-power' ? dormCauses.get(parts[2]) : undefined);
+    const code = stage ? causes.get(parts[2]) ?? specificCause(stage, parts[2]) : undefined;
     return stage && code ? {stage, code} : undefined;
   }
   // Native generic errors are either a code or `code: explanation`. Only
