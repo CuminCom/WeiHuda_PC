@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {catalog, groups, viewTitle, type Args, type Call, type Page, type Op, type View} from './catalog';
+import {catalog, groups, isGymQuery, viewTitle, type Args, type Call, type Page, type Op, type View} from './catalog';
 import type {Result, Row} from './presentation';
 import {queryProblem} from './errors';
 import manifest from '../../package.json' with {type:'json'};
@@ -24,8 +24,8 @@ export type ServicesProps = {
 type Step = {op:Op;args:Args;context:string};
 type Frame = Step & {snapshot?:Snapshot<Result>} & ({state:'busy'} | {state:'done'} | {state:'error';issue:ReturnType<typeof queryProblem>});
 function pageContext(op:Op){return op==='net_usage' || groups.life.some(g=>g.views.includes(op));}
-function ServiceQuery({root,call,loadTerm,show,http,openSettings}:{
-  root:Op;call:Call;loadTerm:LoadTerm;show:(v:View)=>void;http?:HttpQueries;openSettings?:()=>void;
+function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings}:{
+  root:Op;call:Call;paramsCall?:Call;loadTerm:LoadTerm;show:(v:View)=>void;http?:HttpQueries;openSettings?:()=>void;
 }) {
   const [frames,setFrames] = useState<Frame[]>([]), seq=useRef(0);
   const current=frames.at(-1), op=current?.op ?? root, meta=catalog[op];
@@ -34,12 +34,12 @@ function ServiceQuery({root,call,loadTerm,show,http,openSettings}:{
   const depth=frames.length;
   useEffect(()=>{if(depth>1) titleRef.current?.focus();},[depth]);
   function clear(){seq.current++;setFrames([]);}
-  async function run(step:Step, parents:Frame[], entering = false) {
+  async function run(step:Step, parents:Frame[], options?:{entering?:boolean;allowGymHttp?:boolean}) {
     const id=++seq.current,snapshot=previous<Result>(call,serviceKey(step.op,step.args));
     setFrames([...parents,{...step,state:'busy',snapshot}]);
     try {
-      const initial = entering ? http?.takeInitial(step.op, step.args) : undefined;
-      const fresh = await (initial ?? requestService(call, step.op, step.args));
+      const initial = options?.entering ? http?.takeInitial(step.op, step.args) : undefined;
+      const fresh = await (initial ?? requestService(call, step.op, step.args, options));
       if(id!==seq.current)return;
       setFrames([...parents,{...step,state:'done',snapshot:fresh}]);
     } catch(e) {if(id===seq.current)setFrames([...parents,{...step,state:'error',snapshot,issue:queryProblem(step.op,step.args.source,e)}]);}
@@ -56,7 +56,7 @@ function ServiceQuery({root,call,loadTerm,show,http,openSettings}:{
     {depth>1 && <nav className="sv-trail" aria-label="查询路径">{frames.slice(0,-1).map((f,i)=><span key={i}><button type="button" className="sv-link" onClick={()=>back(i)}>{catalog[f.op].title}</button> › </span>)}<span>{meta.title}</span></nav>}
     <div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2 ref={titleRef} tabIndex={-1}>{meta.title}</h2><p>{current?.context && <strong>{current.context} · </strong>}{meta.description}</p></div>
     {op.startsWith('lab_') && <div className="sv-lab-note"><strong>实验平台使用独立认证</strong><p>本版不接收实验平台口令。若查询受限，请在学校物理实验平台人工查看，或咨询<a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>。</p><details><summary>显示学校入口地址</summary>https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm</details></div>}
-    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} last={storedParams(call,root)} hasResult={!!current?.snapshot} onEnter={args=>void run({op:root,args,context:''},[],true)} onChange={clear} onQuery={args=>{rememberParams(call,root,args);void run({op:root,args,context:''},[]);}}/></div>
+    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} last={storedParams(paramsCall,root)} hasResult={!!current?.snapshot} onEnter={args=>void run({op:root,args,context:''},[],{entering:true})} onChange={clear} onQuery={args=>{rememberParams(paramsCall,root,args);void run({op:root,args,context:''},[]);}}/></div>
     {current?.state==='busy' && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong><p>正在等待学校系统返回结果。</p></div>}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
       {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}
@@ -65,6 +65,7 @@ function ServiceQuery({root,call,loadTerm,show,http,openSettings}:{
       {op==='electricity' && <p>可对照<a href="https://hqfw.hnu.edu.cn/info/1010/1129.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校后勤用电指南</a>中的官方入口，无需购电。</p>}
       {op.startsWith('net_') && op!=='net_portal_usage' && op!=='net_usage' && <p>独立流量平台不可用时，仍可在微湖大内查询门户提供的总量。<button type="button" className="sv-link" onClick={()=>show('net_portal_usage')}>查看门户已用流量</button></p>}
       {current.issue.diagnostic && <p>可回报代码：<code>{current.issue.diagnostic.code}</code></p>}
+      {current.issue.kind==='gym-http-required' && !http && <button type="button" className="sv-btn sv-primary" onClick={()=>void run({op,args:current.args,context:current.context},[],{allowGymHttp:true})}>{op==='gym_appointments'?'通过 HTTP 查询本次预约记录':'通过 HTTP 查询本次成绩'}</button>}
       {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
     {op==='electricity' && !http && current?.state==='error' && current.issue.diagnostic?.code.startsWith('life:dorm-power:') && <p className="sv-inline">可在设置中开启「允许通过 HTTP 查询」，由程序自动尝试宿舍电量的 HTTP 接口。{openSettings && <button type="button" className="sv-link" onClick={openSettings}>前往设置</button>}</p>}
     {current?.snapshot && <><p className="sv-inline">{current.state==='done'?'最近更新':current.state==='error'?'刷新失败，保留上次成功结果':'刷新中，显示上次成功结果'} · {timeLabel(current.snapshot.time)}（北京时间）</p><Results key={`${op}:${current.snapshot.time}`} op={op} data={current.snapshot.value} actionFor={actionFor}/></>}
@@ -88,6 +89,10 @@ function ServicePage({page,call,http,httpPending,httpFailed,openSettings}:Servic
     </div> : view==='standards' ? <Standards/> : view==='electricity' ? (
       httpPending ? <div className="sv-panel" role="status">正在应用宿舍电量查询设置…</div> :
       <ServiceQuery key={http?'electricity-compatible':'electricity'} root={view} call={http?.call ?? call} loadTerm={loadTerm} show={setView} http={http} openSettings={openSettings}/>
+    ) : isGymQuery(view) ? (
+      httpPending || httpFailed ? <article className="sv-panel"><div className="sv-intro"><span className="sv-overline">{catalog[view].source}</span><h2>{catalog[view].title}</h2></div>
+        <div className="sv-state" role={httpFailed?'alert':'status'}>{httpFailed?'未能应用 HTTP 查询设置，请在设置中重试。':'正在应用 HTTP 查询设置…'}{httpFailed && openSettings && <button type="button" className="sv-btn" onClick={openSettings}>前往设置</button>}</div></article> :
+      <ServiceQuery key={http?`${view}_compatible`:view} root={view} call={http?.call ?? call} paramsCall={call} loadTerm={loadTerm} show={setView} http={http} openSettings={openSettings}/>
     ) : <ServiceQuery key={view} root={view} call={call} loadTerm={loadTerm} show={setView}/>}
   </section>;
 }

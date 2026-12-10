@@ -96,10 +96,10 @@ function Settings({s, profile, onPrefs, http, onClear, blocked}: {
     <section className="wh-panel">
       <div className="wh-panel-title"><Icon name="shield"/><h2>网络查询</h2><span className="wh-badge">{signed ? '仅当前账号' : '登录后可设置'}</span></div>
       <label className="wh-setting-row wh-switch-row">
-        <span><strong>允许通过 HTTP 查询</strong><span className="wh-setting-note" id="http-query-description">开启后自动查询校园网明细和宿舍电量，当前账号重新登录后会沿用设置。宿舍电量优先使用 HTTPS。</span></span>
+        <span><strong>允许通过 HTTP 查询</strong><span className="wh-setting-note" id="http-query-description">开启后自动查询校园网明细和宿舍电量，进入体测成绩或预约记录页面时，由程序兼容 HTTP。当前账号重新登录后会沿用设置。宿舍电量、体测成绩和预约记录优先使用 HTTPS。</span></span>
         <input aria-label="允许通过 HTTP 查询" aria-describedby="http-query-description http-query-risk" type="checkbox" role="switch" className="wh-switch" checked={profile.prefs.allowHttpQueries} disabled={!signed || blocked || s.busy || http.pending} onChange={e => onPrefs({...profile.prefs, allowHttpQueries:e.target.checked})}/>
       </label>
-      <div className="wh-setting-row"><p id="http-query-risk">HTTP 为明文连接。网络中的第三方可能看到校园网授权码、会话、查询数据和宿舍位置，也可能篡改结果。</p></div>
+      <div className="wh-setting-row"><p id="http-query-risk">HTTP 为明文连接。网络中的第三方可能看到校园网及体测授权票据、会话、学号、体测成绩、预约记录、其他查询数据和宿舍位置，也可能篡改结果。</p></div>
       {http.pending && <div className="wh-setting-row" role="status">正在应用 HTTP 查询设置…</div>}
       {http.failed && <div className="wh-setting-row" role="alert"><p>未能确认 HTTP 查询设置已生效。</p><button type="button" className="wh-btn wh-outline" onClick={http.retry}>重试应用设置</button></div>}
     </section>

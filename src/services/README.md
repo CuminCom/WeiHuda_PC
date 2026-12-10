@@ -15,12 +15,14 @@
 | `empty_classrooms` | `{xn,xq,building_id,week,day,time}` | `building_id` 来自锁定楼栋表；1=周一，`time` 是 1–5 的大节次，非小节次 |
 | `lab_schedule` / `lab_semesters` / `lab_virtual_grades` | `{}` | 本版独立认证受限；分别预留安排、学期、虚拟实验结果视图 |
 | `lab_courses` / `lab_grades` | `{semester_id}` / `{semester_id,course_id}` | 标识只从上一步结果取；本版同样受限，不索取口令 |
-| `gym_grade` / `gym_appointments` | `{xn}` / `{}` | 体测报告含视力与分项；预约只读，无提交/取消 |
+| `gym_grade` / `gym_appointments` | `{xn,allow_http?}` / `{allow_http?}` | 体测报告含视力与分项。预约记录返回学校「我的预约」列表 `{transport,items}` |
+| `gym_grade_compatible` / `gym_appointments_compatible` | `{xn}` / `{}` | 使用设置中的 HTTP 许可，优先通过 HTTPS 读取相同报告或列表 |
 | `card_balance` / `card_history` | `{}` / `{year,month,history_type,source?}` | 金额单位元，消费/充值为 `Consumption/Recharge`；流水合计与明细分开 |
 | `electricity` / `electricity_compatible` | `{}` | 本人宿舍电量。前者走 HTTPS 并返回带单位的字符串。后者依照统一许可优先 HTTPS，失败时尝试 HTTP，返回 `{value, transport}`。 |
 | `net_usage` / `net_orders` | `{}` / `{year}` | 本月套餐 / 所选年份的账单。账单总量和上下行原始单位为 B，超额流量原始单位为 G，界面按 1024 进位换算。 |
 | `net_month_detail` / `net_day_detail` | `{year,month}` / `{year,month,day}` | 汇总原始合计/上传为 B，下载与按应用明细为 KB；前端先将汇总 B 转为 KB，再统一格式化。 |
-| `net_overdue` / `net_lock` / `email_unread` | `{}` | 欠费金额 / 锁定枚举 / 未读数；`null` 邮件数不能解释为 0 |
+| `net_overdue` / `net_lock` | `{}` | 欠费金额 / 锁定枚举 |
+| `email_portal_unread` | `{}` | 学校个人门户报告的未读数量，`null` 表示门户未提供数量 |
 
 体测标准页为带教育部原文和指标来源的静态公开资料，限 2014 年修订版大学组；不推定为学校当年政策，也不需要发送个人信息。实验受限、宿舍无登记、服务会话失效、校网不可达与学校无记录均分别呈现。学校实账和实机 CAS 不在这些测试的覆盖范围。
 
@@ -50,3 +52,7 @@ node src/services/services.browser.mjs
 - 按月和按日传入有效日期。账单默认查北京时间的当前自然年，可选择往年。逐页核对所选年份、页数和记录总数，再展示该年份的账单。结果按原始字段区分真实零值、未返回金额和未知锁定状态。
 - `node --test src/services/campus-network.test.mjs` 和 `npm.cmd run test:e2e` 验证默认关闭、开启后七项预读、页面消费、切换关闭、迟到响应丢弃、账户隔离及视口布局。Rust 单测覆盖许可撤销、请求取消和宿舍 HTTPS 优先逻辑，使用合成响应。真实数据仍需用户现场核对。
 - 免安装预览用 `npm.cmd run tauri -- build --no-bundle --config src-tauri/tauri.netflow-preview.conf.json` 构建，复用预览版应用数据目录。
+
+### 体测得分构成
+
+大学组七项指标权重与体测标准页共用定义。色段长度按学校返回的单项基础分乘权重计算，学校返回的附加分单独计入对应项目。悬停色段或聚焦图例可查权重及加权得分；缺失值保留未知状态。学校报告的总分保持原值。

@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react';
 import {campusClock} from '../planner/model';
 import {clearQueryMemory, type Snapshot} from '../queryMemory';
-import type {Args, Call, Op} from './catalog';
+import {isGymQuery, type Args, type Call, type Op} from './catalog';
 import type {Result} from './presentation';
 import {requestService, serviceKey} from './serviceRequest';
 
@@ -17,7 +17,8 @@ function startHttpQueries(call: Call) {
   };
   const scopedCall: Call = async (op, args) => {
     check();
-    const result = await call(op === 'electricity' ? 'electricity_compatible' : op, args);
+    const compatibleOp = op === 'electricity' ? 'electricity_compatible' : isGymQuery(op) ? `${op}_compatible` : op;
+    const result = await call(compatibleOp, args);
     check();
     return result;
   };
@@ -54,7 +55,7 @@ function startHttpQueries(call: Call) {
   };
 }
 
-type Permission = {enabled: boolean; attempt: number; queries?: HttpQueries; failed?: true};
+type Permission = {call: Call; enabled: boolean; attempt: number; queries?: HttpQueries; failed?: true};
 
 export function useHttpQueries(signed: boolean, enabled: boolean, call: Call) {
   const [permission, setPermission] = useState<Permission>();
@@ -71,15 +72,15 @@ export function useHttpQueries(signed: boolean, enabled: boolean, call: Call) {
         if (!live) return;
         if (result !== enabled) throw new Error('HTTP 查询设置未生效。');
         if (enabled) queries = startHttpQueries(call);
-        setPermission({enabled, attempt, queries});
+        setPermission({call, enabled, attempt, queries});
       } catch {
-        if (live) setPermission({enabled, attempt, failed: true});
+        if (live) setPermission({call, enabled, attempt, failed: true});
       }
     });
     return () => {live = false; queries?.close();};
   }, [signed, enabled, call, attempt]);
 
-  const current = permission?.enabled === enabled && permission.attempt === attempt ? permission : undefined;
+  const current = permission?.call === call && permission.enabled === enabled && permission.attempt === attempt ? permission : undefined;
   return {
     queries: signed && enabled ? current?.queries : undefined,
     pending: signed && !current,

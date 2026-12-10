@@ -1,0 +1,48 @@
+diff --git a/src/gym/login.rs b/src/gym/login.rs
+--- a/src/gym/login.rs
++++ b/src/gym/login.rs
+@@ -19,6 +19,14 @@ pub struct GymToken {
+ }
+ 
+ impl GymToken {
++    /// Obtain the ticket for the registered fitness application over CAS.
++    /// This makes no request to the fitness platform and drops the CAS cookies.
++    pub async fn request_cas_service_ticket(
++        cas_token: &CasToken,
++    ) -> Result<String, crate::Error<cas::error::TokenExpired>> {
++        cas_token.get_sticket(GYM_URL_FROM_CAS).await.map(|(ticket, _)| ticket)
++    }
++
+     /// 通过统一身份认证系统登录来获得
+     ///
+     /// # Arguments
+@@ -39,7 +47,7 @@ impl GymToken {
+     pub async fn acquire_by_cas_login(
+         cas_token: &CasToken,
+     ) -> Result<Self, crate::Error<cas::error::TokenExpired>> {
+-        let (s_ticket, _) = cas_token.get_sticket(GYM_URL_FROM_CAS).await?;
++        let s_ticket = Self::request_cas_service_ticket(cas_token).await?;
+         // 发送请求
+         let _res = client
+             .get("http://gymos.hnu.edu.cn/bdlp_api_fitness_test_student_h5/view/login/loginPage.html")
+diff --git a/src/netflow/sticket.rs b/src/netflow/sticket.rs
+--- a/src/netflow/sticket.rs
++++ b/src/netflow/sticket.rs
+@@ -43,6 +43,8 @@ pub(crate) fn is_redirect(status: StatusCode) -> bool {
+ // A maintenance page also returns 200. Only identify the CAS login page by
+ // its known URL and fields (see CasToken::acquire_by_login and cas/test_data).
+ pub(crate) fn requires_login(url: &Url, body: &str) -> bool {
+-    if url.path() != "/cas/login" {
++    // CAS may put the session identifier in the login path before cookies exist.
++    let path = url.path();
++    if path != "/cas/login" && !path.starts_with("/cas/login;jsessionid=") {
+         return false;
+     }
+@@ -94,6 +96,7 @@ mod tests {
+         let login = Url::parse("https://cas.hnu.edu.cn/cas/login?service=synthetic")?;
+         let fields = "<form><input name=username><input name=execution><input name=_eventId></form>";
+         assert!(requires_login(&login, fields));
++        assert!(requires_login(&login.join("/cas/login;jsessionid=fixture")?, fields));
+         assert!(!requires_login(&login, "<html>maintenance</html>"));
+         assert!(!requires_login(&login, "<form><input name=username></form>"));
+         assert!(!requires_login(&login.join("/application/sso.zf")?, fields));

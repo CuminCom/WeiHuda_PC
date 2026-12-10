@@ -31,7 +31,15 @@
 .sv-error,.sv-warn {color:#76371d}.sv-error {background:#fff8f1;border-color:#e7c7ae}.sv-warn {margin:0;font-size:.9rem}
 .sv-results {margin-top:18px;padding-top:16px;border-top:1px solid var(--sv-line);min-width:0}
 .sv-result-head {margin-bottom:10px}.sv-result-head h3 {font-size:1.05rem;margin:0}.sv-filter {margin-left:auto;font-size:.85rem;display:flex;align-items:center;gap:7px}.sv-filter input {width:11em}
-.sv-tablewrap {overflow-x:auto;max-width:100%;margin-top:10px;border:1px solid var(--sv-line);border-radius:8px}
+.sv-tablewrap {
+  /* Keep the absolutely positioned, visually hidden caption inside this scroll container. */
+  position: relative;
+  overflow-x: auto;
+  max-width: 100%;
+  margin-top: 10px;
+  border: 1px solid var(--sv-line);
+  border-radius: 8px;
+}
 .sv-tablewrap table {width:100%;border-collapse:collapse;font-size:.88rem;line-height:1.5;text-align:left;font-variant-numeric:tabular-nums}
 .sv-tablewrap th {font-size:.79rem;white-space:nowrap;background:#f2f5ef;color:#43594a}.sv-tablewrap td,.sv-tablewrap th {padding:9px 11px;border-bottom:1px solid #e4e9e1;vertical-align:top}
 .sv-sort {display:inline-flex;align-items:center;gap:5px;padding:2px 3px;border:0;border-radius:3px;background:transparent;color:inherit;font:inherit;cursor:pointer}
@@ -51,3 +59,19 @@
 @media (max-width:950px) {.sv-groups {grid-template-columns:repeat(2,minmax(0,1fr))}.sv-groups button{padding:9px 12px}.sv-tablewrap th,.sv-tablewrap td{padding:7px}.sv-field select {max-width:14em}}
 @media (max-width:540px) {.sv-fields {align-items:stretch}.sv-groups{gap:4px}.sv-filter{margin-left:0}.sv-field {max-width:100%}.sv-metrics{grid-template-columns:1fr 1fr}.sv-facts>div{grid-template-columns:1fr}}
 .sv-lab-note {margin:0 0 16px;padding:12px 14px;border-left:3px solid #91a988;background:#f5f7f2;font-size:.85rem}.sv-lab-note p {margin:4px 0}.sv-lab-note a,.sv-lab-note details {color:var(--sv-green)}
+
+/* Weighted fitness report. Legend buttons also cover zero and missing scores. */
+.sv-fit-chart {margin:16px 0 18px;padding:15px 17px 13px;border:1px solid #dce4d9;border-radius:10px;background:#fbfcfa;min-width:0;color:var(--sv-ink)}
+.sv-fit-heading {display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;margin-bottom:11px}
+.sv-fit-heading h4 {font-size:.98rem;margin:0}.sv-fit-heading span {font-size:.85rem;color:var(--sv-muted);font-variant-numeric:tabular-nums}.sv-fit-heading strong {color:var(--sv-green);font-size:1.05rem}
+.sv-fit-bar-wrap {position:relative;min-width:0}
+.sv-fit-bar {display:flex;align-items:stretch;height:24px;overflow:hidden;border-radius:999px;background:#e1e8df}
+.sv-fit-segment {min-width:0;height:100%;flex-shrink:0;border:0;padding:0;cursor:help}
+.sv-fit-segment:last-child {border-top-right-radius:999px;border-bottom-right-radius:999px}
+.sv-fit-segment:hover,.sv-fit-segment:focus-visible {filter:brightness(1.08);box-shadow:inset 0 0 0 2px #fff;outline:0}
+.sv-fit-legend {display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:11px}
+.sv-fit-label {display:inline-flex;align-items:center;gap:6px;max-width:100%;border:0;border-radius:5px;padding:3px 1px;color:var(--sv-ink);background:transparent;text-align:left;font-size:.8rem;line-height:1.4}
+.sv-root .sv-fit-label {font-size:.8rem}.sv-fit-label:hover {color:var(--sv-green);text-decoration:underline;text-underline-offset:3px}.sv-fit-label i,.sv-fit-tooltip i{width:10px;height:10px;border-radius:3px;flex:none}.sv-fit-label small {color:var(--sv-muted);white-space:nowrap}
+.sv-fit-tooltip {display:flex;align-items:center;flex-wrap:wrap;gap:2px 14px;min-height:30px;margin-bottom:7px;padding:4px 8px;border-radius:6px;background:#edf3eb;color:var(--sv-ink);font-size:.82rem}
+.sv-fit-tooltip strong {display:flex;align-items:center;gap:7px}.sv-fit-tooltip span {display:inline-flex;align-items:baseline;gap:6px;line-height:1.55;color:var(--sv-muted)}.sv-fit-tooltip b {font-variant-numeric:tabular-nums;color:var(--sv-ink);font-weight:650}
+.sv-fit-note {margin:10px 0 0;font-size:.77rem;color:var(--sv-muted);overflow-wrap:anywhere}

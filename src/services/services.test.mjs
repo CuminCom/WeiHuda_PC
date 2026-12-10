@@ -21,7 +21,7 @@ test('building selector matches pinned vendor IDs (never send the display name)'
   assert.deepEqual(buildings,entries);assert.equal(new Set(buildings.map(b=>b[0])).size,entries.length);
 });
 test('zero, no mail count, unknown status, electricity with upstream units',()=>{
-  for(const [op,v,out] of [['email_unread',0,'0 封'],['electricity','0.00元','0.00元'],['electricity','5度','5度'],['net_lock','Unknown','状态未知'],['net_overdue',0,'¥0.00']]) {
+  for(const [op,v,out] of [['email_portal_unread',0,'0 封'],['electricity','0.00元','0.00元'],['electricity','5度','5度'],['net_lock','Unknown','状态未知'],['net_overdue',0,'¥0.00']]) {
     assert.equal(present(op,v).summaryOnly,true);assert.equal(text(op,'value',v),out);
   }
   for (const transport of ['http','https']) {
@@ -32,7 +32,7 @@ test('zero, no mail count, unknown status, electricity with upstream units',()=>
   for (const raw of [{value:'5度'},{value:'',transport:'http'},{value:'5度',transport:'unknown'}]) {
     assert.throws(()=>present('electricity',raw),ResultFormatError);
   }
-  assert.match(present('email_unread',null).empty,/未提供/);assert.throws(()=>present('email_unread',-1),ResultFormatError);
+  assert.match(present('email_portal_unread',null).empty,/未向当前账号提供/);assert.throws(()=>present('email_portal_unread',-1),ResultFormatError);
 });
 test('empty card statement keeps totals; unsupported shape and failed result never become empty lists',()=>{
   assert.deepEqual(present('card_history',{total:0,count:0,items:[]}),{rows:[],summary:{total:0,count:0}});
@@ -120,6 +120,15 @@ test('fitness eyes, absent lab scores, and appointment status remain distinguish
   const item={rank:'等级',grade:'实测',score:0}, r={score:0,grade:'等级',eye:{eyesight_left:'4.9',eyesight_right:'5.0'}};
   for(const k of ['short_run','bmi','jump','pull_and_sit','run','sit_and_reach','vc'])r[k]=item;
   const gym=present('gym_grade',r);assert.equal(gym.summary.score,0);assert.equal(gym.rows.length,8);assert.equal(gym.rows.at(-1).eyesight_left,'4.9');
+  const missingItem={rank:null,grade:null,score:null};
+  const incomplete=present('gym_grade',{...r,score:null,grade:null,eye:null,short_run:missingItem,transport:'http'});
+  assert.deepEqual(incomplete.summary,{score:null,grade:null});
+  assert.equal(incomplete.transport,'http');
+  assert.equal(incomplete.gymEyeUnavailable,true);
+  assert.equal(incomplete.rows.length,7);
+  assert.deepEqual(incomplete.rows[0],{item:'50 米跑',...missingItem});
+  assert.equal(text('gym_grade','score',incomplete.rows[0].score),'—');
+  assert.equal(text('gym_grade','score',incomplete.rows[1].score),'0');
   assert.equal(text('lab_grades','score',null),'—'); assert.equal(text('gym_appointments','status',0),'未预约');assert.equal(text('gym_appointments','status',99),'其他（99）');
 });
 test('filter considers hidden detailed fields and translated text, without mutating results',()=>{
@@ -132,13 +141,31 @@ test('native error classifications are distinct and never expose upstream respon
   assert.doesNotMatch(JSON.stringify(problem({message:'unexpected private detail'})),/private detail/);
 });
 
+test('fitness appointments preserve transport, school labels and optional read-only details',()=>{
+  const op='gym_appointments';
+  const item={name:'离线预约记录',date:null,show_date:'模拟日期',time:null,test_type:'学校返回的项目文字',status:0};
+  assert.deepEqual(present(op,{transport:'http',items:[{...item,internal_id:'not-a-detail'}]}),{transport:'http',rows:[{...item,date:item.show_date}]});
+  assert.deepEqual(present(op,{transport:'https',items:[]}),{transport:'https',rows:[]});
+  assert.deepEqual(present(op,[{name:item.name}]),{rows:[{name:item.name}]});
+  assert.equal(present(op,{transport:'https',items:[{...item,desc:'合成说明'}]}).rows[0].desc,'合成说明');
+  assert.equal(text(op,'test_type',item.test_type),item.test_type);
+  assert.equal(text(op,'test_type','4'),'4');
+  assert.equal(text(op,'test_type',4),'坐位体前屈');
+  assert.equal(text(op,'status',99),'其他（99）');
+  assert.equal(text(op,'status',null),'—');
+  for (const invalid of [{transport:'ftp',items:[]},{transport:'http',items:[{name:item.name}]},
+    {transport:'https',items:[{...item,status:'1'}]},{transport:'https',items:[{...item,desc:42}]}]) {
+    assert.throws(()=>present(op,invalid),/数据格式/);
+  }
+});
 test('each life stage and cause has a readable diagnosis and an exact reportable code',()=>{
   const stages={
+    'gym-sso':/统一认证.*授权/, 'gym-login':/建立体测平台会话/, 'gym-score':/读取体测成绩/, 'gym-appointments':/读取体测预约记录/,
     'hdjw-login':/建立教务系统会话/, 'hdjw-read':/读取教务系统数据/,
     'summary-login':/个人门户/,'summary-network':/已用流量/,'summary-mail':/未读邮件/,
     'card-record-login':/流水.*登录/, 'card-record-account':/流水.*本人/, 'card-record-page':/流水.*明细/,
     'card-iportal-login':/余额来源/, 'card-iportal-balance':/校园卡余额/, 'net-sso':/统一认证.*授权/, 'net-validate':/流量平台/,
-    'portal-login':/登录.*门户/, 'card-balance':/校园卡余额/, 'card-history':/校园卡流水/, 'mail-count':/门户.*未读/,
+    'portal-login':/登录.*门户/, 'card-balance':/校园卡余额/, 'card-history':/校园卡流水/,
     'dorm-login':/登录.*学工/, 'dorm-record':/宿舍登记/, 'dorm-power':/宿舍电量/, 'net-login':/登录.*校园网/,
     'net-usage':/本月.*用量/, 'net-orders':/账单/, 'net-month':/按月.*明细/, 'net-day':/按日.*明细/,
     'net-overdue':/欠费/, 'net-lock':/锁定/,
@@ -151,8 +178,40 @@ test('each life stage and cause has a readable diagnosis and an exact reportable
     assert.equal(issue.diagnostic?.code,code);assert.match(issue.diagnostic.step,step);
     assert.match(issue.title,reason);assert.match(issue.help,/请/);assert.equal(issue.kind,undefined);
   }
-  const code='life:mail-count:http-403';
+  const code='life:summary-mail:http-403';
   for(const err of [new Error(code),{message:code},{code,message:'Cookie=PRIVATE'}]) assert.deepEqual(problem(err),problem(code));
+});
+test('fitness consent, missing records, and school-reported statuses are distinct',()=>{
+  for(const raw of ['gym-http-required',new Error('gym-http-required: life:gym-score:timeout PRIVATE')]) {
+    const issue=queryProblem('gym_grade',undefined,raw);
+    assert.equal(issue.kind,'gym-http-required');
+    assert.match(issue.help,/明文 HTTP.*体测专用票据、会话、学号和成绩.*统一认证仍使用 HTTPS/);
+    assert.doesNotMatch(JSON.stringify(issue),/PRIVATE/);
+  }
+  for(const raw of ['gym-http-required-extra','gym-http-required:PRIVATE',' gym-http-required','network: gym-http-required']) {
+    assert.notEqual(queryProblem('gym_grade',undefined,raw).kind,'gym-http-required');
+  }
+  const appointments=queryProblem('gym_appointments',undefined,'gym-http-required: PRIVATE');
+  assert.equal(appointments.kind,'gym-http-required');
+  assert.match(appointments.help,/明文 HTTP.*学号和预约记录.*统一认证仍使用 HTTPS/);
+  assert.doesNotMatch(appointments.help,/PRIVATE/);
+  assert.equal(queryProblem('gym_appointments',undefined,'gym-http-required-extra').kind,undefined);
+  assert.equal(queryProblem('gym_appointments',undefined,'no-record').kind,'empty');
+  assert.equal(queryProblem('gym_grade',undefined,'no-record: life:gym-score:format').kind,'empty');
+  for(const [cause,title] of [['exempt','该学年已免测'],['incomplete-profile','学籍资料不完整']]) {
+    const code=`life:gym-score:${cause}`;
+    const issue=queryProblem('gym_grade',undefined,code);
+    assert.equal(issue.title,title);
+    assert.equal(issue.diagnostic.code,code);
+    assert.equal(problem(`life:gym-login:${cause}`).diagnostic,undefined);
+    assert.equal(problem(code+': private').diagnostic,undefined);
+  }
+  for(const stage of ['gym-login','gym-score','gym-appointments']) {
+    const issue=problem(`life:${stage}:connect`);
+    assert.equal(issue.title,'无法连接学校体测平台');
+    assert.match(issue.help,/当前电脑接入校园网/);
+  }
+  assert.equal(problem('life:gym-sso:connect').title,'无法连接学校统一认证');
 });
 test('HDJW gateway guidance is scoped and distinguishes browser access from desktop reachability',()=>{
   for (const stage of ['hdjw-login','hdjw-read']) {
@@ -176,17 +235,17 @@ test('traffic authorization, session and paging errors have scoped diagnostics',
     assert.equal(problem(code+':private').diagnostic,undefined);
   }
   assert.equal(problem('life:net-month:pagination').diagnostic,undefined);
-  assert.equal(problem('life:mail-count:interactive').diagnostic,undefined);
+  assert.equal(problem('life:summary-mail:interactive').diagnostic,undefined);
 });
 test('untrusted messages cannot supply suffixes, spoof stages or smuggle a reportable code',()=>{
   const fallback=problem('unclassified');
   for(const raw of [
-    'life::timeout','life:__proto__:timeout','life:constructor:network','life:mail-count:toString',
-    'life:mail-count:http-399','life:mail-count:http-600','life:mail-count:http-0403','life:mail-count:http-4e2',
-    'LIFE:mail-count:timeout','life:MAIL-COUNT:timeout','life:mail-count:TIMEOUT','prefix life:mail-count:timeout',
-    'life:mail-count:timeout:', 'life:mail-count:rejected:no-record', 'life:mail-count:http-403\n',
-    'life:mail-count:http-403\u0000','life:mail-count:http-403?ticket=PRIVATE','life:mail-count:network Cookie=PRIVATE',
-    'life:mail-count:html\n<script>PRIVATE</script>', 'life:mail-count:auth-expired', 'life:PRIVATE:format',
+    'life::timeout','life:__proto__:timeout','life:constructor:network','life:summary-mail:toString',
+    'life:summary-mail:http-399','life:summary-mail:http-600','life:summary-mail:http-0403','life:summary-mail:http-4e2',
+    'LIFE:summary-mail:timeout','life:SUMMARY-MAIL:timeout','life:summary-mail:TIMEOUT','prefix life:summary-mail:timeout',
+    'life:summary-mail:timeout:', 'life:summary-mail:rejected:no-record', 'life:summary-mail:http-403\n',
+    'life:summary-mail:http-403\u0000','life:summary-mail:http-403?ticket=PRIVATE','life:summary-mail:network Cookie=PRIVATE',
+    'life:summary-mail:html\n<script>PRIVATE</script>', 'life:summary-mail:auth-expired', 'life:PRIVATE:format',
   ]) {
     for(const error of [raw,new Error(raw),{message:raw}]) assert.deepEqual(problem(error),fallback);
   }
@@ -227,7 +286,7 @@ test('statement source is explicit; known out-of-scope errors are not attributed
   assert.equal(queryProblem('card_history','iportal','life:net-login:timeout:private').diagnostic,undefined);
 });
 test('native portal defaults present a single scoped metric, never invented account or zero values',()=>{
-  assert.equal(groups.life.find(g=>g.name==='校园网').views[0],'net_portal_usage');assert.equal(groups.life.find(g=>g.name==='校园邮箱').views[0],'email_portal_unread');
+  assert.equal(groups.life.find(g=>g.name==='校园网').views[0],'net_portal_usage');assert.deepEqual(groups.life.find(g=>g.name==='校园邮箱').views,['email_portal_unread']);
   for(const v of ['0','7.25']){const r=present('net_portal_usage',{value:v,unit:'G'});assert.deepEqual(r.summary,{total_usage:`${v} G`});assert.equal(r.summaryOnly,true);}
   for(const bad of [{value:'NaN',unit:'G'},{value:'−2',unit:'G'},{value:'2',unit:'元'},{value:'',unit:'M'},{value:'-2',unit:'GB'},{value:'0x10',unit:'G'},{value:'01 ',unit:'GB'}])assert.throws(()=>present('net_portal_usage',bad));
   assert.equal(present('net_portal_usage',null).summary,undefined);assert.equal(present('email_portal_unread',null).summary,undefined);assert.equal(present('email_portal_unread',0).summary.value,0);assert.equal(text('email_portal_unread','value',18),'18 封');assert.throws(()=>present('email_portal_unread','0'));

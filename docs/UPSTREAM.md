@@ -17,3 +17,5 @@
 0.1.6 的 scripts/hnu-query-electric-once.patch 仅增加按次同意、固定学校端点的无认证 HTTP 电量读取；共享 HTTPS 认证层不降级。本项目未使用小程序后端或工作室密钥。
 
 教务补丁 `scripts/hnu-query-hdjw-access.patch` 在现有补丁之后应用。它更新教务登录过程中轮换的会话 Cookie，处理教务站内相对跳转，并识别学校 WebVPN 网关返回的验证跳转。教务登录与数据读取均通过 HTTPS，网关错误只记录固定诊断码。
+
+体测补丁 `scripts/hnu-query-gym-ticket.patch` 将已有 CAS 体测授权步骤提供给桌面客户端，并识别带会话路径参数的统一认证登录页。体测成绩和「我的预约」列表共用原生登录流程，优先使用 HTTPS。用户可通过设置授权或单次确认后经 HTTP 查询固定端点。CAS Cookie 仅在 HTTPS 统一认证流程使用，数据请求使用独立的体测会话。

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
 mod credentials;
+mod gym_native;
 mod reports;
 mod vault;
 mod queries;
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tauri::{Manager,State};
-use tokio::{sync::Mutex,time::timeout};
+use tokio::{sync::{Mutex, watch},time::timeout};
 use vault::Vault;
 
 const NET:&str="network: 连接学校失败。请检查校园网或学校 VPN；客户端要求目标服务支持有效的 HTTPS。";
@@ -28,6 +29,7 @@ struct Session {
     guest_message: Option<&'static str>,
     last_auto_attempt: Option<Instant>,
     traffic: Option<Arc<netflow_native::AuthorizedTraffic>>,
+    gym_lifetime: Option<watch::Sender<()>>,
 }
 
 impl Session {
@@ -48,6 +50,7 @@ impl Session {
         self.recovery = None;
         self.guest_message = None;
         generation.fetch_add(1, Ordering::SeqCst);
+        self.gym_lifetime.take();
         self.revoke_http().await;
     }
 }
@@ -105,9 +108,14 @@ impl Session {
     }
 }
 
-#[tauri::command]
-async fn query(op: String, args: Value, st: State<'_, AppState>) -> Result<Value, String> {
-    query_with_session(&op, args, &st).await
+#[tauri::command(async)]
+fn query(
+    op: String,
+    args: Value,
+    st: State<'_, AppState>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + '_>> {
+    // Keep the combined query state out of Tauri's IPC task on the GUI stack.
+    Box::pin(async move { query_with_session(&op, args, st.inner()).await })
 }
 
 async fn query_with_session(op: &str, args: Value, st: &AppState) -> Result<Value, String> {
@@ -122,20 +130,34 @@ async fn query_with_session(op: &str, args: Value, st: &AppState) -> Result<Valu
         let (cas, permission) = st.session_at(epoch).await?.traffic_access()?;
         let result = permission.read(&cas, read).await;
         (result, Some(permission))
+    } else if matches!(op, "gym_grade_compatible" | "gym_appointments_compatible") {
+        let (cas, permission) = st.session_at(epoch).await?.traffic_access()?;
+        let result = permission.run(queries::gym_compatible(&cas, op, args)).await;
+        (result, Some(permission))
     } else if op == "electricity_compatible" {
         let (cas, permission) = st.session_at(epoch).await?.traffic_access()?;
         let result = permission.run(queries::electricity_compatible(&cas, args, &permission)).await;
         (result, Some(permission))
     } else {
-        let cas = {
-            let session = st.session.lock().await;
+        let (cas, gym_lifetime) = {
+            let mut session = st.session.lock().await;
             if st.generation.load(Ordering::SeqCst) != epoch {
                 return Err("账号已切换，本次查询已取消。".into());
             }
-            session.active_token()?.clone()
+            let cas = session.active_token()?.clone();
+            let gym_lifetime = matches!(op, "gym_grade" | "gym_appointments").then(|| {
+                session.gym_lifetime.get_or_insert_with(|| watch::channel(()).0).subscribe()
+            });
+            (cas, gym_lifetime)
         };
         let work = queries::query(&cas, op, args);
-        let result = if queries::has_life_timeouts(op) {
+        let result = if let Some(mut lifetime) = gym_lifetime {
+            tokio::select! {
+                biased;
+                _ = lifetime.changed() => return Err("账号已切换，本次查询已取消。".into()),
+                result = work => result,
+            }
+        } else if queries::has_life_timeouts(op) {
             work.await
         } else {
             timeout(Duration::from_secs(35), work).await.map_err(|_| NET.to_string())?
@@ -154,8 +176,8 @@ async fn query_with_session(op: &str, args: Value, st: &AppState) -> Result<Valu
 }
 #[tauri::command]
 fn open_reference(url:String)->Result<(),String>{
-    const APPROVED:[&str;12]=[
-        "https://mail.hnu.edu.cn/", "https://pt.hnu.edu.cn/", "https://its.hnu.edu.cn/fwzn/xsfwlink/hdyx.htm", "https://hqfw.hnu.edu.cn/info/1010/1129.htm", "https://its.hnu.edu.cn/fwzn/xsfwlink/xywyw.htm",
+    const APPROVED:[&str;10]=[
+        "https://pt.hnu.edu.cn/", "https://hqfw.hnu.edu.cn/info/1010/1129.htm", "https://its.hnu.edu.cn/fwzn/xsfwlink/xywyw.htm",
         "https://jwc.hnu.edu.cn/info/1126/11943.htm","https://jwc.hnu.edu.cn/info/1172/14651.htm",
         "https://www.moe.gov.cn/jyb_xxgk/xxgk/neirong/fenlei/sxml_twyjy/twyjy_tyws/tyws_xgzc/201407/t20140708_171692.html",
         "https://www.csh.moe.edu.cn/wtzx/bz/20141226/2c909e854a84301a014a8440b4d2000f.html",
@@ -170,6 +192,19 @@ fn open_reference(url:String)->Result<(),String>{
 mod traffic_permission_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn clearing_a_session_closes_the_in_flight_gym_query() {
+        let mut session = Session::default();
+        let sender = watch::channel(()).0;
+        let mut old_query = sender.subscribe();
+        session.gym_lifetime = Some(sender);
+        let generation = AtomicU64::new(0);
+        session.clear(&generation).await;
+        assert!(old_query.changed().await.is_err());
+        assert!(session.gym_lifetime.is_none());
+        assert_eq!(generation.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn permission_requires_exact_confirmation_and_resets_on_session_replacement() {
@@ -209,7 +244,7 @@ mod traffic_permission_tests {
             vault: Vault(std::path::PathBuf::new()),
             credentials: CredentialVault::new("weihuda-http-permission-fixture"),
         };
-        for op in ["electricity_compatible", "net_usage"] {
+        for op in ["electricity_compatible", "net_usage", "gym_grade_compatible", "gym_appointments_compatible"] {
             assert_eq!(query_with_session(op, json!({}), &st).await, Err(TRAFFIC_CONSENT.into()));
         }
         assert_eq!(query_with_session("net_http_enable", json!({"confirmed":true}), &st).await, Ok(Value::Bool(true)));
@@ -217,11 +252,20 @@ mod traffic_permission_tests {
         assert_eq!(query_with_session("net_http_disable", json!({"confirmed":true}), &st).await, Err(TRAFFIC_ARGS.into()));
         assert_eq!(query_with_session("net_http_status", json!({}), &st).await, Ok(Value::Bool(true)));
         assert!(query_with_session("electricity_compatible", json!({"room":"private"}), &st).await.unwrap_err().starts_with("invalid-args:"));
+        for args in [json!({"xn":65535}), json!({"xn":2026,"allow_http":true}), json!({"xn":2026,"account":"private"})] {
+            assert!(query_with_session("gym_grade_compatible", args, &st).await.unwrap_err().starts_with("invalid-args:"));
+        }
+        for args in [json!({"class_id":1}), json!({"allow_http":true}), json!({"account":"private"}), Value::Null] {
+            let result = query_with_session("gym_appointments_compatible", args, &st).await;
+            assert!(result.unwrap_err().starts_with("invalid-args:"));
+        }
         for _ in 0..2 {
             assert_eq!(query_with_session("net_http_disable", json!({}), &st).await, Ok(Value::Bool(false)));
         }
         assert_eq!(query_with_session("net_http_status", json!({}), &st).await, Ok(Value::Bool(false)));
         assert!(first.is_closed());
+        assert_eq!(query_with_session("gym_grade_compatible", json!({"xn":2026}), &st).await, Err(TRAFFIC_CONSENT.into()));
+        assert_eq!(query_with_session("gym_appointments_compatible", json!({}), &st).await, Err(TRAFFIC_CONSENT.into()));
         assert_eq!(query_with_session("net_http_enable", json!({"confirmed":true}), &st).await, Ok(Value::Bool(true)));
         let (_, second) = st.session.lock().await.traffic_access().unwrap();
         assert!(!second.is_closed());

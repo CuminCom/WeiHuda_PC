@@ -103,7 +103,7 @@ class Desktop {
           this.netHttpAllowed = false;
           return false;
         }
-        if (Object.hasOwn(HTTP_QUERIES,op) && !this.netHttpAllowed) {
+        if ((Object.hasOwn(HTTP_QUERIES,op) || op==='gym_grade_compatible') && !this.netHttpAllowed) {
           throw new Error(`Unexpected HTTP query while disabled: ${op}`);
         }
         return hook ? hook(args,this.owner) : queryData(op,args,this.owner);
@@ -588,8 +588,9 @@ test('campus usage and unread count reuse the signed-in desktop session without 
   await button('校园网').click();await expect(p.getByRole('heading',{name:'已用流量（门户）',exact:true})).toBeVisible();await expect(p.getByText('8.50 GB',{exact:true})).toBeVisible();
   await expect(button('本次登录允许 HTTP 查询')).toHaveCount(0);
   await button('校园邮箱').click();await expect(p.getByText('0 封',{exact:true})).toBeVisible();await expect(account(p,A)).toBeVisible();
+  await expect(p.getByRole('navigation',{name:'校园邮箱查询项目'}).getByRole('button')).toHaveText(['未读邮件数（门户）']);
   const queries=d.seen.slice(mark).filter(x=>x.cmd==='query');
-  expect(queries.filter(x=>x.op==='net_portal_usage'||x.op==='email_portal_unread').map(x=>x.op)).toEqual(['net_portal_usage','email_portal_unread']);
+  expect(queries.map(x=>[x.op,x.args])).toEqual([['net_portal_usage',{}],['email_portal_unread',{}]]);
   expect(httpCalls(d)).toHaveLength(0);
   expect(d.seen.slice(mark).map(x=>x.cmd)).not.toContain('login');expect(p.context().pages()).toHaveLength(1);
 });
@@ -664,6 +665,84 @@ test('HTTP waits for native approval and first visits reuse all seven background
   expect(d.seen.filter(x=>x.op==='net_day_detail').map(x=>x.args)).toEqual([
     HTTP_QUERIES.net_day_detail,HTTP_QUERIES.net_day_detail,
   ]);
+});
+
+test('fitness uses the settings permission and displays interactive weighted scores',async({page:p,desktop:d},info)=>{
+  const approval=Promise.withResolvers<boolean>();
+  const item=(base_score:number)=>({base_score,bonus_score:0,score:base_score,grade:'合成数据',rank:'模拟等级',color:'Green'});
+  const report={score:64.4,grade:'及格',transport:'http',
+    report_status:'正常',report_desc:'离线测试报告',report_type:'正常',
+    eye:{eyesight_left:'4.9',eyesight_right:'5.0'},
+    bmi:item(96),vc:item(80),short_run:item(50),sit_and_reach:item(40),jump:item(70),pull_and_sit:item(40),run:item(65)};
+  d.hooks.set('net_http_enable',()=>approval.promise);
+  d.hooks.set('gym_grade',()=>{throw 'gym-http-required';});
+  d.hooks.set('gym_grade_compatible',()=>report);
+  await d.open(A); await go(p,'设置');
+  const start=d.seen.length;
+  await httpSwitch(p).click();
+  await go(p,'学业中心'); await serviceButton(p,'体育测试').click();
+  await expect(p.getByText('正在应用 HTTP 查询设置…',{exact:true})).toBeVisible();
+  expect(d.seen.filter(x=>x.op?.startsWith('gym_grade'))).toHaveLength(0);
+  approval.resolve(true);
+  await expectHttpBatch(d,start,A);
+  const result=resultFor(p,'体测成绩');
+  const bar=result.getByRole('region',{name:'体测加权得分构成'});
+  await expect(bar).toBeVisible();
+  await expect(result.getByText('通过明文 HTTP 读取。',{exact:true})).toBeVisible();
+  await expect(serviceButton(p,'通过 HTTP 查询本次成绩')).toHaveCount(0);
+  expect(d.seen.filter(x=>x.op?.startsWith('gym_grade')).map(x=>[x.op,x.args])).toEqual([['gym_grade_compatible',{xn:2026}]]);
+  await expect(bar.getByText('64.4',{exact:true})).toBeVisible();
+  await expect(bar.locator('.sv-fit-segment')).toHaveCount(7);
+
+  const main=p.getByRole('main');
+  const sidebar=p.getByRole('complementary');
+  const table=result.getByRole('table',{name:'体测成绩',exact:true});
+  const lastItem=table.getByRole('row').last().getByRole('cell',{name:'视力',exact:true});
+  await expect(table).toBeVisible();
+  await expect(lastItem).not.toBeInViewport();
+  const sidebarEdges=()=>sidebar.evaluate(e=>{
+    const {top,bottom}=e.getBoundingClientRect();
+    return {top,bottom};
+  });
+  const initialSidebar=await sidebarEdges();
+  const mainBounds=(await main.boundingBox())!;
+  await p.mouse.move(mainBounds.x+mainBounds.width-24,mainBounds.y+mainBounds.height/2);
+  await p.mouse.wheel(0,mainBounds.height*4);
+  await expect.poll(()=>main.evaluate(e=>e.scrollTop)).toBeGreaterThan(0);
+  await expect.poll(()=>main.evaluate(e=>Math.abs(e.scrollHeight-e.clientHeight-e.scrollTop))).toBeLessThan(2);
+  await expect(lastItem).toBeInViewport({ratio:1});
+
+  await p.mouse.wheel(0,mainBounds.height);
+  await settleReplies(p);
+  expect(await p.evaluate(()=>{
+    const root=document.scrollingElement!;
+    return {documentY:root.scrollTop,windowY:window.scrollY,outerOverflow:root.scrollHeight-root.clientHeight};
+  })).toEqual({documentY:0,windowY:0,outerOverflow:0});
+  expect(await sidebarEdges()).toEqual(initialSidebar);
+  await expect(lastItem).toBeInViewport({ratio:1});
+
+  const bmi=bar.locator('.sv-fit-segment').first();
+  await bmi.hover();
+  await expect(bar.getByRole('tooltip')).toContainText('权重 15%');
+  await expect(bar.getByRole('tooltip')).toContainText('加权得分 14.4 分');
+  await layout(p);
+  if (info.project.name==='1366x768-100pct') await bar.screenshot({path:info.outputPath('fitness-progress.png'),animations:'disabled'});
+  await serviceButton(p,'详情：50 米跑').click();
+  await expect(p.getByRole('dialog').getByText('系统标记',{exact:true})).toHaveCount(0);
+  await p.keyboard.press('Escape');
+  const late=Promise.withResolvers<unknown>();
+  d.hooks.set('gym_grade_compatible',()=>late.promise);
+  await serviceButton(p,'手动刷新').click();
+  await expect.poll(()=>d.seen.filter(x=>x.op==='gym_grade_compatible').length).toBe(2);
+  await go(p,'设置'); await httpSwitch(p).click();
+  await expect(httpSwitch(p)).not.toBeChecked();
+  await go(p,'学业中心'); await serviceButton(p,'体育测试').click();
+  await expect(serviceButton(p,'通过 HTTP 查询本次成绩')).toBeVisible();
+  late.resolve(report);
+  await expect.poll(()=>d.delivered('gym_grade_compatible')).toBe(2);
+  await settleReplies(p);
+  await expect(result).toHaveCount(0);
+  expect(d.seen.filter(x=>x.op==='gym_grade').map(x=>x.args)).toEqual([{xn:2026}]);
 });
 
 test('turning off HTTP drops a late reply and restores dorm HTTPS',async({page:p,desktop:d})=>{

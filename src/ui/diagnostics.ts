@@ -7,20 +7,21 @@ const operations = words(`
   auth_status login verify logout
   get_term_info get_class_table get_class_table_extra get_exam_schedule get_lab_schedule
   grades get_grade grade_detail exams rank credential_rank empty_classrooms
-  gym_grade gym_appointments calendar_source fitness_standards
+  gym_grade gym_grade_compatible gym_appointments gym_appointments_compatible calendar_source fitness_standards
   lab_schedule lab_semesters lab_courses lab_grades lab_virtual_grades
-  card_balance card_history electricity electricity_compatible email_unread email_portal_unread
+  card_balance card_history electricity electricity_compatible email_portal_unread
   net_http_status net_http_enable net_http_disable net_portal_usage net_usage net_orders net_month_detail net_day_detail net_overdue net_lock`);
-const codes = words('auth-expired not-logged-in service-expired network upstream-unavailable invalid-args restricted no-record unknown-op consent-required');
-const stages = words(`hdjw-login hdjw-read summary-login summary-network summary-mail card-record-login card-record-account
+const codes = words('auth-expired not-logged-in service-expired network upstream-unavailable invalid-args restricted no-record unknown-op consent-required gym-http-required');
+const stages = words(`gym-sso gym-login gym-score gym-appointments hdjw-login hdjw-read summary-login summary-network summary-mail card-record-login card-record-account
   card-record-page card-iportal-login card-iportal-balance portal-login card-balance card-history
-  mail-count dorm-login dorm-record dorm-power dorm-power-http net-sso net-validate net-login net-usage net-orders
+  dorm-login dorm-record dorm-power dorm-power-http net-sso net-validate net-login net-usage net-orders
   net-month net-day net-overdue net-lock`);
 const causes = words('timeout connect network redirect html format protocol policy rejected');
 for (let n = 400; n <= 599; n++) causes.set(`http-${n}`, `http-${n}`);
 const dormCauses = words('request body decode');
 const netReadStages = words('net-usage net-orders net-month net-day net-overdue net-lock');
 function specificCause(stage: string, cause: string): string | undefined {
+  if (stage==='gym-score' && (cause==='exempt' || cause==='incomplete-profile')) return cause;
   if ((stage==='hdjw-login' || stage==='hdjw-read') && cause==='access-gateway') return 'access-gateway';
   if ((stage==='net-sso' || stage==='net-validate') && cause==='interactive') return 'interactive';
   if (netReadStages.has(stage)) {

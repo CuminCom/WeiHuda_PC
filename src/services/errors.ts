@@ -1,16 +1,18 @@
+import {isGymQuery} from './catalog.ts';
 import {isRow, ResultFormatError} from './presentation.ts';
 
 // Only display authored messages. Raw school responses and errors can contain private information.
-export type Issue = {title:string;help:string;kind?:'empty'|'restricted';diagnostic?:{step:string;code:string}};
+export type Issue = {title:string;help:string;kind?:'empty'|'restricted'|'gym-http-required';diagnostic?:{step:string;code:string}};
 const unknownIssue: Issue = {title:'查询未完成',help:'未收到可用的学校数据。请稍后重试，或在设置中检查登录状态。'};
 const lifeSteps: Record<string,string> = {
+  'gym-sso':'体测登录：通过学校统一认证获取授权','gym-login':'体测登录：建立体测平台会话','gym-score':'读取体测成绩','gym-appointments':'读取体测预约记录',
   'hdjw-login':'建立教务系统会话', 'hdjw-read':'读取教务系统数据',
   'summary-login':'登录学校个人门户','summary-network':'从个人门户读取已用流量','summary-mail':'从个人门户读取未读邮件数量',
   'card-record-login':'校园卡流水：登录学校个人门户','card-record-account':'校园卡流水：读取本人校园卡账户','card-record-page':'校园卡流水：读取交易明细',
   'card-iportal-login':'登录备用余额来源（学校个人门户）','card-iportal-balance':'从学校个人门户查询校园卡余额',
   'net-sso':'校园网登录：通过学校统一认证获取授权','net-validate':'校园网登录：建立流量平台会话',
   'portal-login':'登录学校门户', 'card-balance':'查询校园卡余额', 'card-history':'查询校园卡流水',
-  'mail-count':'从学校门户读取未读邮件数', 'dorm-login':'登录学工系统', 'dorm-record':'读取宿舍登记信息',
+  'dorm-login':'登录学工系统', 'dorm-record':'读取宿舍登记信息',
   'dorm-power':'查询宿舍电量','dorm-power-http':'通过 HTTP 查询宿舍电量', 'net-login':'登录校园网服务', 'net-usage':'查询本月网络用量',
   'net-orders':'查询校园网账单', 'net-month':'查询按月用量明细', 'net-day':'查询按日用量明细',
   'net-overdue':'查询校园网欠费', 'net-lock':'查询网络账户锁定状态',
@@ -35,6 +37,14 @@ function lifeIssue(raw:string): Issue {
   if(stage==='dorm-power-http' && cause==='too-large')return {title:'电量响应过大',help:'已停止读取明文响应，请使用学校官方入口。',diagnostic:{code:'life:dorm-power-http:too-large',step:lifeSteps[stage]}};
   const netReadStages=['net-usage','net-orders','net-month','net-day','net-overdue','net-lock'];
   const diagnostic={step:lifeSteps[stage],code:raw};
+  if (stage==='gym-score' && cause==='exempt') return {kind:'restricted',title:'该学年已免测',help:'学校体测平台标记该学年为免测。',diagnostic};
+  if (stage==='gym-score' && cause==='incomplete-profile') return {kind:'restricted',title:'学籍资料不完整',help:'学校体测平台提示学籍资料不完整，请在学校官方平台核对。',diagnostic};
+  if (cause==='connect' && (stage==='gym-login' || stage==='gym-score' || stage==='gym-appointments')) {
+    return {title:'无法连接学校体测平台',help:'体测平台可能需要从校园网访问。请让当前电脑接入校园网后重试。',diagnostic};
+  }
+  if (stage==='gym-sso' && cause==='connect') {
+    return {title:'无法连接学校统一认证',help:'请检查当前电脑的网络连接，必要时接入校园网或学校 VPN 后重试。',diagnostic};
+  }
   if ((stage==='hdjw-login' || stage==='hdjw-read') && cause==='access-gateway') {
     return {title:'教务系统要求通过学校 WebVPN 验证',help:'请确认电脑已接入校园网，或在浏览器打开学校个人门户的「教务系统」，检查能否访问。浏览器能打开时，桌面客户端仍需能独立连接教务系统，浏览器的 WebVPN 会话不会自动传给客户端。',diagnostic};
   }
@@ -67,9 +77,13 @@ function lifeIssue(raw:string): Issue {
   return {...reason,diagnostic:{step:lifeSteps[stage],code:`life:${stage}:${cause}`}};
 }
 
+function errorFields(error:unknown): string[] {
+  return typeof error==='string' ? [error] : isRow(error) ? [error.code,error.kind,error.message].filter((v): v is string=>typeof v==='string') : [];
+}
+
 export function problem(error:unknown): Issue {
   if (error instanceof ResultFormatError) return {title:'无法识别查询结果',help:'学校返回的数据结构与当前版本不符。请检查客户端版本后重试。'};
-  const fields = typeof error==='string' ? [error] : isRow(error) ? [error.code,error.kind,error.message].filter((v): v is string=>typeof v==='string') : [];
+  const fields = errorFields(error);
   const life=fields.find(v=>/life:/i.test(v));
   if (life!==undefined) return lifeIssue(life);
   const msg = fields.join(' ').toLowerCase().replace(/[_-]/g,' ');
@@ -90,6 +104,15 @@ export function problem(error:unknown): Issue {
 
 // A known code from a different subsystem must not be presented as the cause of a card query.
 export function queryProblem(op:string, source:unknown, error:unknown):Issue {
+  if (isGymQuery(op)) {
+    const resource = op==='gym_appointments' ? '预约记录' : '成绩';
+    const codes=errorFields(error).map(field=>field.split(': ',1)[0]);
+    if (codes.includes('gym-http-required')) return {
+      kind:'gym-http-required',title:'当前无法通过 HTTPS 连接体测平台',
+      help:`学校体测平台将通过明文 HTTP 传输本次体测专用票据、会话、学号和${resource}，内容可能被第三方读取或篡改。学校统一认证仍使用 HTTPS。授权仅用于本次查询。`,
+    };
+    if (codes.includes('no-record')) return {kind:'empty',title:'暂无记录',help:op==='gym_appointments'?'学校体测平台没有返回预约记录。':'学校体测平台没有返回该学年的成绩记录。'};
+  }
   const issue=problem(error);
   if(op!=='card_history'||!issue.diagnostic)return issue;
   const stage=issue.diagnostic.code.split(':')[1];

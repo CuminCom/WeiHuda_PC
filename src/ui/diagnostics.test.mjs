@@ -38,7 +38,7 @@ test('success preserves identity, never reads the result or logs arguments, acco
 });
 
 test('operation names use whole-token membership; unknown ops still execute exactly once', async () => {
-  const rejected = [...bait, 'grades\n', ' grades', 'grades.evil', 'toString', '__proto__', 'constructor'];
+  const rejected = [...bait, 'email_unread', 'grades\n', ' grades', 'grades.evil', 'toString', '__proto__', 'constructor'];
   let calls = 0;
   for (const op of rejected) assert.equal(await d.run(op, () => ++calls), calls);
   assert.equal(calls, rejected.length);
@@ -69,23 +69,53 @@ test('native error envelopes: exact diagnostics only, no getters, stacks or nest
 });
 
 test('life codes enforce stage, cause, HTTP boundaries and the end of the wire string', async () => {
-  for (const value of ['life:mail-count:http-400', 'life:mail-count:http-599', 'life:dorm-power:decode', 'life:net-validate:connect', 'life:net-sso:interactive',
+  for (const value of ['life:summary-mail:http-400', 'life:summary-mail:http-599', 'life:dorm-power:decode', 'life:net-validate:connect', 'life:net-sso:interactive',
     'life:net-orders:pagination', 'life:net-month:flow-expired', 'life:net-lock:too-large']) {
-    await fail('email_unread', new Error(value));
+    await fail('email_portal_unread', new Error(value));
     const [, stage, cause] = value.split(':');
     assert.deepEqual(last(), ['失败', cause, stage]);
   }
-  for (const value of ['life:mail-count:http-399', 'life:mail-count:http-600', 'life:mail-count:http-0403',
-    'life:mail-count:http-403\n', 'life:mail-count:http-403:extra', 'life:mail-count:decode',
-    'life:mail-count:interactive', 'life:net-sso:pagination', 'life:net-day:too-large:fixture',
-    'life:mail-count:access-gateway', 'life:hdjw-login:access-gateway:private',
+  for (const value of ['life:mail-count:http-403', 'life:summary-mail:http-399', 'life:summary-mail:http-600', 'life:summary-mail:http-0403',
+    'life:summary-mail:http-403\n', 'life:summary-mail:http-403:extra', 'life:summary-mail:decode',
+    'life:summary-mail:interactive', 'life:net-sso:pagination', 'life:net-day:too-large:fixture',
+    'life:summary-mail:access-gateway', 'life:hdjw-login:access-gateway:private',
     'life:hdjw-read:access-gateway?ticket=PRIVATE', 'life:hdjw-read:auth-expired',
-    'life:constructor:format', 'life:mail-count:toString', 'life:mail-count:format:',
+    'life:constructor:format', 'life:summary-mail:toString', 'life:summary-mail:format:',
     'auth-expiredX: anything', 'unrelated: network', 'network\n: text', ' network',
-    ...bait.flatMap(s => [`life:${s}:timeout`, `life:mail-count:${s}`, `life:mail-count:timeout${s}`, `${s}: auth-expired`])]) {
-    await fail('email_unread', {message: value});
+    ...bait.flatMap(s => [`life:${s}:timeout`, `life:summary-mail:${s}`, `life:summary-mail:timeout${s}`, `${s}: auth-expired`])]) {
+    await fail('email_portal_unread', {message: value});
     assert.deepEqual(last(), ['失败', 'unknown', '-']);
   }
+  assertNoBait();
+});
+
+test('fitness consent and stage codes retain only allowed diagnostic tokens', async () => {
+  for (const value of ['gym-http-required', `gym-http-required: ${bait.join('|')}`]) {
+    await fail('gym_grade', new Error(value));
+    assert.deepEqual(last(), ['失败', 'gym-http-required', '-']);
+  }
+  for (const [stage, cause] of [['gym-sso', 'timeout'], ['gym-login', 'connect'], ['gym-score', 'http-503'],
+    ['gym-score', 'exempt'], ['gym-score', 'incomplete-profile']]) {
+    await fail('gym_grade', {code: `life:${stage}:${cause}`, message: bait[1]});
+    assert.deepEqual(last(), ['失败', cause, stage]);
+  }
+  for (const value of ['gym-http-required-extra', 'gym-http-required:SYNTHETIC', 'prefix: gym-http-required',
+    'life:gym-login:exempt', 'life:gym-sso:incomplete-profile', 'life:gym-score:exempt: SYNTHETIC', 'life:gym-score:http-600']) {
+    await fail('gym_grade', value);
+    assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  }
+  assertNoBait();
+});
+
+test('fitness appointment authorization and reads preserve only allowlisted diagnostics', async () => {
+  await fail('gym_appointments', `gym-http-required: ${bait.join('|')}`);
+  assert.equal(rows().at(-1)[1], 'gym_appointments');
+  assert.deepEqual(last(), ['失败', 'gym-http-required', '-']);
+  await fail('gym_appointments_compatible', {code:'life:gym-appointments:format', message:bait.join('|')});
+  assert.equal(rows().at(-1)[1], 'gym_appointments_compatible');
+  assert.deepEqual(last(), ['失败', 'format', 'gym-appointments']);
+  await fail('gym_appointments', 'life:gym-appointments:exempt');
+  assert.deepEqual(last(), ['失败', 'unknown', '-']);
   assertNoBait();
 });
 

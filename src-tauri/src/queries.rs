@@ -1,5 +1,5 @@
 //! Read-only school-query IPC contract (hnu_query 5.2.2, 7892da98).
-//! Legacy traffic dispatch and its per-login consent live in main.rs and netflow_native.rs.
+//! Legacy traffic uses per-login consent. The fitness report accepts explicit consent for a single query.
 //! `query(&CasToken, op, args)` never acquires the user's CAS session. Only the
 //! requested service exchanges the existing CAS ticket; no retries or caching here.
 //! Success = bare JSON, upstream snake_case fields, ISO dates, unmodified nulls and
@@ -19,13 +19,15 @@
 //! | rank | selection:[[xn,xq],...], range:Major/Minor, data_source:Total/Execution, display:Max/Initial | Rank {all,must,core}; [] explicitly means all terms |
 //! | credential_rank | | ca::grade_rank::Rank |
 //! | empty_classrooms | xn,xq,building_id,week,day,time:[1..5] (BIG periods) | EmptyClassroom[] |
-//! | gym_grade | xn | gym::grade::Grade |
-//! | gym_appointments | | Appointment[] (read only) |
+//! | gym_grade | xn, optional allow_http | fitness report with transport and optional detail, or null when absent |
+//! | gym_grade_compatible | xn | same report, native HTTP permission required |
+//! | gym_appointments | optional allow_http | {transport,items} for current user's appointment records |
+//! | gym_appointments_compatible | | same list, native HTTP permission required |
 //! | card_balance | | pt::card::CardInfo {id,balance} |
 //! | card_history | year,month,history_type:Consumption/Recharge | {total,count,items} (yuan) |
 //! | electricity | | string including upstream unit, current user's dorm only |
 //! | electricity_compatible | {} (requires native HTTP permission) | {value,transport}; HTTPS first, HTTP fallback |
-//! | net_portal_usage, email_unread | | {value,unit} or null / number or null (mail unbound) |
+//! | net_portal_usage, email_portal_unread | | {value,unit} or null / number or null (count unavailable) |
 //! | calendar_source | xn | {title,version,publisher,url,scope} for that verified academic year |
 //! | fitness_standards | | versioned official source record; not a current scoring calculator |
 //! | lab_schedule, lab_semesters, lab_courses, lab_grades, lab_virtual_grades | - | restricted; use official platform manually |
@@ -41,7 +43,7 @@ mod card_history;
 use chrono::{NaiveDate, NaiveDateTime};
 use hnu_query::{ca, cas::login::CasToken, gym, hdjw, iportal, pt, wxpay, xgxt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use crate::netflow_native::AuthorizedTraffic;
+use crate::{gym_native, netflow_native::AuthorizedTraffic};
 use serde_json::{Value, json};
 use std::{convert::Infallible, error::Error as StdError};
 
@@ -59,7 +61,6 @@ const UNKNOWN: &str = "unknown-op: 不支持此查询操作。";
 trait QueryIssue: StdError { fn safe(self) -> &'static str; }
 impl QueryIssue for hnu_query::cas::error::TokenExpired { fn safe(self) -> &'static str { AUTH } }
 impl QueryIssue for hdjw::error::TokenExpired { fn safe(self) -> &'static str { SERVICE } }
-impl QueryIssue for gym::error::TokenExpired { fn safe(self) -> &'static str { SERVICE } }
 impl QueryIssue for iportal::error::IPortalTokenExpired { fn safe(self) -> &'static str { SERVICE } }
 impl QueryIssue for Infallible { fn safe(self) -> &'static str { match self {} } }
 fn safe_error<E: QueryIssue>(e: hnu_query::Error<E>) -> String {
@@ -109,7 +110,7 @@ async fn life_step<T,E:QueryIssue>(stage:&'static str, work:impl Future<Output=R
 async fn life_read<T:Serialize,E:QueryIssue>(stage:&'static str, work:impl Future<Output=Result<T,hnu_query::Error<E>>>)->Result<Value,String>{
     serde_json::to_value(life_step(stage,work).await?).map_err(|_|format!("life:{stage}:format"))
 }
-pub fn has_life_timeouts(op:&str)->bool{matches!(op,"net_portal_usage"|"email_portal_unread"|"card_balance"|"card_history"|"email_unread"|"electricity")}
+pub fn has_life_timeouts(op:&str)->bool{matches!(op,"net_portal_usage"|"email_portal_unread"|"card_balance"|"card_history"|"electricity")}
 
 // A different schema is not an authorization failure. Only that specific error is eligible
 // for a second read, using the same account and a separate, authenticated HNU balance API.
@@ -138,6 +139,19 @@ fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Empty {}
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Term { xn: u16, xq: u8 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Year { xn: u16 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GymGrade {
+    xn: u16,
+    #[serde(default)]
+    allow_http: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GymAppointments {
+    #[serde(default)]
+    allow_http: bool,
+}
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct DateArg { date: String }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Id { jx0404id: String }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Rooms {
@@ -231,6 +245,26 @@ async fn hdjw_login(session: Option<&CasToken>) -> Result<hdjw::login::HdjwToken
     life_step("hdjw-login", hdjw::login::HdjwToken::acquire_by_cas_login(cas)).await
 }
 
+pub(super) async fn gym_compatible(cas: &CasToken, op: &str, args: Value) -> Result<Value, String> {
+    let operation = match op {
+        "gym_grade_compatible" => {
+            let a: Year = read(args)?;
+            check(valid_year(a.xn))?;
+            gym_native::Read::Grades(a.xn)
+        }
+        "gym_appointments_compatible" => {
+            read::<Empty>(args)?;
+            gym_native::Read::Appointments
+        }
+        _ => return Err(UNKNOWN.into()),
+    };
+    gym_native::query_compatible(cas, operation).await
+}
+
+pub(super) async fn gym_ticket(cas: &CasToken) -> Result<String, String> {
+    life_step("gym-sso", gym::login::GymToken::request_cas_service_ticket(cas)).await
+}
+
 pub async fn query(session: &CasToken, op: &str, args: Value) -> Result<Value, String> {
     dispatch(Some(session), op, args).await
 }
@@ -284,15 +318,13 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
             output(ca::get_grade_rank(&token).await)
         }
         "gym_grade" => {
-            let a: Year = read(args)?;
+            let a: GymGrade = read(args)?;
             check(valid_year(a.xn))?;
-            let token = ticket!(gym::login::GymToken);
-            output(gym::get_grade(&token, a.xn).await)
+            gym_native::query(session.ok_or(NOT_LOGGED)?, gym_native::Read::Grades(a.xn), a.allow_http).await
         }
         "gym_appointments" => {
-            read::<Empty>(args)?;
-            let token = ticket!(gym::login::GymToken);
-            output(gym::get_appointment(&token).await)
+            let a: GymAppointments = read(args)?;
+            gym_native::query(session.ok_or(NOT_LOGGED)?, gym_native::Read::Appointments, a.allow_http).await
         }
         "card_balance" => { read::<Empty>(args)?; current_balance(session.ok_or(NOT_LOGGED)?).await }
         "net_portal_usage" | "email_portal_unread" => {
@@ -305,11 +337,6 @@ async fn dispatch(session: Option<&CasToken>, op: &str, args: Value) -> Result<V
             }else{
                 life_read("summary-mail",iportal::personal::get_mail_unread(&token)).await
             }
-        }
-        "email_unread" => {
-            read::<Empty>(args)?;
-            let token=life_step("portal-login",pt::login::PtToken::acquire_by_cas_login(session.ok_or(NOT_LOGGED)?)).await?;
-            life_read("mail-count",pt::get_unread_email_count(&token)).await
         }
         "card_history" => {
             let a: History = read(args)?;
@@ -360,14 +387,27 @@ mod tests {
             ("rank", json!({"selection":[],"range":"Major","data_source":"Total","display":"Max"})),
             ("credential_rank", json!({})),
             ("empty_classrooms", json!({"xn":2026,"xq":2,"building_id":"106","week":0,"day":7,"time":[1,5]})),
-            ("gym_grade",json!({"xn":2026})), ("gym_appointments",json!({})),
-            ("card_balance",json!({})), ("electricity",json!({})), ("email_unread",json!({})),
+            ("gym_grade",json!({"xn":2026})),
+            ("gym_grade",json!({"xn":2026,"allow_http":true})), ("gym_appointments",json!({})),
+            ("gym_appointments",json!({"allow_http":true})),
+            ("card_balance",json!({})), ("electricity",json!({})),
             ("net_portal_usage",json!({})), ("email_portal_unread",json!({})),
             ("card_history",json!({"year":2024,"month":2,"history_type":"Recharge"})),
+            ("card_history",json!({"year":2024,"month":2,"history_type":"Recharge","source":"pt"})),
         ];
         for (op, args) in cases {
             assert_eq!(dispatch(None,op,args).await.unwrap_err(),NOT_LOGGED,"{op}");
             assert_eq!(dispatch(None,op,json!({"unexpected_field":"private"})).await.unwrap_err(),ARGS,"{op}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_email_operation_is_rejected_before_any_request() {
+        assert!(!has_life_timeouts("email_unread"));
+        assert!(has_life_timeouts("email_portal_unread"));
+        let cas = CasToken::from_cookie_unchecked("dummy=offline", "synthetic");
+        for session in [None, Some(&cas)] {
+            assert_eq!(dispatch(session, "email_unread", json!({})).await, Err(UNKNOWN.into()));
         }
     }
 
@@ -401,6 +441,12 @@ mod tests {
         for (op, args) in [
             ("get_grade",json!({"xn":65535,"xq":1})), ("get_grade",json!({"xn":2026,"xq":4})),
             ("get_grade",json!({"xn":"2026","xq":1})), ("gym_grade",Value::Null),
+            ("gym_grade",json!({"xn":2026,"allow_http":"true"})),
+            ("gym_grade",json!({"xn":65535,"allow_http":true})),
+            ("gym_grade",json!({"xn":2026,"allow_http":true,"account":"someone-else"})),
+            ("gym_appointments",json!({"allow_http":"true"})),
+            ("gym_appointments",json!({"allow_http":true,"class_id":1})),
+            ("gym_appointments",json!({"account":"someone-else"})),
             ("grade_detail",json!({"jx0404id":"abc&account=private"})),
             ("card_history",json!({"year":2026,"month":0,"history_type":"Recharge"})),
             ("card_history",json!({"year":2026,"month":9,"history_type":"Invalid"})),
@@ -435,7 +481,6 @@ mod tests {
         assert_eq!(safe_error(Other(hnu_query::cas::error::TokenExpired)), AUTH);
         assert_eq!(safe_error(Other(hdjw::error::TokenExpired)), SERVICE);
         assert_eq!(safe_error(Other(iportal::error::IPortalTokenExpired)), SERVICE);
-        assert_eq!(safe_error(Other(gym::error::TokenExpired)), SERVICE);
         assert_eq!(output::<_,Infallible>(Ok(Vec::<u8>::new())).unwrap(),json!([]));
         assert_eq!(output::<_,Infallible>(Ok(None::<u32>)).unwrap(),Value::Null);
         assert_eq!(output::<_,Infallible>(Ok(Some(0u32))).unwrap(),json!(0));
