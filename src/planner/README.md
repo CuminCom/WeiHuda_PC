@@ -13,6 +13,8 @@
 
 `xn` 是学年起始年；本科教务 `xq` 为秋1、春2，与门户内部的季节枚举不是同一种编号。失败请 reject，推荐 `{code,message}`，不要将失败包装成 `[]`。`TermInfo.week` 是**查询日期**的周次；门户放假状态不作教学周。学期边界以 `start_date/end_date` 为准；不按九月或二月反推周次。仅手动指定学年学期时允许按教学周查看，不据此编造具体日期。节次表来自锁定的 `vendor/hnu_query/docs/hdjw/time.md`。
 
+周课表按小节次对齐七天的课程。左侧从第 1 节显示到所选周最后一堂教务课程结束的节次。没有已知节次时保留第 1 节。与可见节次重合的本机日程排在对应位置，其余日程和未知节次的课程列在当天网格下方。
+
 本机事件：`{id:string,kind:"course"|"exam"|"todo",title:string,date:string,start:string,end:string,place:string,note:string}`。日期 `YYYY-MM-DD`；时间 `HH:mm`，待办可留空时间，结束时间可空。`onEvents` 接收当前账号的完整新列表；不向学校回写。
 
 ## 验证

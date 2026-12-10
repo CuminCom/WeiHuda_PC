@@ -1,6 +1,6 @@
 [package]
 name = "weihuda-desktop"
-version = "0.1.8"
+version = "1.0.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -9,6 +9,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls"] }
+semver = "1"
 hnu_query = { path = "../vendor/hnu_query", version = "=5.2.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

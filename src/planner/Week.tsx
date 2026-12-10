@@ -1,6 +1,7 @@
 import {useMemo,useState} from 'react';
-import {addDays,calendarWeek,conflicts,courseDetails,courseSlots,dayNames,readCourses,readExtra,readTerm,semester,sunday,termLabel,termText,validDate,weekDates,type Call,type Entry,type ExtraCourse,type Semester} from './model';
+import {addDays,calendarWeek,courseDetails,courseSlots,readCourses,readExtra,readTerm,semester,sunday,termLabel,termText,validDate,weekDates,type Call,type Entry,type ExtraCourse,type Semester} from './model';
 import {Entries,SchedulePanel,Sources} from './parts';
+import {Timetable} from './Timetable';
 import {ops,useQuery} from './query';
 function extraEntry(c:ExtraCourse,i:number):Entry {
   return {id:`extra:${i}`,kind:'course',title:c.course_name,source:'本科教务 · 无课表课程',timeText:'未排入课表',place:'',spans:[],details:courseDetails(c)};
@@ -34,14 +35,8 @@ export function Week({call,today,locals,select}: {call:Call;today:string;locals:
     </SchedulePanel>
     <SchedulePanel title={sem ? `第 ${week} 周` : holiday ? '假期日程' : '七天课表'}
       kicker="WEEK AT A GLANCE" meta="周日 → 周六" sources={[{name: '本科课表', result: classes, waiting: wait}]}>
-      <div className="pl-week-scroll" tabIndex={0} role="region" aria-label="七天课表，可横向滚动"><div className="pl-week-grid">{dayNames.map((day,i)=>{
-        const date=dates[i]; const items:Entry[]=[...slots.filter(s=>s.week===week && s.day===i).map(s=>({...s,date})),...(date ? locals.filter(e=>e.date===date) : [])];
-        const marked=conflicts(items);
-        return <section className={'pl-day'+(date===today?' pl-day-now':'')} key={day} aria-label={`${day}${date ? ` ${date}` : ''}`}>
-          <h3>{day}{date===today && <small>今天</small>}</h3><div className="pl-day-date">{date ? date.slice(5) : match || holiday ? '校历范围外' : '日期未核实'}</div>
-          <Entries compact items={items} marked={marked} onSelect={select} empty={date || (!match && !holiday) ? (classes.state==='ready' ? '无已排课程' : holiday ? '无本机安排' : '课表未确认') : '日期未确认'}/>
-        </section>;
-      })}</div></div><p className="pl-muted">教务课程与本机日程并列显示。标记「时间冲突」的安排可逐项打开查看。</p>
+      <Timetable courses={slots.filter(slot => slot.week === week)} locals={locals} dates={dates} today={today}
+        datedWeek={match || holiday} empty={classes.state === 'ready' ? '无已排课程' : holiday ? '无本机安排' : '课表未确认'} select={select}/>
     </SchedulePanel>
     <SchedulePanel title="无课表课程" kicker="本科教务" sources={[{name: '无课表课程', result: extras, waiting: wait}]}>
       <Entries items={(extras.value || []).map(extraEntry)} onSelect={select} empty={extras.state==='ready'?'该学期没有无课表课程。':undefined}/>

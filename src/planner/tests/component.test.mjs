@@ -86,6 +86,123 @@ test('周课表七列、可键盘查看冲突、手选历史学期不推算公�
   await page.getByRole('button',{name:'下一教学周'}).click();await expect(page.getByRole('heading',{name:'第 15 周'})).toBeVisible();await expect(grid.getByText('无已排课程')).toHaveCount(7);
   await page.getByText('手动选择学期',{exact:true}).click();await page.getByLabel('学年起始年').fill('2023');await page.getByRole('button',{name:'查看学期'}).click();await expect(grid.getByText('日期未核实')).toHaveCount(7);await expect(page.getByText('手选学期的校历未核实。',{exact:false})).toBeVisible();
 });
+
+const weeklyGrid = page => page.getByRole('region', {name:'七天课表，可横向滚动'});
+const periodLabels = grid => grid.locator('.pl-period-axis [data-period]');
+const periodLabel = (grid, period) => grid.locator(`.pl-period-axis [data-period="${period}"]`);
+const courseFor = (title, week, day, time) => ({
+  ...c, course_id:title, course_name:title, schedule:[{...c.schedule[0], week, day, time}],
+});
+
+async function assertPeriods(grid, lastPeriod) {
+  const expected = Array.from({length:lastPeriod}, (_, index) => String(index + 1));
+  await expect(periodLabels(grid)).toHaveCount(lastPeriod);
+  const periods = await periodLabels(grid).evaluateAll(labels => labels.map(label => label.dataset.period));
+  assert.deepEqual(periods, expected);
+}
+
+async function bounds(locator) {
+  await expect(locator).toBeVisible();
+  const rect = await locator.boundingBox();
+  assert.ok(rect, '可见的课表元素应有布局尺寸');
+  return rect;
+}
+
+function assertSamePosition(actual, expected, message) {
+  assert.ok(Math.abs(actual - expected) <= 2, `${message}（${actual} 与 ${expected} 像素）`);
+}
+
+test('周课表按节次对齐、跨节占行，切换教学周时从第一节保留至最晚一节', async ctx => {
+  const page = await open(ctx, {...current, page:'week'}, {get_class_table:[
+    courseFor('周日跨节课', 14, 7, [3, 4]),
+    courseFor('周一第三节', 14, 1, [3]),
+    courseFor('周一第四节', 14, 1, [4]),
+    courseFor('周六晚课', 14, 6, [11, 12]),
+    courseFor('次周末节课', 15, 2, [7, 8]),
+  ]});
+  const grid = weeklyGrid(page);
+  const days = grid.getByRole('region', {name:/^周[日一二三四五六]( |$)/});
+  await expect(days).toHaveCount(7);
+  for (const [index, weekday] of ['周日', '周一', '周二', '周三', '周四', '周五', '周六'].entries()) {
+    await expect(days.nth(index)).toHaveAccessibleName(new RegExp(`^${weekday}( |$)`));
+  }
+
+  await assertPeriods(grid, 12);
+  const last = periodLabel(grid, 12);
+  await expect(last).toBeVisible();
+  await expect(last).toContainText('21:35');
+  await expect(last).toContainText('22:20');
+
+  const across = await bounds(days.nth(0).getByRole('button', {name:/周日跨节课/}));
+  const third = await bounds(days.nth(1).getByRole('button', {name:/周一第三节/}));
+  const fourth = await bounds(days.nth(1).getByRole('button', {name:/周一第四节/}));
+  const evening = await bounds(days.nth(6).getByRole('button', {name:/周六晚课/}));
+  const firstLabel = await bounds(periodLabel(grid, 1));
+  const thirdLabel = await bounds(periodLabel(grid, 3));
+  const fourthLabel = await bounds(periodLabel(grid, 4));
+  const eleventhLabel = await bounds(periodLabel(grid, 11));
+  const twelfthLabel = await bounds(last);
+
+  assert.ok(across.x < third.x && third.x < evening.x, '课程应分别位于对应的星期列');
+  assert.ok(third.y >= firstLabel.y + firstLabel.height, '第三节之前应为第一、二节留出位置');
+  assertSamePosition(across.y, third.y, '不同日期的第三节应从同一高度开始');
+  assertSamePosition(fourth.y - third.y, fourthLabel.y - thirdLabel.y, '单节课程应按节次逐行排列');
+  assert.ok(third.y + third.height <= fourth.y + 2, '第三节的单节课程应在第四节开始前结束');
+  assertSamePosition(across.y + across.height, fourth.y + fourth.height, '跨节课程应占满第三、四节');
+  assertSamePosition(evening.y - third.y, eleventhLabel.y - thirdLabel.y, '晚课应从第十一节开始');
+  assert.ok(Math.abs(evening.y - eleventhLabel.y) <= 5, '晚课顶部应贴合第十一节行的顶部');
+  assert.ok(Math.abs(evening.y + evening.height - twelfthLabel.y - twelfthLabel.height) <= 5, '晚课底部应贴合第十二节行的底部');
+
+  await page.getByRole('button', {name:'下一教学周'}).click();
+  await expect(page.getByRole('heading', {name:'第 15 周'})).toBeVisible();
+  await expect(days.nth(2).getByRole('button', {name:/次周末节课/})).toBeVisible();
+  await expect(grid.getByRole('button', {name:/周六晚课/})).toHaveCount(0);
+  await assertPeriods(grid, 8);
+  await expect(periodLabel(grid, 1)).toBeVisible();
+  await expect(periodLabel(grid, 8)).toBeVisible();
+
+  await page.getByRole('button', {name:'下一教学周'}).click();
+  await expect(page.getByRole('heading', {name:'第 16 周'})).toBeVisible();
+  await assertPeriods(grid, 1);
+  await expect(periodLabel(grid, 1)).toBeVisible();
+  await expect(days.getByRole('heading', {level:3})).toHaveCount(7);
+});
+
+test('周课表对齐落在节次内的本机日程，节次外的日程仍可查看', async ctx => {
+  const page = await open(ctx, {...current, page:'week'}, {get_class_table:[
+    courseFor('第一节教务课', 14, 2, [1]),
+    courseFor('第三节教务课', 14, 2, [3]),
+  ]});
+  const grid = weeklyGrid(page);
+  const monday = grid.getByRole('region', {name:/^周一 /});
+  const dialog = page.getByRole('dialog');
+  const addPlan = async (title, start, end) => {
+    await page.getByRole('button', {name:'＋ 新建日程'}).click();
+    await dialog.getByLabel('名称').fill(title);
+    await dialog.getByLabel('日期').fill('2026-12-07');
+    await dialog.getByLabel('开始时间').fill(start);
+    await dialog.getByLabel('结束时间（可选）').fill(end);
+    await dialog.getByRole('button', {name:'保存日程'}).click();
+  };
+  await assertPeriods(grid, 3);
+  await addPlan('第三节本机计划', '10:05', '10:30');
+  await addPlan('第八节本机计划', '17:00', '17:30');
+  await addPlan('节次外本机计划', '18:00', '18:30');
+  const local = await bounds(monday.getByRole('button', {name:/第三节本机计划/}));
+  const course = await bounds(grid.getByRole('button', {name:/第三节教务课/}));
+  assertSamePosition(local.y, course.y, '落在第三节内的本机日程应与第三节教务课对齐');
+  await assertPeriods(grid, 3);
+  const latePlan = await bounds(monday.getByRole('button', {name:/第八节本机计划/}));
+  const lastLabel = await bounds(periodLabel(grid, 3));
+  const axisEnd = lastLabel.y + lastLabel.height;
+  assert.ok(latePlan.y >= axisEnd, '较晚的本机日程应显示在当天第三节下方');
+  const offGridPlan = monday.getByRole('button', {name:/节次外本机计划/});
+  const offGrid = await bounds(offGridPlan);
+  assert.ok(offGrid.y >= axisEnd, '节次外日程应显示在当天的节次轴下方');
+  await offGridPlan.click();
+  await expect(dialog).toContainText('18:00');
+});
+
 test('门户失败仍可查询实验、编辑本地日程；切号后不泄露，删除需二次确认',async ctx=>{
   const page=await open(ctx,current,{get_term_info:{failure:'network: 超时'},get_lab_schedule:[{seat:'1',name:'独立实验',course:'实验课',teacher:'教师',week:14,day:1,date_time:'2026-12-07T13:00:00',place:'实验室',phone:null,email:null}]});
   await expect(page.getByRole('region',{name:'下一节课'})).toContainText('独立实验');await expect(page.getByText(/校历 · 学校网络不可达/).first()).toBeVisible();

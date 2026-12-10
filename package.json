@@ -1,6 +1,6 @@
 {
   "name": "weihuda-desktop",
-  "version": "0.1.8",
+  "version": "1.0.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "desktop": "tauri dev",
     "installer": "pwsh -NoProfile -File scripts/source-archive.ps1 && tauri build --bundles nsis",
+    "installer:release": "node scripts/installer-release.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {

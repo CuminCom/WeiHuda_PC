@@ -1,13 +1,31 @@
 import {useEffect, useId, useRef, useState, type ReactNode} from 'react';
 import {kindName, order, readCalendar, validateEvent, type Call, type Entry, type LocalEvent} from './model';
 import {useQuery, type Result} from './query';
-export function Entries({items,marked,onSelect,empty,showDate=false,compact=false}: {items:Entry[];marked?:Set<string>;onSelect:(e:Entry)=>void;empty?:string;showDate?:boolean;compact?:boolean}) {
-  return items.length ? <ul className={'pl-entries'+(compact?' pl-compact':'')}>{[...items].sort(order).map(e=><li key={e.id}>
-    <button className={`pl-entry pl-${e.kind}`} type="button" onClick={()=>onSelect(e)}>
-      <span className="pl-etime">{showDate && <span>{e.date || '日期待定'} · </span>}{e.timeText}</span>
-      <span className="pl-ename">{e.title}{e.periodLabel && <small className="pl-period">{e.periodLabel}</small>}</span><span className="pl-eloc">{e.place || (e.kind==='todo'?'本机待办':'地点未公布')}</span>
-      <span className="pl-tags"><span>{e.localId ? '自定' : ''}{kindName[e.kind]}</span>{marked?.has(e.id) && <b>时间冲突</b>}</span>
-    </button></li>)}</ul> : empty ? <p className="pl-empty">{empty}</p> : null;
+export function EntryButton({item, onSelect, marked, showDate=false, timetable=false}: {
+  item: Entry; onSelect: (e: Entry) => void; marked?: boolean; showDate?: boolean; timetable?: boolean;
+}) {
+  const location = timetable && item.localId
+    ? ['本机', item.place].filter(Boolean).join(' · ')
+    : item.place || (item.kind === 'todo' ? '本机待办' : '地点未公布');
+  return <button className={`pl-entry pl-${item.kind}`} type="button" onClick={() => onSelect(item)}>
+    {!timetable && <span className="pl-etime">{showDate && <span>{item.date || '日期待定'} · </span>}{item.timeText}</span>}
+    <span className="pl-ename">{item.title}{!timetable && item.periodLabel && <small className="pl-period">{item.periodLabel}</small>}</span>
+    <span className="pl-eloc">{location}</span>
+    {timetable && <span className="pl-timetable-meta">{item.localId ? item.timeText : `${item.periodLabel} · ${item.timeText}`}</span>}
+    {(!timetable || marked) && <span className="pl-tags">
+      {!timetable && <span>{item.localId ? '自定' : ''}{kindName[item.kind]}</span>}
+      {marked && <b>时间冲突</b>}
+    </span>}
+  </button>;
+}
+export function Entries({items, marked, onSelect, empty, showDate=false, compact=false}: {
+  items: Entry[]; marked?: Set<string>; onSelect: (e: Entry) => void; empty?: string; showDate?: boolean; compact?: boolean;
+}) {
+  return items.length ? <ul className={'pl-entries' + (compact ? ' pl-compact' : '')}>
+    {[...items].sort(order).map(item => <li key={item.id}>
+      <EntryButton item={item} marked={marked?.has(item.id)} onSelect={onSelect} showDate={showDate}/>
+    </li>)}
+  </ul> : empty ? <p className="pl-empty">{empty}</p> : null;
 }
 export function Panel({title,kicker,children,tools}: {title:string;kicker?:string;children:ReactNode;tools?:ReactNode}) {
   return <section className="pl-panel"><div className="pl-panel-head"><div>{kicker && <div className="pl-kicker">{kicker}</div>}<h2>{title}</h2></div>{tools}</div>{children}</section>;

@@ -4,6 +4,7 @@ import {Services} from './services/Services';
 import {Icon} from './ui/Icon';
 import {Landscape} from './ui/Landscape';
 import {DiagnosticsPanel} from './ui/DiagnosticsPanel';
+import {UpdateNotice, UpdatesPanel, useUpdates} from './ui/Updates';
 import {diagnostics} from './ui/diagnostics';
 import {clearQueryMemory} from './queryMemory';
 import {saveReport} from './bridge';
@@ -63,13 +64,14 @@ const options: {key: Exclude<keyof Prefs, 'allowHttpQueries'>; title: string; ca
   {key:'exams', title:'近期考试', caption:'在首页单独显示考试摘要。'},
   {key:'labs', title:'大物实验', caption:'在首页单独显示实验安排。'},
 ];
-function Settings({s, profile, onPrefs, http, onClear, blocked}: {
+function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
   s: Session;
   profile: Profile;
   onPrefs: (p: Prefs) => void;
   http: ReturnType<typeof useHttpQueries>;
   onClear: () => void;
   blocked: boolean;
+  updates: ReturnType<typeof useUpdates>;
 }) {
   const signed = s.auth.state === 'authenticated';
   const enabled = s.auth.autoRelogin === true;
@@ -104,6 +106,7 @@ function Settings({s, profile, onPrefs, http, onClear, blocked}: {
       {http.failed && <div className="wh-setting-row" role="alert"><p>未能确认 HTTP 查询设置已生效。</p><button type="button" className="wh-btn wh-outline" onClick={http.retry}>重试应用设置</button></div>}
     </section>
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div></section>
+    <UpdatesPanel updates={updates}/>
     <DiagnosticsPanel saveReport={saveReport}/>
     <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>
     <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。成绩和账单不写入本机记录。验证码不保存。</p></div>
@@ -115,7 +118,7 @@ class QueryBoundary extends Component<{children: ReactNode}, {failed: boolean}> 
   render() {return this.state.failed ? <div className="wh-panel wh-recover" role="alert"><h2>这个页面暂时无法显示</h2><p>其他入口仍可使用。</p><button className="wh-btn wh-outline" onClick={() => this.setState({failed:false})}>重新加载页面</button></div> : this.props.children;}
 }
 // Keyed by the auth generation: read the new owner's profile on the first render, never in a later effect.
-function Workspace({page, s, navigate}: {page: Page; s: Session; navigate: (p: Page) => void}) {
+function Workspace({page, s, navigate, updates}: {page: Page; s: Session; navigate: (p: Page) => void; updates: ReturnType<typeof useUpdates>}) {
   const signed = s.auth.state === 'authenticated';
   const owner = signed ? s.auth.account : '';
   const [initial] = useState(() => {
@@ -146,23 +149,39 @@ function Workspace({page, s, navigate}: {page: Page; s: Session; navigate: (p: P
     } catch {setFeedback('未能完成清除，请检查本机存储权限并重试。');}
   }
   return <>{feedback && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{feedback}</span></div>}
-    {page === 'settings' ? <Settings s={s} profile={profile} blocked={blocked} http={httpQueries} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call} http={httpQueries.queries} httpPending={profile.prefs.allowHttpQueries && httpQueries.pending} httpFailed={profile.prefs.allowHttpQueries && httpQueries.failed} openSettings={() => navigate('settings')}/>}</QueryBoundary>}
+    {page === 'settings' ? <Settings s={s} updates={updates} profile={profile} blocked={blocked} http={httpQueries} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call} http={httpQueries.queries} httpPending={profile.prefs.allowHttpQueries && httpQueries.pending} httpFailed={profile.prefs.allowHttpQueries && httpQueries.failed} openSettings={() => navigate('settings')}/>}</QueryBoundary>}
     {confirm && <Dialog title={signed ? '清除当前账号的本机记录？' : '清除本机所有账号的记录？'} onClose={() => setConfirm(false)}><p className="wh-dialog-intro">{signed ? `账号 ${owner} 的自定义日程将被删除，偏好将恢复默认。其他账号不会受到影响。` : '这台电脑上所有账号的自定义日程和偏好将被移除。'}此操作不可撤销，不影响学校记录。</p><div className="wh-dialog-actions"><button className="wh-btn wh-outline" autoFocus onClick={() => setConfirm(false)}>取消</button><button className="wh-btn wh-danger" onClick={clear}>确认清除</button></div></Dialog>}
   </>;
 }
 export default function App() {
   const s = useSession();
+  const updates = useUpdates();
   const [page, setPage] = useState<Page>('today');
   const main = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const firstRender = useRef(true);
+  const openUpdatePanel = useRef(false);
   const signed = s.auth.state === 'authenticated';
-  useEffect(() => {if (firstRender.current) {firstRender.current = false; return;} main.current?.scrollTo(0,0); heading.current?.focus({preventScroll:true});}, [page, signed]);
+  useEffect(() => {
+    if (firstRender.current) {firstRender.current = false; return;}
+    if (page === 'settings' && openUpdatePanel.current) {
+      openUpdatePanel.current = false;
+      const updateHeading = document.getElementById('wh-update-title');
+      if (updateHeading) {
+        updateHeading.scrollIntoView({block: 'center'});
+        updateHeading.focus({preventScroll: true});
+        return;
+      }
+    }
+    main.current?.scrollTo(0, 0);
+    heading.current?.focus({preventScroll: true});
+  }, [page, signed]);
   return <div className="wh-shell"><a className="wh-skip" href="#wh-page-heading">跳到主要内容</a><Sidebar page={page} navigate={setPage} s={s}/>
     <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i>/</i><b>{pages[page].title}</b></div><ClockDate/></header>
       <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pages[page].en}<span>/</span>{pages[page].no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pages[page].title}</h1><p>{pages[page].lead}</p></div>
         {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
-        <Workspace key={s.version} page={page} s={s} navigate={setPage}/>
+        {page !== 'settings' && <UpdateNotice updates={updates} onOpen={() => {openUpdatePanel.current = true; setPage('settings');}}/>}
+        <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>
       </div>
     </main>
     {s.loginOpen && <AuthDialog challenge={s.auth.state === 'sms'} message={s.auth.message} busy={s.busy} error={s.authError} onClose={s.close} onLogin={s.login} onVerify={s.verify}/>}

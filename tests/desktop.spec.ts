@@ -46,6 +46,10 @@ class Desktop {
   private netHttpAllowed = false;
   seen: {cmd: string; op?: string; args?: Args; owner: string; remember?: boolean}[] = [];
   savedReport='';
+  update: {version: string; canInstall: boolean} | null = null;
+  checkUpdateError = '';
+  openedRelease = '';
+  downloadUpdate?: (send: (message: Args) => Promise<void>) => Promise<void>;
   hooks = new Map<string, Hook>();
   unexpected: string[] = [];
   constructor(readonly page: Page) {}
@@ -54,6 +58,27 @@ class Desktop {
     this.seen.push({cmd, owner:this.owner, ...(cmd === 'query' && {op,args}), ...(cmd === 'login' && {remember:data.remember === true})});
     const auth = {state:'authenticated',account:this.owner,autoRelogin:this.autoRelogin};
     switch (cmd) {
+      case 'check_for_update':
+        if (Object.keys(data).length) throw new Error('Update checks must have no payload');
+        if (this.checkUpdateError) throw this.checkUpdateError;
+        return this.update;
+      case 'open_reference':
+        if (data.url !== 'https://github.com/CuminCom/WeiHuda_PC/releases/latest') throw new Error('Unexpected release URL');
+        this.openedRelease = data.url;
+        return null;
+      case 'install_update': {
+        const channelId = data.progress as number;
+        if (!this.downloadUpdate || data.version !== this.update?.version || typeof channelId !== 'number') {
+          throw new Error('Unexpected update install');
+        }
+        let index = 0;
+        const send = (value: Args) => this.page.evaluate(({id, value}) => {
+          (window as Window & {desktopChannel:(id:number,value:Args)=>void}).desktopChannel(id, value);
+        }, {id: channelId, value});
+        try {await this.downloadUpdate(message => send({index: index++, message}));}
+        finally {await send({index, end: true});}
+        return null;
+      }
       case 'save_diagnostics':this.savedReport=String(data.text);return true;
       case 'auth_status':
         if (!this.startupAuth) return this.owner ? auth : {state:'guest',account:'',autoRelogin:this.autoRelogin};
@@ -134,7 +159,21 @@ class Desktop {
       const replies: Record<string,number> = {};
       Object.defineProperty(window, 'desktopReplyCounts', {value:replies});
       Object.defineProperty(window, 'isTauri', {value:true});
-      Object.defineProperty(window, '__TAURI_INTERNALS__', {value:{invoke:async (cmd:string,args:Args = {}) => {
+      const callbacks = new Map<number, (value: Args) => void>();
+      let nextCallback = 0;
+      Object.defineProperty(window, 'desktopChannel', {value: (id: number, value: Args) => callbacks.get(id)?.(value)});
+      Object.defineProperty(window, '__TAURI_INTERNALS__', {value:{
+        transformCallback(callback: (value: Args) => void) {
+          const id = ++nextCallback;
+          callbacks.set(id, callback);
+          return id;
+        },
+        unregisterCallback(id: number) {callbacks.delete(id);},
+        invoke:async (cmd:string,args:Args = {}) => {
+        if (cmd === 'install_update') {
+          const channel = args.progress as { toJSON: () => string };
+          args = {...args, progress: Number(channel.toJSON().replace('__CHANNEL__:', ''))};
+        }
         const reply = await w.desktopTestInvoke(cmd,args);
         if (cmd === 'query') {const op = String(args.op); replies[op] = (replies[op] ?? 0) + 1;} 
         if (!reply.ok) throw reply.error;
@@ -228,7 +267,69 @@ test('guest navigation, shortcuts and keyboard', async ({page:p,desktop:d}, info
     await go(p,'今日总览');
   }
   await go(p,'设置'); await expect(p.getByRole('switch',{name:'明日安排'})).toBeDisabled();
-  expect(d.seen.map(x=>x.cmd)).toEqual(['auth_status']);
+  expect(d.seen.map(x=>x.cmd)).toEqual(['auth_status', 'check_for_update']);
+});
+
+test('startup update check offers signed in-app installation and the GitHub download', async ({page:p,desktop:d}, info) => {
+  d.update = {version: '1.0.2', canInstall: true};
+  const allowFailure = Promise.withResolvers<void>();
+  const allowInstall = Promise.withResolvers<void>();
+  let attempts = 0;
+  d.downloadUpdate = async send => {
+    await send({stage: 'downloading', percent: 37});
+    if (++attempts === 1) {
+      await allowFailure.promise;
+      throw '下载失败，请稍后重试。';
+    }
+    await allowInstall.promise;
+    await send({stage: 'verifying'});
+    await send({stage: 'installing'});
+  };
+  await d.open();
+  await expect(p.getByRole('status').filter({hasText: '微湖大 v1.0.2 已发布。'})).toBeVisible();
+  expect(d.seen.filter(x => x.cmd === 'check_for_update')).toHaveLength(1);
+  expect(d.seen.filter(x => x.cmd === 'install_update')).toHaveLength(0);
+  await p.getByRole('button', {name: '查看更新'}).click();
+  const updates = p.getByRole('region', {name: '软件更新'});
+  await expect(updates.getByRole('heading')).toBeFocused();
+  const github = updates.getByRole('link', {name: '前往 GitHub 下载'});
+  await github.click();
+  await expect.poll(() => d.openedRelease).toBe('https://github.com/CuminCom/WeiHuda_PC/releases/latest');
+  await expect(updates).toContainText('覆盖安装');
+  await capture(p, info, 'update-available');
+  await updates.getByRole('button', {name: '下载并安装'}).click();
+  await expect(updates.getByRole('progressbar')).toHaveAttribute('value', '37');
+  await expect(updates.getByRole('button', {name: '检查更新'})).toBeDisabled();
+  allowFailure.resolve();
+  await expect(updates.getByRole('status')).toHaveText('下载失败，请稍后重试。');
+  await expect(github).toBeVisible();
+  await updates.getByRole('button', {name: '重试安装'}).click();
+  await expect(updates.getByRole('progressbar')).toHaveAttribute('value', '37');
+  allowInstall.resolve();
+  await expect(updates.getByRole('status')).toHaveText('正在启动安装程序…');
+  expect(d.seen.filter(x => x.cmd === 'install_update')).toHaveLength(2);
+});
+
+test('updates fall back to GitHub and a failed background check can be retried', async ({page:p,desktop:d}) => {
+  d.checkUpdateError = '暂时无法检查更新。';
+  await d.open();
+  await expect(p.getByRole('heading', {name: '今日总览'})).toBeVisible();
+  await go(p, '设置');
+  const updates = p.getByRole('region', {name: '软件更新'});
+  await expect(updates.getByRole('status')).toHaveText('暂时无法检查更新。');
+  await expect(updates.getByRole('link', {name: '前往 GitHub 下载'})).toBeVisible();
+  d.checkUpdateError = '';
+  d.update = {version: '1.0.2', canInstall: false};
+  await updates.getByRole('button', {name: '检查更新'}).click();
+  await expect(updates.getByRole('status')).toHaveText('发现新版本 v1.0.2，可前往 GitHub 下载安装包。');
+  await expect(updates.getByRole('button', {name: '下载并安装'})).toHaveCount(0);
+  await go(p, '今日总览');
+  await p.getByRole('button', {name: '关闭更新提示'}).click();
+  await expect(p.getByRole('button', {name: '查看更新'})).toHaveCount(0);
+  await go(p, '设置');
+  await expect(updates.getByRole('status')).toContainText('v1.0.2');
+  expect(d.seen.filter(x => x.cmd === 'check_for_update')).toHaveLength(2);
+  expect(d.seen.filter(x => x.cmd === 'install_update')).toHaveLength(0);
 });
 
 test('plain browser cannot submit credentials to a school system', async ({page:p}) => {

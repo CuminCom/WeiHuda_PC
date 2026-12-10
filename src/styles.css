@@ -107,6 +107,10 @@ button:disabled, input:disabled {cursor: not-allowed}
 .wh-setting-row + .wh-setting-row {border-top: 1px solid #e8ece5}
 .wh-credential-actions {display: flex; flex-wrap: wrap; gap: 8px; flex: 0 0 auto}
 .wh-credential-actions:empty {display: none}
+.wh-update-row {flex-wrap: wrap}
+.wh-update-actions {display: flex; flex-wrap: wrap; gap: 8px}
+.wh-update-progress {display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; font-variant-numeric: tabular-nums}
+.wh-update-progress progress {max-width: 100%; height: 9px; accent-color: #345b44}
 .wh-setting-row strong {font-weight: 600; font-size: 15px}
 .wh-setting-note {display: block}
 .wh-setting-row p, .wh-setting-note {font-size: 13px; margin-top: 2px}

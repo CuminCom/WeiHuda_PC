@@ -1,4 +1,4 @@
-import {invoke,isTauri} from '@tauri-apps/api/core';
+import {invoke,isTauri,type Channel} from '@tauri-apps/api/core';
 export type Auth={state:'guest'|'authenticated'|'sms',account:string,message?:string,autoRelogin?:boolean};
 function native<T>(command:string,args?:Record<string,unknown>):Promise<T>{
  if(!isTauri())return Promise.reject(new Error('当前是浏览器预览。请打开 Windows 客户端，才能连接校园服务。'));
@@ -15,3 +15,8 @@ export const logout=()=>native<void>('logout');
 export const call=(op:string,args:Record<string,unknown>={})=>native<unknown>('query',{op,args});
 
 export const saveReport=(text:string)=>native<boolean>('save_diagnostics',{text});
+
+export type UpdateInfo = {version: string; canInstall: boolean};
+export type UpdateProgress = {stage: 'downloading'; percent: number} | {stage: 'verifying' | 'installing'};
+export const checkForUpdate = () => native<UpdateInfo | null>('check_for_update');
+export const installUpdate = (version: string, progress: Channel<UpdateProgress>) => native<void>('install_update', {version, progress});

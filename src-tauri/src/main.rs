@@ -7,6 +7,7 @@ mod vault;
 mod queries;
 mod netflow_data;
 mod netflow_native;
+mod updates;
 use credentials::CredentialVault;
 use hnu_query::cas::login::CasToken;
 use serde::Deserialize;
@@ -176,12 +177,12 @@ async fn query_with_session(op: &str, args: Value, st: &AppState) -> Result<Valu
 }
 #[tauri::command]
 fn open_reference(url:String)->Result<(),String>{
-    const APPROVED:[&str;10]=[
+    const APPROVED:[&str;11]=[
         "https://pt.hnu.edu.cn/", "https://hqfw.hnu.edu.cn/info/1010/1129.htm", "https://its.hnu.edu.cn/fwzn/xsfwlink/xywyw.htm",
         "https://jwc.hnu.edu.cn/info/1126/11943.htm","https://jwc.hnu.edu.cn/info/1172/14651.htm",
         "https://www.moe.gov.cn/jyb_xxgk/xxgk/neirong/fenlei/sxml_twyjy/twyjy_tyws/tyws_xgzc/201407/t20140708_171692.html",
         "https://www.csh.moe.edu.cn/wtzx/bz/20141226/2c909e854a84301a014a8440b4d2000f.html",
-        "https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm", "https://github.com/qnxg/hnu_query", "https://github.com/CuminCom/WeiHuda_PC"
+        "https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm", "https://github.com/qnxg/hnu_query", "https://github.com/CuminCom/WeiHuda_PC", updates::RELEASE_PAGE
     ];
     if !APPROVED.contains(&url.as_str()){return Err("未列入可信来源的链接。".into())}
     let target:Vec<u16>=url.encode_utf16().chain(Some(0)).collect();
@@ -308,6 +309,8 @@ mod traffic_permission_tests {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::PendingUpdate::default())
         .setup(|app| {
             app.manage(AppState {
                 session: Mutex::new(Session::default()),
@@ -321,6 +324,7 @@ fn main() {
             auth::auth_status, auth::login, auth::verify, auth::logout,
             auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::disable_auto_relogin,
             query, open_reference, reports::save_diagnostics,
+            updates::check_for_update, updates::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("无法启动校园桌面");

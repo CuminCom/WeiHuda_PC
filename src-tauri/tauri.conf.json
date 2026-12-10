@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "微湖大",
-  "version": "0.1.8",
+  "version": "1.0.1",
   "identifier": "org.weihuda.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,7 +25,16 @@
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data: asset:; style-src 'self' 'unsafe-inline'; frame-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'"
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/CuminCom/WeiHuda_PC/releases/latest/download/latest.json"],
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  },
   "bundle": {
+    "createUpdaterArtifacts": false,
     "active": true,
     "targets": [
       "nsis"

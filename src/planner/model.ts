@@ -73,11 +73,13 @@ export function campusClock(now = new Date()) {
 }
 export const dayNames = ['周日','周一','周二','周三','周四','周五','周六'];
 // docs/hdjw/time.md (see source/version in the UI). Do not extrapolate new period times.
-const periods: Record<number, readonly [string,string]> = {
+const periods: Partial<Record<number, readonly [string,string]>> = {
   1:['08:00','08:45'],2:['08:55','09:40'],3:['10:00','10:45'],4:['10:55','11:40'],
   5:['14:30','15:15'],6:['15:15','16:00'],7:['16:10','16:55'],8:['16:55','17:40'],
   9:['19:00','19:45'],10:['19:55','20:40'],11:['20:50','21:35'],12:['21:35','22:20'],
 };
+export const teachingPeriods = Object.entries(periods).flatMap(([period, time]) => time ? [{period: Number(period), time}] : []);
+export type PeriodRange = readonly [first: number, last: number];
 export const termText = (t:TermInfo) => `${termLabel(t)} · ${t.start_date.slice(0,10)} 至 ${t.end_date.slice(0,10)}（门户返回）`;
 export type Entry = {
   id: string; title: string; kind: 'course'|'exam'|'lab'|'todo'; source: string;
@@ -89,7 +91,7 @@ export const order = (a:Entry,b:Entry) => (a.date ?? '9999').localeCompare(b.dat
 export function courseDetails(c: CourseInfo): [string,string][] {
   return [['课程代码',c.course_id],['课程性质',c.course_type],['教师',c.teacher || '未公布'],['班级',c.class_name],['校区',c.area],['学分',String(c.credit)],['人数',String(c.people)],['备注',c.extra || '无']];
 }
-export type ClassSlot = Entry & {week:number; day:number};
+export type ClassSlot = Entry & {week:number; day:number; periodRange?:PeriodRange};
 export function courseSlots(courses: Course[]): ClassSlot[] {
   const slots: ClassSlot[] = [];
   courses.forEach((c,ci)=> c.schedule.forEach((s,si)=>{
@@ -102,11 +104,11 @@ export function courseSlots(courses: Course[]): ClassSlot[] {
     }
     if (!groups.length) groups.push([]);
     for (const g of groups) {
-      const spans = g.map(p=>periods[p]).filter(Boolean);
+      const spans = g.map(p=>periods[p]).filter(time=>time !== undefined);
       const start = spans[0]?.[0], end = spans[spans.length-1]?.[1];
       const section = g.length ? `第 ${g[0]}${g.length > 1 ? `–${g[g.length-1]}` : ''} 节` : '节次待定';
       slots.push({id:`c:${ci}:${si}:${g[0] ?? '-'}`,kind:'course',source:'本科教务',title:c.course_name,week:s.week,day:s.day%7,
-        start,end,periodLabel:section,place:s.place,timeText:start ? `${start}–${end}` : '时间未核实',spans,
+        start,end,periodLabel:section,periodRange:spans.length ? [g[0],g[g.length-1]] : undefined,place:s.place,timeText:start ? `${start}–${end}` : '时间未核实',spans,
         details:[['上课安排',`第 ${s.week} 周 · ${dayNames[s.day%7]} · ${section}`],...courseDetails(c)]});
     }
   }));
@@ -142,6 +144,10 @@ function overlaps([a,b]:readonly [string,string], [c,d]:readonly [string,string]
   if (a === b) return c === d ? a === c : c <= a && a < d;
   if (c === d) return a <= c && c < b;
   return a < d && c < b;
+}
+export function localPeriodRange(entry: Entry): PeriodRange | undefined {
+  const occupied = teachingPeriods.filter(({time}) => entry.spans.some(span => overlaps(span, time)));
+  if (occupied.length) return [occupied[0].period, occupied[occupied.length - 1].period];
 }
 export function conflicts(dayEntries: Entry[]): Set<string> {
   const marked = new Set<string>();
