@@ -1,6 +1,6 @@
 [package]
 name = "weihuda-desktop"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -9,7 +9,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls"] }
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 semver = "1"
 hnu_query = { path = "../vendor/hnu_query", version = "=5.2.2" }
 serde = { version = "1", features = ["derive"] }
@@ -21,7 +21,7 @@ windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win
 
 url = "=2.5.9"
 cookie = "=0.18.3"
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [profile.dev]
 debug = 0
