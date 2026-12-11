@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState, type FormEvent, type ReactNode} from 'react';
 import {Icon} from './Icon';
+import {retentionLabel, retentionOptions, type AutoReloginRetention} from '../privacyPolicy';
 
 export function Dialog({title, onClose, busy = false, children}: {title: string; onClose: () => void; busy?: boolean; children: ReactNode}) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -58,23 +59,28 @@ export function AuthDialog({challenge, message, busy, error, onClose, onLogin, o
   </Dialog>;
 }
 
-export function AutoReloginDialog({updating, busy, error, onClose, onSave}: {
-  updating: boolean; busy: boolean; error: string; onClose: () => void; onSave: (password: string) => void;
+export function AutoReloginDialog({updating, busy, error, retention: initialRetention, needsConsent, onClose, onSave}: {
+  updating: boolean; busy: boolean; error: string; retention?: AutoReloginRetention; needsConsent?: boolean;
+  onClose: () => void; onSave: (password: string, retention: AutoReloginRetention) => void;
 }) {
+  const [retention, setRetention] = useState<AutoReloginRetention>(initialRetention ?? 'until_logout');
+  const [consent, setConsent] = useState(updating && !needsConsent);
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
     const input = e.currentTarget.elements.namedItem('password') as HTMLInputElement;
     const password = input.value;
     input.value = '';
-    if (password) onSave(password);
+    if (password && consent) onSave(password, retention);
   }
   return <Dialog title={updating ? '更新自动登录密码' : '开启自动重新登录'} busy={busy} onClose={onClose}>
     <p className="wh-dialog-intro">密码存放在当前 Windows 用户的凭据管理器中。学校会话过期后，应用会通过 HTTPS 尝试登录一次。保存时不会向学校验证密码。</p>
     <form onSubmit={submit} autoComplete="off">
       <label className="wh-field">学校密码<input name="password" type="password" autoComplete="off" autoFocus required disabled={busy}/></label>
+      <label className="wh-field">自动重新登录期限<select value={retention} onChange={event => setRetention(event.target.value as AutoReloginRetention)} disabled={busy}>{retentionOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+      <label className="wh-check"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} disabled={busy}/><span>我已阅读当前版本的应用内隐私说明，并同意按“{retentionLabel(retention)}”保存自动登录所需数据。</span></label>
       {error && <p className="wh-form-error" role="alert">{error}</p>}
-      <button className="wh-btn wh-primary wh-wide" type="submit" disabled={busy}>{busy ? '正在保存…' : updating ? '保存新密码' : '保存密码并开启'}</button>
+      <button className="wh-btn wh-primary wh-wide" type="submit" disabled={busy || !consent}>{busy ? '正在保存…' : updating ? '保存新密码并开启' : '确认并开启自动登录'}</button>
     </form>
   </Dialog>;
 }

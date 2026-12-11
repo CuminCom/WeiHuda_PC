@@ -322,7 +322,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             auth::auth_status, auth::login, auth::verify, auth::logout,
-            auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::disable_auto_relogin,
+            auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::set_auto_relogin_retention, auth::disable_auto_relogin,
             query, open_reference, reports::save_diagnostics,
             updates::check_for_update, updates::install_update,
         ])

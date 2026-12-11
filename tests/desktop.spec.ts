@@ -41,8 +41,8 @@ function queryData(op: string, args: Args, owner: string) {
 }
 class Desktop {
   owner = ''; pending = ''; requireSMS = false;
-  autoRelogin = false; startupAuth: {state:string;account:string;message?:string;autoRelogin?:boolean} | null = null;
-  resumeAuth: {state:string;account:string;message?:string;autoRelogin?:boolean} | null = null;
+  autoRelogin = false; autoReloginRetention = 'until_logout'; startupAuth: {state:string;account:string;message?:string;autoRelogin?:boolean;autoReloginRetention?:string} | null = null;
+  resumeAuth: {state:string;account:string;message?:string;autoRelogin?:boolean;autoReloginRetention?:string} | null = null;
   private netHttpAllowed = false;
   seen: {cmd: string; op?: string; args?: Args; owner: string; remember?: boolean}[] = [];
   savedReport='';
@@ -56,7 +56,7 @@ class Desktop {
   private async invoke(cmd: string, data: Args) {
     const op = String(data.op), args = data.args as Args;
     this.seen.push({cmd, owner:this.owner, ...(cmd === 'query' && {op,args}), ...(cmd === 'login' && {remember:data.remember === true})});
-    const auth = {state:'authenticated',account:this.owner,autoRelogin:this.autoRelogin};
+    const auth = {state:'authenticated',account:this.owner,autoRelogin:this.autoRelogin,autoReloginRetention:this.autoReloginRetention};
     switch (cmd) {
       case 'check_for_update':
         if (Object.keys(data).length) throw new Error('Update checks must have no payload');
@@ -86,11 +86,14 @@ class Desktop {
         this.pending = this.startupAuth.state === 'sms' ? this.startupAuth.account : '';
         return this.startupAuth;
       case 'enable_auto_relogin':
-        if (!this.owner || data.password !== PASSWORD || Object.keys(data).length !== 1) throw new Error('Unexpected credential settings payload');
-        this.autoRelogin = true; return true;
+        if (!this.owner || data.password !== PASSWORD || !['until_logout','days_30','days_90'].includes(String(data.retention)) || data.privacyPolicyVersion !== '2026-12-11') throw new Error('Unexpected credential settings payload');
+        this.autoRelogin = true; this.autoReloginRetention = String(data.retention); return {...auth,autoRelogin:true,autoReloginRetention:this.autoReloginRetention};
+      case 'set_auto_relogin_retention':
+        if (!this.owner || !['until_logout','days_30','days_90'].includes(String(data.retention)) || data.privacyPolicyVersion !== '2026-12-11') throw new Error('Unexpected retention payload');
+        this.autoReloginRetention = String(data.retention); return {...auth,autoRelogin:true,autoReloginRetention:this.autoReloginRetention};
       case 'disable_auto_relogin':
         if (Object.keys(data).length) throw new Error('Credential removal IPC must have no payload');
-        this.autoRelogin = false; return false;
+        this.autoRelogin = false; return {...auth,autoRelogin:false};
       case 'resume_login':
         if (!this.autoRelogin) return {state:'guest',account:'',message:'自动登录未开启。'};
         if (Object.keys(data).length) throw new Error('Recovery IPC must have no payload');
@@ -363,7 +366,7 @@ test('auto re-login settings save only on demand and remove stored credentials',
   await p.getByRole('button',{name:'开启自动重新登录'}).click();
   const dlg=p.getByRole('dialog',{name:'开启自动重新登录'});
   await expect(dlg).toContainText('当前 Windows 用户的凭据管理器');
-  await dlg.getByLabel('学校密码').fill(PASSWORD); await dlg.getByRole('button',{name:'保存密码并开启'}).click();
+  await dlg.getByLabel('学校密码').fill(PASSWORD); await dlg.getByRole('checkbox').check(); await dlg.getByRole('button',{name:'确认并开启自动登录'}).click();
   await expect(p.getByRole('button',{name:'关闭并删除密码'})).toBeVisible();
   expect(d.seen.filter(x=>x.cmd==='enable_auto_relogin')).toHaveLength(1);
   expect(d.seen.some(x=>x.cmd==='login')).toBe(false);

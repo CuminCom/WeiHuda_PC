@@ -1,4 +1,5 @@
 use super::{AppState, EXPIRED, NET, NOT_LOGGED, Session};
+use crate::vault::{now_epoch, AutoReloginPolicy, AutoReloginRetention, PRIVACY_POLICY_VERSION};
 use crate::credentials::{valid_account, valid_password};
 use hnu_query::cas::{
     login::{AccountIssue, CasToken},
@@ -10,6 +11,8 @@ use tauri::State;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+fn is_false(value: &bool) -> bool { !*value }
+
 const CODE_LIFETIME: Duration = Duration::from_secs(300);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 const CANNOT_VALIDATE: &str = "未能验证已保存的会话。连接校园网后重新打开应用，或手动登录。";
@@ -17,6 +20,8 @@ const WRONG_ACCOUNT: &str = "保存的自动登录账号与当前会话不一致
 const RECENT_RECOVERY: &str = "刚恢复的学校会话再次失效，请手动登录。";
 const RECOVERY_UNAVAILABLE: &str = "暂时无法自动重新登录。你可以手动登录，或在设置中关闭自动重新登录。";
 const UNSAVED_CREDENTIAL: &str = "未能删除保存的自动登录密码，请在设置中重试。";
+const CONSENT_REQUIRED: &str = "隐私说明已更新或自动登录期限已到期，请重新确认自动登录设置。";
+const AUTO_RELOGIN_EXPIRED: &str = "自动登录期限已到，请重新登录并重新确认。";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,18 +31,24 @@ pub struct Auth {
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'static str>,
     auto_relogin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_relogin_retention: Option<AutoReloginRetention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_relogin_expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    auto_relogin_consent_required: bool,
 }
 
 impl Auth {
     fn new(st: &AppState, state: &'static str, account: &str, message: Option<&'static str>) -> Self {
-        let saved = st.credentials.account();
-        let auto_relogin = if state == "guest" {
-            // Keep the removal control available even when the credential can't be read.
-            !matches!(saved, Ok(None))
-        } else {
-            saved.as_ref().is_ok_and(|saved| saved.as_deref() == Some(account))
-        };
-        Self { state, account: account.into(), message, auto_relogin }
+        let saved = st.credentials.account().ok().flatten();
+        let target = if state == "guest" { saved.as_deref().unwrap_or("") } else { account };
+        let credential_matches = !target.is_empty() && saved.as_deref() == Some(target);
+        let policy = st.vault.auto_relogin().ok().flatten();
+        let relevant = policy.as_ref().filter(|policy| policy.account == target);
+        let auto_relogin = credential_matches && relevant.is_some_and(|policy| policy.is_usable(target, now_epoch(), PRIVACY_POLICY_VERSION));
+        let consent_required = credential_matches && !auto_relogin;
+        Self { state, account: account.into(), message, auto_relogin, auto_relogin_retention: relevant.map(|policy| policy.retention), auto_relogin_expires_at: relevant.and_then(|policy| policy.expires_at), auto_relogin_consent_required: consent_required }
     }
 }
 
@@ -175,6 +186,16 @@ async fn recover(
     if session.last_auto_attempt.is_some_and(|last| last.elapsed() < RECOVERY_INTERVAL) {
         return guest(st, session, Some(RECENT_RECOVERY));
     }
+    if let Some(expected) = recovery.account.as_deref() {
+        let policy = st.vault.auto_relogin().ok().flatten();
+        if policy.as_ref().is_some_and(|policy| policy.account == expected && policy.expires_at.is_some_and(|expires_at| now_epoch() >= expires_at)) {
+            let _ = st.credentials.clear();
+            let _ = st.vault.clear_auto_relogin();
+            return guest(st, session, Some(AUTO_RELOGIN_EXPIRED));
+        }
+        let usable = policy.is_some_and(|policy| policy.is_usable(expected, now_epoch(), PRIVACY_POLICY_VERSION));
+        if !usable { return guest(st, session, Some(CONSENT_REQUIRED)); }
+    }
     let (account, password) = match st.credentials.load() {
         Ok(Some(saved)) => saved,
         Ok(None) => return Auth::new(st, "guest", "", session.guest_message),
@@ -252,7 +273,10 @@ async fn startup(
     let mut recovery = Recovery { account: None, remember: false };
     if let Some(saved) = saved {
         let account = saved.token.stu_id().to_owned();
-        let auto_saved = st.credentials.account().is_ok_and(|cred| cred.as_deref() == Some(&account));
+        if saved.auto_relogin.as_ref().is_some_and(|policy| policy.account == account && policy.expires_at.is_some_and(|expires_at| now_epoch() >= expires_at)) {
+            st.credentials.clear()?;
+        }
+        let auto_saved = st.credentials.account().is_ok_and(|cred| cred.as_deref() == Some(&account)) && saved.auto_relogin.as_ref().is_some_and(|policy| policy.is_usable(&account, now_epoch(), PRIVACY_POLICY_VERSION));
         if saved.remember || auto_saved {
             match check(&saved.token).await {
                 TicketState::Valid => return activate(st, &mut session, saved.token, &account, saved.remember, false).await,
@@ -265,13 +289,17 @@ async fn startup(
         } else {
             // An auto-only session from a removed or different credential is not reusable.
             recovery.account = Some(account);
+            if saved.auto_relogin.is_some() { session.guest_message = Some(CONSENT_REQUIRED); }
         }
-        st.vault.clear()?;
+        st.vault.clear_session()?;
     }
     Ok(recover(st, &mut session, recovery, start).await)
 }
 
 pub(super) async fn expire_session(st: &AppState, session: &mut Session) {
+    let keep_auto_policy = session.active.as_ref().is_some_and(|token| {
+        st.vault.auto_relogin().ok().flatten().is_some_and(|policy| policy.is_usable(token.stu_id(), now_epoch(), PRIVACY_POLICY_VERSION))
+    });
     let recovery = session.active.as_ref().map(|token| Recovery {
         account: Some(token.stu_id().to_owned()),
         remember: session.remember,
@@ -279,7 +307,7 @@ pub(super) async fn expire_session(st: &AppState, session: &mut Session) {
     session.clear(&st.generation).await;
     // An expired ticket cannot pass the startup probe. A local deletion failure
     // should not hide the authentication error that triggers recovery.
-    let _ = st.vault.clear();
+    if !keep_auto_policy { let _ = st.vault.clear_session(); }
     session.recovery = recovery;
     session.guest_message = Some(EXPIRED);
 }
@@ -357,7 +385,7 @@ async fn clear_login(st: &AppState, forget_password: bool) -> Result<Auth, Strin
     let mut session = st.session.lock().await;
     session.startup_checked = true;
     session.clear(&st.generation).await;
-    let cleared_session = st.vault.clear();
+    let cleared_session = if forget_password { st.vault.clear() } else { st.vault.clear_session() };
     if forget_password {
         st.credentials.clear()?;
         session.last_auto_attempt = None;
@@ -376,42 +404,68 @@ pub async fn logout(st: State<'_, AppState>) -> Result<(), String> {
     clear_login(&st, true).await.map(|_| ())
 }
 
-async fn save_password(st: &AppState, password: Zeroizing<String>) -> Result<bool, String> {
+async fn save_password_with_policy(st: &AppState, password: Zeroizing<String>, retention: AutoReloginRetention, privacy_policy_version: String) -> Result<Auth, String> {
     let epoch = st.generation.load(Ordering::SeqCst);
     let mut session = st.session.lock().await;
     if st.generation.load(Ordering::SeqCst) != epoch { return Err(NOT_LOGGED.into()); }
-    let token = session.active.as_ref().ok_or(NOT_LOGGED)?;
+    let token = session.active.as_ref().ok_or(NOT_LOGGED)?.clone();
     if !valid_password(&password) { return Err("请输入有效的学校密码。".into()); }
     if !session.remember {
-        st.vault.save(token, false)?;
+        st.vault.save(&token, false)?;
     }
     // An auto-only ticket can only be restored when the matching opt-in credential exists.
     st.credentials.save(token.stu_id(), &password)?;
+    let policy = AutoReloginPolicy::new(token.stu_id(), retention, now_epoch(), &privacy_policy_version);
+    if let Err(error) = st.vault.save_auto_relogin(policy) { let _ = st.credentials.clear(); return Err(error); }
     session.last_auto_attempt = None;
-    Ok(true)
+    let account = token.stu_id().to_owned();
+    Ok(Auth::new(st, "authenticated", &account, None))
+}
+
+#[cfg(test)]
+async fn save_password(st: &AppState, password: Zeroizing<String>) -> Result<bool, String> {
+    save_password_with_policy(st, password, AutoReloginRetention::UntilLogout, PRIVACY_POLICY_VERSION.into()).await.map(|_| true)
 }
 
 #[tauri::command]
-pub async fn enable_auto_relogin(password: String, st: State<'_, AppState>) -> Result<bool, String> {
-    save_password(&st, Zeroizing::new(password)).await
+pub async fn enable_auto_relogin(password: String, retention: AutoReloginRetention, privacy_policy_version: String, st: State<'_, AppState>) -> Result<Auth, String> {
+    if privacy_policy_version != PRIVACY_POLICY_VERSION { return Err(CONSENT_REQUIRED.into()); }
+    save_password_with_policy(&st, Zeroizing::new(password), retention, privacy_policy_version).await
 }
 
-async fn forget_password(st: &AppState) -> Result<bool, String> {
-    let _session = st.session.lock().await;
-    // Metadata from versions before this setting is restored as manual opt-in.
-    let cleared_ticket = match st.vault.read() {
-        Ok(None) => Ok(()),
-        Ok(Some(saved)) if saved.remember => Ok(()),
-        _ => st.vault.clear(),
-    };
+async fn forget_password_inner(st: &AppState) -> Result<(String, String), String> {
+    let session = st.session.lock().await;
+    let state = if session.active.is_some() { "authenticated" } else { "guest" };
+    let account = session.active.as_ref().map_or("", |token| token.stu_id()).to_owned();
     st.credentials.clear()?;
-    cleared_ticket?;
-    Ok(false)
+    st.vault.clear_auto_relogin()?;
+    Ok((state.to_owned(), account))
+}
+
+#[cfg(test)]
+async fn forget_password(st: &AppState) -> Result<bool, String> {
+    forget_password_inner(st).await.map(|_| false)
+}
+
+async fn forget_password_auth(st: &AppState) -> Result<Auth, String> {
+    let (state, account) = forget_password_inner(st).await?;
+    Ok(Auth::new(st, if state == "authenticated" { "authenticated" } else { "guest" }, &account, None))
 }
 
 #[tauri::command]
-pub async fn disable_auto_relogin(st: State<'_, AppState>) -> Result<bool, String> {
-    forget_password(&st).await
+pub async fn disable_auto_relogin(st: State<'_, AppState>) -> Result<Auth, String> {
+    forget_password_auth(&st).await
+}
+
+#[tauri::command]
+pub async fn set_auto_relogin_retention(retention: AutoReloginRetention, privacy_policy_version: String, st: State<'_, AppState>) -> Result<Auth, String> {
+    if privacy_policy_version != PRIVACY_POLICY_VERSION { return Err(CONSENT_REQUIRED.into()); }
+    let session = st.session.lock().await;
+    let token = session.active.as_ref().ok_or(NOT_LOGGED)?.clone();
+    let existing = st.vault.auto_relogin()?.ok_or_else(|| CONSENT_REQUIRED.to_string())?;
+    if existing.account != token.stu_id() { return Err(CONSENT_REQUIRED.into()); }
+    st.vault.save_auto_relogin(AutoReloginPolicy::new(token.stu_id(), retention, now_epoch(), &privacy_policy_version))?;
+    Ok(Auth::new(&st, "authenticated", token.stu_id(), None))
 }
 
 #[cfg(test)]

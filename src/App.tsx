@@ -12,6 +12,7 @@ import {AuthDialog, AutoReloginDialog, Dialog} from './ui/Dialog';
 import {clearAllProfiles, clearProfile, emptyProfile, readProfile, writeProfile, type Prefs, type Profile} from './ui/profile';
 import {useSession, type Session} from './ui/useSession';
 import {useHttpQueries} from './services/httpQueries';
+import {dateLabel, privacyPolicyVersion, retentionLabel, retentionOptions, type AutoReloginRetention} from './privacyPolicy';
 
 type Page = 'today' | 'week' | 'academic' | 'life' | 'settings';
 const pages = {
@@ -75,6 +76,8 @@ function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
 }) {
   const signed = s.auth.state === 'authenticated';
   const enabled = s.auth.autoRelogin === true;
+  const consentRequired = s.auth.autoReloginConsentRequired === true;
+  const retention = s.auth.autoReloginRetention ?? 'until_logout';
   const [credentialOpen, setCredentialOpen] = useState(false);
   function openCredential() {
     s.clearAutoReloginError();
@@ -83,16 +86,17 @@ function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
   return <div className="wh-settings">
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="person"/><h2>学校账号</h2></div><div className="wh-setting-row"><div><strong>{signed ? s.auth.account : '尚未登录'}</strong><p>{signed ? '退出会清除学校会话和自动登录密码。' : '连接校园网或学校 VPN 后，使用学校账号登录。'}</p></div>{signed ? <button className="wh-btn wh-outline" disabled={s.busy} onClick={() => void s.end()}>退出登录</button> : <LoginButton s={s}/>}</div></section>
     <section className="wh-panel" aria-labelledby="auto-relogin-heading">
-      <div className="wh-panel-title"><Icon name="shield"/><h2 id="auto-relogin-heading">自动重新登录</h2><span className="wh-badge">{enabled ? '已开启' : '已关闭'}</span></div>
+      <div className="wh-panel-title"><Icon name="shield"/><h2 id="auto-relogin-heading">自动重新登录</h2><span className="wh-badge">{enabled ? '已开启' : consentRequired ? '需重新确认' : '已关闭'}</span></div>
       <div className="wh-setting-row">
-        <p>默认关闭。开启后，当前 Windows 用户的凭据管理器会保存学校密码。学校要求二次验证时，仍需手动输入验证码。</p>
+        <div><p>默认关闭。开启后，当前 Windows 用户的凭据管理器会保存学校密码。学校要求二次验证时，仍需手动输入验证码。</p>{enabled && <p className="wh-setting-note">当前期限：{retentionLabel(retention)}{dateLabel(s.auth.autoReloginExpiresAt) ? `，截至 ${dateLabel(s.auth.autoReloginExpiresAt)}` : ''}。</p>}{consentRequired && <p className="wh-form-note">隐私说明已更新。重新确认前不会自动使用已保存的密码。</p>}</div>
         <div className="wh-credential-actions">
-          {signed && <button type="button" className="wh-btn wh-outline" onClick={openCredential} disabled={s.busy || s.retryExit}>{enabled ? '更新自动登录密码' : '开启自动重新登录'}</button>}
+          {signed && <button type="button" className="wh-btn wh-outline" onClick={openCredential} disabled={s.busy || s.retryExit}>{enabled ? '更新自动登录密码' : consentRequired ? '重新确认并开启' : '开启自动重新登录'}</button>}
           {enabled && <button type="button" className="wh-btn wh-outline" disabled={s.busy || s.retryExit} onClick={() => void s.changeAutoRelogin()}>关闭并删除密码</button>}
         </div>
       </div>
+      {enabled && <div className="wh-setting-row"><label className="wh-field wh-inline-field">自动重新登录期限<select value={retention} disabled={s.busy || s.retryExit} onChange={event => void s.changeAutoReloginRetention(event.target.value as AutoReloginRetention)}>{retentionOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label></div>}
       {!credentialOpen && s.autoReloginError && <p className="wh-form-error" role="alert">{s.autoReloginError}</p>}
-      {credentialOpen && signed && <AutoReloginDialog updating={enabled} busy={s.busy} error={s.autoReloginError} onClose={() => {setCredentialOpen(false); s.clearAutoReloginError();}} onSave={async password => {if (await s.changeAutoRelogin(password)) setCredentialOpen(false);}}/>}
+      {credentialOpen && signed && <AutoReloginDialog updating={enabled} retention={retention} needsConsent={consentRequired} busy={s.busy} error={s.autoReloginError} onClose={() => {setCredentialOpen(false); s.clearAutoReloginError();}} onSave={async (password, nextRetention) => {if (await s.changeAutoRelogin(password, nextRetention)) setCredentialOpen(false);}}/>}
     </section>
     <section className="wh-panel"><div className="wh-panel-title"><Icon name="today"/><h2>首页偏好</h2><span className="wh-badge">{signed ? '仅当前账号' : '登录后可设置'}</span></div>{options.map(x => <label key={x.key} className="wh-setting-row wh-switch-row"><span><strong>{x.title}</strong><span className="wh-setting-note">{x.caption}</span></span><input aria-label={x.title} type="checkbox" role="switch" className="wh-switch" checked={profile.prefs[x.key]} disabled={!signed || blocked} onChange={e => onPrefs({...profile.prefs, [x.key]:e.target.checked})}/></label>)}</section>
     <section className="wh-panel">
@@ -105,7 +109,7 @@ function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
       {http.pending && <div className="wh-setting-row" role="status">正在应用 HTTP 查询设置…</div>}
       {http.failed && <div className="wh-setting-row" role="alert"><p>未能确认 HTTP 查询设置已生效。</p><button type="button" className="wh-btn wh-outline" onClick={http.retry}>重试应用设置</button></div>}
     </section>
-    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div></section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div><details className="wh-privacy"><summary>应用内隐私说明 · 版本 {privacyPolicyVersion}</summary><div className="wh-privacy-body"><p>微湖大是只读的本机客户端，不建立自有账号服务器。学校账号只用于向学校服务发起本人查询。</p><ul><li><strong>自动登录：</strong>只有你在登录后单独开启并确认，应用才会把学校密码保存到当前 Windows 用户的凭据管理器；可选直到自行退出、30 天或 90 天。期限从开启、修改期限或更新密码时重新计算。</li><li><strong>学校会话：</strong>可选保留有效会话，使用 Windows 用户加密保护；退出登录、关闭自动登录、会话失效或到期后会清除相应本机数据。</li><li><strong>本机记录：</strong>自定义日程和账号偏好按账号保存在本机。此处的“清除本机记录”只删除这些内容；查询结果只在本次运行的内存中保存。</li><li><strong>诊断日志：</strong>仅内存保留最近 150 条脱敏记录，不自动上传；可在下方关闭、清空或主动导出。导出的文本文件由你在 Windows 中自行删除。</li><li><strong>隐私说明更新：</strong>应用会记录你已确认的说明版本；内容涉及数据类别、保存期限、自动登录或删除方式变化时，下一次使用自动登录前需要重新确认。</li></ul><p className="wh-setting-note">删除路径：关闭并删除自动登录密码、退出登录、清除本机记录、清空诊断日志；卸载前建议先完成这些操作。</p></div></details></section>
     <UpdatesPanel updates={updates}/>
     <DiagnosticsPanel saveReport={saveReport}/>
     <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>

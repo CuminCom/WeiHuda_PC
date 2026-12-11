@@ -136,7 +136,8 @@ button:disabled, input:disabled {cursor: not-allowed}
 .wh-icon-btn {display: inline-grid; place-items: center; width: 30px; height: 30px; background: transparent; border: 0; border-radius: 5px; color: inherit}
 .wh-icon-btn:hover {background: #102b2010}
 .wh-field {display: grid; gap: 5px; font-size: 13px; color: #3a5142; font-weight: 600; margin-bottom: 15px}
-.wh-field input {width: 100%; color: var(--wh-ink); background: #fff; font-weight: 400; font-size: 15px; padding: 9px 12px; border: 1px solid #b9c9b9; border-radius: 6px}
+.wh-field input, .wh-field select {width: 100%; color: var(--wh-ink); background: #fff; font-weight: 400; font-size: 15px; padding: 9px 12px; border: 1px solid #b9c9b9; border-radius: 6px}
+.wh-inline-field {min-width: min(360px,100%); margin: 0}
 .wh-check {font-size: 13px; display: flex; align-items: center; gap: 7px}
 .wh-check input {accent-color: var(--wh-green); width: 15px; height: 15px; margin: 0}
 .wh-form-note {font-size: 12px; color: var(--wh-muted); margin: 5px 0 18px 22px}
@@ -200,5 +201,11 @@ button:disabled, input:disabled {cursor: not-allowed}
 .wh-about summary {cursor: pointer; width: fit-content; color: #355a44}
 .wh-about summary svg {vertical-align: middle; margin: 0 6px 2px 3px}
 .wh-about p {max-width: 72ch; margin: 8px 0 0 22px}
+.wh-privacy {border-top: 1px solid var(--wh-line); padding: 14px 0 10px; color: var(--wh-muted); font-size: 13px}
+.wh-privacy summary {cursor: pointer; width: fit-content; color: #355a44; font-weight: 600}
+.wh-privacy-body {max-width: 78ch; margin: 10px 0 0 22px; line-height: 1.65}
+.wh-privacy-body p {margin: 8px 0}
+.wh-privacy-body ul {margin: 8px 0; padding-left: 20px}
+.wh-privacy-body li + li {margin-top: 6px}
 .wh-brand small {white-space: nowrap}
 @media (min-width:801px) and (max-width:1150px) {.wh-brand {gap: 9px}.wh-brand small {font-size: 8px; letter-spacing: .11em}}

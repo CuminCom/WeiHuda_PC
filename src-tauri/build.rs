@@ -1,7 +1,7 @@
 fn main() {
     let manifest = tauri_build::AppManifest::new().commands(&[
         "auth_status", "login", "verify", "logout", "resume_login", "clear_session",
-        "enable_auto_relogin", "disable_auto_relogin", "query", "open_reference", "save_diagnostics",
+        "enable_auto_relogin", "set_auto_relogin_retention", "disable_auto_relogin", "query", "open_reference", "save_diagnostics",
         "check_for_update", "install_update",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))

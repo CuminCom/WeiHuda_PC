@@ -64,8 +64,9 @@ export function useHttpQueries(signed: boolean, enabled: boolean, call: Call) {
     if (!signed) return;
     let live = true;
     let queries: ReturnType<typeof startHttpQueries> | undefined;
-    // Defer IPC until a StrictMode effect probe has been cleaned up.
-    void Promise.resolve().then(async () => {
+    // Defer IPC until a StrictMode effect probe has been cleaned up. A timer
+    // also gives an auth-state replacement time to run its effect cleanup.
+    const timer = window.setTimeout(() => void (async () => {
       if (!live) return;
       try {
         const result = enabled ? await call('net_http_enable', {confirmed: true}) : await call('net_http_disable', {});
@@ -76,8 +77,8 @@ export function useHttpQueries(signed: boolean, enabled: boolean, call: Call) {
       } catch {
         if (live) setPermission({call, enabled, attempt, failed: true});
       }
-    });
-    return () => {live = false; queries?.close();};
+    })(), 0);
+    return () => {live = false; window.clearTimeout(timer); queries?.close();};
   }, [signed, enabled, call, attempt]);
 
   const current = permission?.call === call && permission.enabled === enabled && permission.attempt === attempt ? permission : undefined;

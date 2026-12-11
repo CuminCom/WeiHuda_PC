@@ -1,5 +1,5 @@
 use super::*;
-use crate::{credentials::CredentialVault, vault::Vault};
+use crate::{credentials::CredentialVault, vault::{AutoReloginPolicy, AutoReloginRetention, Vault, PRIVACY_POLICY_VERSION}};
 use std::{path::PathBuf, sync::atomic::{AtomicU64, AtomicUsize}};
 use tokio::sync::Mutex;
 
@@ -64,7 +64,11 @@ async fn mark_expired(app: &AppState) {
     let mut session = app.session.lock().await;
     expire_session(app, &mut session).await;
     assert_eq!(session.active_token().err(), Some(EXPIRED));
-    assert!(app.vault.read().unwrap().is_none());
+    assert!(app.vault.read().unwrap().is_some());
+}
+
+fn set_policy(app: &AppState, retention: AutoReloginRetention, accepted_at: u64, version: &str) {
+    app.vault.save_auto_relogin(AutoReloginPolicy::new(ACCOUNT, retention, accepted_at, version)).unwrap();
 }
 
 #[tokio::test]
@@ -81,7 +85,7 @@ async fn expired_startup_ticket_restores_with_saved_password() {
         Ok(LoginStart::SignedIn(ticket("fixture=new")))
     }).await.unwrap();
     let value = serde_json::to_value(auth).unwrap();
-    assert_eq!(value, serde_json::json!({"state": "authenticated", "account": ACCOUNT, "autoRelogin": true}));
+    assert_eq!(value, serde_json::json!({"state": "authenticated", "account": ACCOUNT, "autoRelogin": true, "autoReloginRetention": "until_logout"}));
     let saved = fresh.vault.read().unwrap().unwrap();
     assert!(!saved.remember);
     assert_eq!(saved.token.cookie(), "fixture=new");
@@ -211,6 +215,39 @@ async fn automatic_login_is_scoped_to_the_expired_account() {
     let auth = resume(&app, unexpected_login).await;
     assert_eq!(auth.state, "guest");
     assert_eq!(auth.message, Some(WRONG_ACCOUNT));
+}
+
+#[tokio::test]
+async fn expired_fixed_retention_clears_saved_password_and_requires_manual_login() {
+    for retention in [AutoReloginRetention::Days30, AutoReloginRetention::Days90] {
+        let fixture = Fixture::new();
+        let app = fixture.enabled(false).await;
+        set_policy(&app, retention, 1, PRIVACY_POLICY_VERSION);
+
+        let restarted = fixture.app();
+        let auth = startup(&restarted, unexpected_check, unexpected_login).await.unwrap();
+        assert_eq!(auth.state, "guest");
+        assert_eq!(auth.message, Some(AUTO_RELOGIN_EXPIRED));
+        assert!(!auth.auto_relogin);
+        assert!(restarted.credentials.load().unwrap().is_none());
+        assert!(restarted.vault.auto_relogin().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn privacy_policy_version_change_keeps_password_but_blocks_recovery_until_consent() {
+    let fixture = Fixture::new();
+    let app = fixture.enabled(false).await;
+    set_policy(&app, AutoReloginRetention::UntilLogout, now_epoch(), "older-policy");
+
+    let restarted = fixture.app();
+    let auth = startup(&restarted, unexpected_check, unexpected_login).await.unwrap();
+    assert_eq!(auth.state, "guest");
+    assert_eq!(auth.message, Some(CONSENT_REQUIRED));
+    assert!(!auth.auto_relogin);
+    assert!(auth.auto_relogin_consent_required);
+    assert_eq!(restarted.credentials.account().unwrap().as_deref(), Some(ACCOUNT));
+    assert_eq!(restarted.vault.auto_relogin().unwrap().unwrap().privacy_policy_version, "older-policy");
 }
 
 #[test]

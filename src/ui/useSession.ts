@@ -2,6 +2,7 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import {diagnostics} from './diagnostics';
 import {clearQueryMemory} from '../queryMemory';
 import * as bridge from '../bridge';
+import {privacyPolicyVersion, type AutoReloginRetention} from '../privacyPolicy';
 
 type Auth = Awaited<ReturnType<typeof bridge.status>>;
 const guest: Auth = {state: 'guest', account: ''};
@@ -135,20 +136,39 @@ export function useSession() {
       setNotice(fallback);
     } finally { working(false); }
   }, [end, replace, working]);
-  function changeAutoRelogin(password?: string): Promise<boolean> {
+  function changeAutoRelogin(password?: string, retention: AutoReloginRetention = 'until_logout'): Promise<boolean> {
     const auth = current.current.auth;
     const enabled = password !== undefined;
     if (lock.current || retryExit || (enabled && auth.state !== 'authenticated')) return Promise.resolve(false);
     working(true); setAutoReloginError('');
-    const write = enabled ? bridge.enableAutoRelogin(password) : bridge.disableAutoRelogin();
+    const write = enabled
+      ? bridge.enableAutoRelogin(password, retention, privacyPolicyVersion)
+      : bridge.disableAutoRelogin();
     const pending = write.then(value => {
-      if (value !== enabled) return false;
-      current.current = {...current.current, auth: {...auth, autoRelogin: enabled}};
+      const next = typeof value === 'object' ? value : {...auth, autoRelogin: enabled};
+      if (typeof value !== 'object' && value !== enabled) return false;
+      current.current = {...current.current, auth: next};
       setSession(current.current);
       if (enabled) recoveredOps.current.clear();
       return true;
     }, () => false).then(ok => {
       if (!ok) setAutoReloginError(enabled ? '未能安全保存密码，请重试。' : '未能删除保存的密码，请重试。');
+      return ok;
+    }).finally(() => {credentialWrite.current = null; working(false);});
+    credentialWrite.current = pending;
+    return pending;
+  }
+  function changeAutoReloginRetention(retention: AutoReloginRetention): Promise<boolean> {
+    const auth = current.current.auth;
+    if (lock.current || retryExit || auth.state !== 'authenticated' || auth.autoRelogin !== true) return Promise.resolve(false);
+    working(true); setAutoReloginError('');
+    const pending = bridge.setAutoReloginRetention(retention, privacyPolicyVersion).then(next => {
+      current.current = {...current.current, auth: next};
+      setSession(current.current);
+      recoveredOps.current.clear();
+      return true;
+    }, () => false).then(ok => {
+      if (!ok) setAutoReloginError('未能更新自动登录期限，请重试。');
       return ok;
     }).finally(() => {credentialWrite.current = null; working(false);});
     credentialWrite.current = pending;
@@ -189,6 +209,7 @@ export function useSession() {
     login: (account: string, password: string, remember: boolean) => authenticate(() => {recoveredOps.current.clear();diagnostics.clear();return diagnostics.run('login',()=>bridge.login(account,password,remember));}),
     verify: (code: string) => authenticate(() => diagnostics.run('verify',()=>bridge.verify(code))),
     changeAutoRelogin,
+    changeAutoReloginRetention,
     clearAutoReloginError: () => setAutoReloginError(''),
   };
 }
