@@ -206,11 +206,11 @@ try {
   await expect(confirmAppointments).toHaveCount(0);
   assert.deepEqual((await appointmentCalls()).slice(3),[[compatibleAppointments,{}]]);
 
-  // Enabling the setting on another page only starts the existing network/electricity queries.
+  // Enabling the setting on another page only establishes permission.
   const electricityCalls=async()=> (await calls()).filter(([op])=>op==='electricity_compatible').length;
   const priorElectricityCalls=await electricityCalls();
   await page.evaluate(()=>window.mountServices('academic','appointments-setting-off-page',true));
-  await expect.poll(electricityCalls).toBe(priorElectricityCalls+1);
+  await expect.poll(electricityCalls).toBe(priorElectricityCalls);
   assert.equal((await appointmentCalls()).length,4);
 
   await page.evaluate(()=>window.mountServices('academic','appointments-another-account'));
@@ -297,11 +297,8 @@ try {
     await expect(monthly.locator('th[aria-sort]')).toHaveCount(1);
     await expect(sortBy(column).locator('..')).toHaveAttribute('aria-sort','descending');
   }
-  const batch=(await calls()).slice(afterConsent);
-  assert.deepEqual(batch,[
-    ['net_http_enable',{confirmed:true}],['net_usage',{}],['net_month_detail',{year:2026,month:12}],
-    ['net_day_detail',{year:2026,month:12,day:7}],['net_orders',{year:2026}],
-    ['net_overdue',{}],['net_lock',{}],['electricity_compatible',{}],
+  assert.deepEqual((await calls()).slice(afterConsent),[
+    ['net_http_enable',{confirmed:true}],['net_month_detail',{year:2026,month:12}],
   ]);
   await page.getByLabel('查询月份').fill('2026-11');
   await activeQuery();
@@ -320,7 +317,16 @@ try {
       await expect(daily.getByRole('cell',{name:'0.5 M',exact:true})).toBeVisible();
     }
   }
-  assert.deepEqual((await calls()).slice(afterConsent),[...batch,['net_month_detail',{year:2026,month:11}]]);
+  assert.deepEqual((await calls()).slice(afterConsent),[
+    ['net_http_enable',{confirmed:true}],['net_month_detail',{year:2026,month:12}],
+    ['net_month_detail',{year:2026,month:11}],['net_day_detail',{year:2026,month:12,day:7}],
+    ['net_orders',{year:2026}],['net_overdue',{}],['net_lock',{}],
+  ]);
+  const electricityBefore=await electricityCalls();
+  await btn('宿舍水电').click();
+  await expect(detailsFor('宿舍剩余电量')).toContainText('8度');
+  assert.equal(await electricityCalls(),electricityBefore+1);
+  await btn('校园网').click();
   await page.getByLabel('校园网查询项目').getByRole('button',{name:'网络账单',exact:true}).click();
   for (const quantity of ['9 G','512 M','8.5 G','256 M','¥0.00']) {
     await expect(detailsFor('网络账单').getByRole('cell',{name:quantity,exact:true})).toBeVisible();

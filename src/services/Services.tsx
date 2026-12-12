@@ -3,7 +3,7 @@ import {catalog, groups, isGymQuery, viewTitle, type Args, type Call, type Page,
 import type {Result, Row} from './presentation';
 import {queryProblem} from './errors';
 import manifest from '../../package.json' with {type:'json'};
-import {previous,storedParams,rememberParams,timeLabel,type Snapshot} from '../queryMemory';
+import {previous,storedParams,rememberParams,timeLabel,RequestCancelledError,type Snapshot} from '../queryMemory';
 import {requestService, serviceKey} from './serviceRequest';
 import type {HttpQueries} from './httpQueries';
 import {termLoader, type LoadTerm} from './termDefaults';
@@ -34,15 +34,14 @@ function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings
   const depth=frames.length;
   useEffect(()=>{if(depth>1) titleRef.current?.focus();},[depth]);
   function clear(){seq.current++;setFrames([]);}
-  async function run(step:Step, parents:Frame[], options?:{entering?:boolean;allowGymHttp?:boolean}) {
+  async function run(step:Step, parents:Frame[], options?:{allowGymHttp?:boolean}) {
     const id=++seq.current,snapshot=previous<Result>(call,serviceKey(step.op,step.args));
     setFrames([...parents,{...step,state:'busy',snapshot}]);
     try {
-      const initial = options?.entering ? http?.takeInitial(step.op, step.args) : undefined;
-      const fresh = await (initial ?? requestService(call, step.op, step.args, options));
+      const fresh = await requestService(call, step.op, step.args, options);
       if(id!==seq.current)return;
       setFrames([...parents,{...step,state:'done',snapshot:fresh}]);
-    } catch(e) {if(id===seq.current)setFrames([...parents,{...step,state:'error',snapshot,issue:queryProblem(step.op,step.args.source,e)}]);}
+    } catch(e) {if(id===seq.current && !(e instanceof RequestCancelledError))setFrames([...parents,{...step,state:'error',snapshot,issue:queryProblem(step.op,step.args.source,e)}]);}
   }
   function actionFor(row:Row): Action|undefined {
     const id=(k:string)=>typeof row[k]==='string' && (row[k] as string).trim() ? row[k] as string : undefined;
@@ -56,7 +55,7 @@ function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings
     {depth>1 && <nav className="sv-trail" aria-label="查询路径">{frames.slice(0,-1).map((f,i)=><span key={i}><button type="button" className="sv-link" onClick={()=>back(i)}>{catalog[f.op].title}</button> › </span>)}<span>{meta.title}</span></nav>}
     <div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2 ref={titleRef} tabIndex={-1}>{meta.title}</h2><p>{current?.context && <strong>{current.context} · </strong>}{meta.description}</p></div>
     {op.startsWith('lab_') && <div className="sv-lab-note"><strong>实验平台使用独立认证</strong><p>本版不接收实验平台口令。若查询受限，请在学校物理实验平台人工查看，或咨询<a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>。</p><details><summary>显示学校入口地址</summary>https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm</details></div>}
-    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} last={storedParams(paramsCall,root)} hasResult={!!current?.snapshot} onEnter={args=>void run({op:root,args,context:''},[],{entering:true})} onChange={clear} onQuery={args=>{rememberParams(paramsCall,root,args);void run({op:root,args,context:''},[]);}}/></div>
+    <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} last={storedParams(paramsCall,root)} hasResult={!!current?.snapshot} onEnter={args=>void run({op:root,args,context:''},[])} onChange={clear} onQuery={args=>{rememberParams(paramsCall,root,args);void run({op:root,args,context:''},[]);}}/></div>
     {current?.state==='busy' && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong><p>正在等待学校系统返回结果。</p></div>}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
       {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}

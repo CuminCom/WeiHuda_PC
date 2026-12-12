@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import type {Call} from './model';
 import {diagnostics} from '../ui/diagnostics';
 import {problem} from '../services/errors';
-import {cacheKey, previous, fetchOnce} from '../queryMemory';
+import {cacheKey, previous, fetchOnce, requestDisposition} from '../queryMemory';
 export const ops = {term:'get_term_info',courses:'get_class_table',extra:'get_class_table_extra',exams:'get_exam_schedule',labs:'get_lab_schedule'} as const;
 export type Result<T> = {state:'idle'|'loading'|'error'|'ready'; value?:T; time?:number; error?:string; retry?:()=>void};
 function errorCode(error: unknown) {
@@ -44,7 +44,7 @@ export function useQuery<T>(call:Call, op:string, args:Record<string,unknown>|un
       try {
         const {value,time}=await fetchOnce(request.call,ck,async()=>{const raw=await request.call(op,request.args);try{return request.read(raw);}catch(e){if(live)diagnostics.resultFormat(op);throw e;}});
         if(live) setSettled({key,value,time});
-      } catch(e) {if(live) setSettled({key,error:errorText(e,op),permanent:/restricted|invalid-args|not-logged-in/i.test(errorCode(e))});}
+      } catch(e) {if(live && requestDisposition(e)!=='cancelled') setSettled({key,error:errorText(e,op),permanent:requestDisposition(e)==='permanent'});}
     });
     return ()=>{live=false;};
   },[key,op,call,ck]);

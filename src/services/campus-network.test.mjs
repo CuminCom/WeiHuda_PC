@@ -46,8 +46,9 @@ test('campus-network queries require native consent and preserve results only wi
               return new Promise(resolve=>{window.confirm=()=>{window.httpAllowed=true;resolve(true);};});
             }
             if((op.startsWith('net_')&&op!=='net_portal_usage'||op==='electricity_compatible')&&!window.httpAllowed) throw Error('unexpected HTTP request');
-            if(window.answers[op]==='deferred')return new Promise((_,reject)=>{window.fail=()=>reject('life:net-usage:connect');});
             if(!Object.hasOwn(window.answers,op)) throw Error('unexpected query '+op);
+            if(typeof window.answers[op]==='function') return window.answers[op](args);
+            if(window.answers[op]==='deferred')return new Promise((_,reject)=>{window.fail=()=>reject('life:net-usage:connect');});
             return window.answers[op];
           };
         }
@@ -72,6 +73,7 @@ test('campus-network queries require native consent and preserve results only wi
     const protectedOps=['net_usage','net_month_detail','net_day_detail','net_orders','net_overdue','net_lock','electricity_compatible'];
     const requests=()=>page.evaluate(()=>window.calls);
     const pendingProtected=async()=> (await requests()).filter(([,op])=>protectedOps.includes(op));
+    assert.deepEqual(await pendingProtected(),[]);
     await button('校园网').click();
     await expect(result('已用流量（门户）')).toContainText('7.25 GB');
     await expect(heading('本月套餐')).toBeVisible();
@@ -95,10 +97,7 @@ test('campus-network queries require native consent and preserve results only wi
     await page.evaluate(()=>window.confirm());
     await expect(result('本月套餐')).toContainText('30%');
     await expect(result('本月套餐').getByRole('region',{name:'超额流量'})).toContainText('5 GB');
-    const batch=[['A','net_usage',{}],['A','net_month_detail',{year:2026,month:12}],
-      ['A','net_day_detail',{year:2026,month:12,day:7}],['A','net_orders',{year:2026}],
-      ['A','net_overdue',{}],['A','net_lock',{}],['A','electricity_compatible',{}]];
-    assert.deepEqual(await pendingProtected(),batch);
+    assert.deepEqual(await pendingProtected(),[['A','net_usage',{}]]);
     assert.deepEqual((await requests()).filter(([,op])=>op==='net_http_enable'),[
       ['A','net_http_enable',{confirmed:true}],['A','net_http_enable',{confirmed:true}],
     ]);
@@ -119,7 +118,14 @@ test('campus-network queries require native consent and preserve results only wi
       await expect(result(name)).toContainText(message);
       if (name==='网络账单') await expect(result(name).getByRole('cell',{name:'9 G',exact:true})).toBeVisible();
     }
-    assert.deepEqual(await pendingProtected(),[...batch,['A','net_usage',{}]]);
+    assert.deepEqual(await pendingProtected(),[
+      ['A','net_usage',{}],['A','net_usage',{}],['A','net_month_detail',{year:2026,month:12}],
+      ['A','net_day_detail',{year:2026,month:12,day:7}],['A','net_orders',{year:2026}],
+      ['A','net_overdue',{}],['A','net_lock',{}],
+    ]);
+    await button('宿舍水电').click();
+    await expect(result('宿舍剩余电量')).toContainText('8度');
+    assert.deepEqual((await pendingProtected()).filter(([,op])=>op==='electricity_compatible'),[['A','electricity_compatible',{}]]);
     await button('校园卡').click();
     await expect(button('网络账单')).toHaveCount(0);
     await button('校园网').click();
@@ -127,6 +133,25 @@ test('campus-network queries require native consent and preserve results only wi
     await expect(httpHint).toHaveCount(0);
     await page.evaluate(()=>window.fail());
     await expect(page.getByText('刷新失败，保留上次成功结果',{exact:false})).toBeVisible();
+
+    await page.evaluate(()=>{window.answers.net_usage=()=>new Promise(resolve=>{window.releaseClosed=()=>resolve({total_usage:'关闭后旧记录',upload_usage:'0GB',download_usage:'0GB',base_package_surplus:0});});});
+    await result('本月套餐').locator('..').getByRole('button',{name:'手动刷新',exact:true}).click();
+    await expect.poll(()=>page.evaluate(()=>typeof window.releaseClosed)).toBe('function');
+    const beforeClose=await pendingProtected();
+    await page.evaluate(()=>window.mount('A',false));
+    await expect.poll(async()=> (await requests()).filter(([,op])=>op==='net_http_disable').length).toBeGreaterThan(0);
+    await page.evaluate(()=>window.releaseClosed());
+    await expect(page.getByText('关闭后旧记录')).toHaveCount(0);
+    assert.deepEqual(await pendingProtected(),beforeClose);
+
+    await page.evaluate(()=>{window.answers.net_usage=()=>new Promise(resolve=>{window.releaseOld=()=>resolve({total_usage:'账号 A 旧记录',upload_usage:'0GB',download_usage:'0GB',base_package_surplus:0});});window.enable='deferred';});
+    await page.evaluate(()=>window.mount('A',true));
+    await expect(page.getByText('正在应用 HTTP 查询设置…',{exact:true})).toBeVisible();
+    await page.evaluate(()=>window.confirm());
+    await expect.poll(()=>page.evaluate(()=>typeof window.releaseOld)).toBe('function');
+    await page.evaluate(()=>window.mount('B'));
+    await page.evaluate(()=>window.releaseOld());
+    await expect(page.getByText('账号 A 旧记录')).toHaveCount(0);
 
     await page.evaluate(()=>{window.httpAllowed=false;window.mount('B');});
     await expect(heading('校园卡余额')).toBeVisible();

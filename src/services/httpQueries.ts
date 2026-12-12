@@ -1,13 +1,9 @@
 import {useEffect, useState} from 'react';
-import {campusClock} from '../planner/model';
-import {clearQueryMemory, type Snapshot} from '../queryMemory';
-import {isGymQuery, type Args, type Call, type Op} from './catalog';
-import type {Result} from './presentation';
-import {requestService, serviceKey} from './serviceRequest';
+import {clearQueryMemory} from '../queryMemory';
+import {isGymQuery, type Call} from './catalog';
 
 export type HttpQueries = {
   call: Call;
-  takeInitial: (op: Op, args: Args) => Promise<Snapshot<Result>> | undefined;
 };
 
 function startHttpQueries(call: Call) {
@@ -22,34 +18,10 @@ function startHttpQueries(call: Call) {
     check();
     return result;
   };
-  const [year, month, day] = campusClock().date.split('-').map(Number);
-  const defaults: [Op, Args][] = [
-    ['net_usage', {}],
-    ['net_month_detail', {year, month}],
-    ['net_day_detail', {year, month, day}],
-    ['net_orders', {year}],
-    ['net_overdue', {}],
-    ['net_lock', {}],
-    ['electricity', {}],
-  ];
-  const initial = new Map<string, Promise<Snapshot<Result>>>();
-  for (const [op, args] of defaults) {
-    const pending = requestService(scopedCall, op, args);
-    initial.set(serviceKey(op, args), pending);
-    // The first visit displays the same outcome, even if it failed in the background.
-    void pending.catch(() => {});
-  }
   return {
     call: scopedCall,
-    takeInitial(op: Op, args: Args) {
-      const key = serviceKey(op, args);
-      const pending = initial.get(key);
-      initial.delete(key);
-      return pending;
-    },
     close() {
       closed = true;
-      initial.clear();
       clearQueryMemory(scopedCall);
     },
   };

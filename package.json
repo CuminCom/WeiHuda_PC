@@ -11,6 +11,7 @@
     "desktop": "tauri dev",
     "installer": "pwsh -NoProfile -File scripts/source-archive.ps1 && tauri build --bundles nsis",
     "installer:release": "node scripts/installer-release.mjs",
+    "check": "pwsh -NoProfile -File scripts/check.ps1",
     "test:e2e": "playwright test"
   },
   "dependencies": {
