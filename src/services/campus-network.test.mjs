@@ -91,6 +91,8 @@ test('campus-network queries require native consent and preserve results only wi
     assert.deepEqual(await pendingProtected(),[]);
     await page.evaluate(()=>window.mount('A',false));
     await expect(httpHint).toBeVisible();
+    await expect.poll(async()=> (await requests()).filter(([,op])=>op==='net_http_disable').length).toBeGreaterThan(0);
+    await expect(page.getByText('正在应用 HTTP 查询设置…',{exact:true})).toHaveCount(0);
     await page.evaluate(()=>{window.enable='deferred';window.mount('A',true);});
     await expect(page.getByText('正在应用 HTTP 查询设置…',{exact:true})).toBeVisible();
     assert.deepEqual(await pendingProtected(),[]);
