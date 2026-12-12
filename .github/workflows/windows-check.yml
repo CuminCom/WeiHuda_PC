@@ -27,6 +27,9 @@ jobs:
         with:
           toolchain: stable-x86_64-pc-windows-msvc
 
+      - name: Prepare pinned upstream query source
+        run: pwsh -NoProfile -File scripts/prepare-upstream.ps1
+
       - name: Install locked JavaScript dependencies
         run: npm.cmd ci
 
