@@ -6,6 +6,8 @@
     "core:default", "allow-auth-status", "allow-login", "allow-verify", "allow-logout",
     "allow-resume-login", "allow-clear-session", "allow-enable-auto-relogin", "allow-set-auto-relogin-retention", "allow-disable-auto-relogin",
     "allow-query", "allow-open-reference", "allow-save-diagnostics",
-    "allow-check-for-update", "allow-install-update"
+    "allow-check-for-update", "allow-install-update",
+    "allow-plugin-catalog", "allow-plugin-list-installed", "allow-plugin-install", "allow-plugin-uninstall",
+    "allow-plugin-set-enabled", "allow-plugin-set-permission", "allow-plugin-runtime-context", "allow-plugin-capability"
   ]
 }

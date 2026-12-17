@@ -1,4 +1,4 @@
-import {Component, useEffect, useRef, useState, type ReactNode} from 'react';
+import {Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Planner, type LocalEvent} from './planner/Planner';
 import {Services} from './services/Services';
 import {Icon} from './ui/Icon';
@@ -13,16 +13,23 @@ import {clearAllProfiles, clearProfile, emptyProfile, readProfile, writeProfile,
 import {useSession, type Session} from './ui/useSession';
 import {useHttpQueries} from './services/httpQueries';
 import {dateLabel, privacyPolicyVersion, retentionLabel, retentionOptions, type AutoReloginRetention} from './privacyPolicy';
+import {NativePluginCenterAdapter} from './plugins/nativeAdapter';
+import {PluginCenter} from './plugins/center';
+import {PluginRuntimeView} from './plugins/runtime';
+import type {InstalledPlugin} from './plugins/center/types';
 
-type Page = 'today' | 'week' | 'academic' | 'life' | 'settings';
+type CorePage = 'today' | 'week' | 'academic' | 'life' | 'settings';
+type Page = CorePage | 'plugins' | 'plugin';
 const pages = {
   today: {title: '今日总览', en: 'DAILY OVERVIEW', no: '01', lead: '从这里开始，安排你的校园一天。'},
   week: {title: '周课表', en: 'WEEKLY PLANNER', no: '02', lead: '按学期与周次查看课程，整理自己的安排。'},
   academic: {title: '学业中心', en: 'ACADEMIC DESK', no: '03', lead: '课程成绩、考试与实验，集中查询。'},
   life: {title: '校园生活', en: 'CAMPUS LIFE', no: '04', lead: '校园卡、电量与网络服务，一处查看。'},
   settings: {title: '设置', en: 'PREFERENCES', no: '05', lead: '管理学校账号、查询偏好与本机记录。'},
+  plugins: {title: '插件中心', en: 'PLUGIN DIRECTORY', no: '06', lead: '按需安装校园工具，查看每个插件需要的权限。'},
+  plugin: {title: '插件', en: 'PLUGIN WORKSPACE', no: '07', lead: '插件运行在受限环境中，通过微湖大提供的能力工作。'},
 } as const;
-const workPages: Page[] = ['today', 'week', 'academic', 'life'];
+const workPages: CorePage[] = ['today', 'week', 'academic', 'life'];
 const shortcuts = [
   {page: 'week', title: '周课表', en: 'PLANNER', icon: 'week', detail: '查看一周课程与本机日程', tone: 'green'},
   {page: 'academic', title: '学业中心', en: 'ACADEMICS', icon: 'academic', detail: '查询成绩、考试与大物实验', tone: 'gold'},
@@ -37,13 +44,13 @@ function ClockDate() {
   useEffect(() => {const t = window.setInterval(() => setNow(new Date()), 60_000); return () => clearInterval(t);}, []);
   return <span className="wh-date" title="校园日期 · 北京时间"><Icon name="week" size={15}/>{new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', year:'numeric', month:'long', day:'numeric', weekday:'long'}).format(now)}</span>;
 }
-function Sidebar({page, navigate, s}: {page: Page; navigate: (p: Page) => void; s: Session}) {
+function Sidebar({page, navigate, s, installedPlugins, selectedPluginId, onSelectPlugin}: {page: Page; navigate: (p: Page) => void; s: Session; installedPlugins: InstalledPlugin[]; selectedPluginId: string; onSelectPlugin:(id:string)=>void}) {
   const signed = s.auth.state === 'authenticated';
-  const tab = (p: Page) => <button key={p} type="button" className={`wh-nav-btn${p === page ? ' is-active' : ''}`} aria-current={page === p ? 'page' : undefined} onClick={() => navigate(p)}><Icon name={p}/><span>{pages[p].title}</span></button>;
+  const tab = (p: CorePage | 'plugins') => <button key={p} type="button" className={p === page ? 'wh-nav-btn is-active' : 'wh-nav-btn'} aria-current={p === page ? 'page' : undefined} onClick={() => navigate(p)}><Icon name={p === 'plugins' ? 'puzzle' : p}/><span>{pages[p].title}</span></button>;
   return <aside className="wh-sidebar">
     <div className="wh-brand"><span className="wh-mark"><Icon name="gate" size={32}/></span><div><strong>微湖大</strong><small>HNU CAMPUS DESK</small></div></div>
-    <nav aria-label="主导航"><div className="wh-nav-label">工作台</div><div className="wh-nav-group">{workPages.map(tab)}</div><div className="wh-nav-label wh-nav-second">个人空间</div><div className="wh-nav-group">{tab('settings')}</div></nav>
-    <div className="wh-side-bottom"><div className="wh-edition"><span/>本科生桌面版<span/></div><button className="wh-account" aria-label={signed ? `管理账号 ${s.auth.account}` : '登录学校账号'} disabled={!signed && (s.busy || s.retryExit)} onClick={() => signed ? navigate('settings') : s.open()}><span className="wh-avatar"><Icon name="person" size={19}/></span><span className="wh-account-copy"><strong>{signed ? s.auth.account : '访客模式'}</strong><small>{signed ? '管理学校账号' : '登录学校账号'}</small></span><Icon name="next" size={15}/></button></div>
+    <nav aria-label="主导航"><div className="wh-nav-label">工作台</div><div className="wh-nav-group">{workPages.map(tab)}</div><div className="wh-nav-label wh-nav-second">插件</div><div className="wh-nav-group">{tab('plugins')}{installedPlugins.map(plugin => <button key={plugin.id} type="button" className={page === 'plugin' && selectedPluginId === plugin.id ? 'wh-nav-btn is-active' : 'wh-nav-btn'} aria-current={page === 'plugin' && selectedPluginId === plugin.id ? 'page' : undefined} onClick={() => onSelectPlugin(plugin.id)}><Icon name="puzzle"/><span>{plugin.name}</span></button>)}</div></nav>
+    <div className="wh-side-bottom"><div className="wh-edition"><span/>本科生桌面版<span/></div><button className="wh-account" aria-label={signed ? '管理账号 ' + s.auth.account : '设置'} onClick={() => navigate('settings')}><span className="wh-avatar"><Icon name="person" size={19}/></span><span className="wh-account-copy"><strong>{signed ? s.auth.account : '访客模式'}</strong><small>设置</small></span><Icon name="next" size={15}/></button></div>
   </aside>;
 }
 function GuestHome({s, navigate}: {s: Session; navigate: (p: Page) => void}) {
@@ -109,7 +116,7 @@ function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
       {http.pending && <div className="wh-setting-row" role="status">正在应用 HTTP 查询设置…</div>}
       {http.failed && <div className="wh-setting-row" role="alert"><p>未能确认 HTTP 查询设置已生效。</p><button type="button" className="wh-btn wh-outline" onClick={http.retry}>重试应用设置</button></div>}
     </section>
-    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，同时清空诊断日志和本次查询内存；不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div><details className="wh-privacy"><summary>应用内隐私说明 · 版本 {privacyPolicyVersion}</summary><div className="wh-privacy-body"><p>微湖大是只读的本机客户端，不建立自有账号服务器。学校账号只用于向学校服务发起本人查询。</p><ul><li><strong>自动登录：</strong>只有你在登录后单独开启并确认，应用才会把学校密码保存到当前 Windows 用户的凭据管理器；可选直到自行退出、30 天或 90 天。期限从开启、修改期限或更新密码时重新计算。</li><li><strong>学校会话：</strong>可选保留有效会话，使用 Windows 用户加密保护；退出登录、关闭自动登录、会话失效或到期后会清除相应本机数据。</li><li><strong>本机记录：</strong>自定义日程和账号偏好按账号写入浏览器的 localStorage，仅限本应用自己的命名空间，按账号隔离，但这部分没有加密；不要把它当作凭据安全存储。查询结果和查询参数只在本次运行的内存中保存，退出或换号后清除。</li><li><strong>清除与导出：</strong>“清除本机记录”会删除本应用的日程和偏好，并清空诊断日志与查询内存；不会删除学校会话或自动登录密码。诊断日志不自动上传，可在下方预览、复制、另存为文本或清空；导出的文件由你在 Windows 中自行删除。</li><li><strong>卸载：</strong>卸载前请先退出登录、关闭并删除自动登录密码、清除本机记录并删除已导出的诊断文本；卸载程序不会替你检查或清理所有用户文件。</li><li><strong>隐私说明更新：</strong>应用会记录你已确认的说明版本；内容涉及数据类别、保存期限、自动登录或删除方式变化时，下一次使用自动登录前需要重新确认。</li></ul></div></details></section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，同时清空诊断日志和本次查询内存；不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div><details className="wh-privacy"><summary>应用内隐私说明 · 版本 {privacyPolicyVersion}</summary><div className="wh-privacy-body"><p>微湖大不建立自有账号服务器。常规个人查询为只读；插件只能通过客户端明确提供并由你授权的业务能力访问数据。涉及学校写入时，必须先显示本次操作摘要并由你确认；插件不能使用通用网络请求、Cookie、文件或系统接口。</p><ul><li><strong>自动登录：</strong>只有你在登录后单独开启并确认，应用才会把学校密码保存到当前 Windows 用户的凭据管理器；可选直到自行退出、30 天或 90 天。期限从开启、修改期限或更新密码时重新计算。</li><li><strong>学校会话：</strong>可选保留有效会话，使用 Windows 用户加密保护；退出登录、关闭自动登录、会话失效或到期后会清除相应本机数据。</li><li><strong>本机记录：</strong>自定义日程和账号偏好按账号写入浏览器的 localStorage，仅限本应用自己的命名空间，按账号隔离，但这部分没有加密；不要把它当作凭据安全存储。查询结果和查询参数只在本次运行的内存中保存，退出或换号后清除。</li><li><strong>清除与导出：</strong>“清除本机记录”会删除本应用的日程和偏好，并清空诊断日志与查询内存；不会删除学校会话或自动登录密码。诊断日志不自动上传，可在下方预览、复制、另存为文本或清空；导出的文件由你在 Windows 中自行删除。</li><li><strong>卸载：</strong>卸载前请先退出登录、关闭并删除自动登录密码、清除本机记录并删除已导出的诊断文本；卸载程序不会替你检查或清理所有用户文件。</li><li><strong>隐私说明更新：</strong>应用会记录你已确认的说明版本；内容涉及数据类别、保存期限、自动登录或删除方式变化时，下一次使用自动登录前需要重新确认。</li></ul></div></details></section>
     <UpdatesPanel updates={updates}/>
     <DiagnosticsPanel saveReport={saveReport}/>
     <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>
@@ -122,7 +129,12 @@ class QueryBoundary extends Component<{children: ReactNode}, {failed: boolean}> 
   render() {return this.state.failed ? <div className="wh-panel wh-recover" role="alert"><h2>这个页面暂时无法显示</h2><p>其他入口仍可使用。</p><button className="wh-btn wh-outline" onClick={() => this.setState({failed:false})}>重新加载页面</button></div> : this.props.children;}
 }
 // Keyed by the auth generation: read the new owner's profile on the first render, never in a later effect.
-function Workspace({page, s, navigate, updates}: {page: Page; s: Session; navigate: (p: Page) => void; updates: ReturnType<typeof useUpdates>}) {
+function PluginEntry({plugin,pluginId,adapter,onManage}:{plugin?:InstalledPlugin;pluginId:string;adapter:NativePluginCenterAdapter;onManage:()=>void}) {
+  if (!plugin) return <section className="wh-plugin-state"><strong>插件未安装</strong><p>此入口对应的插件已卸载或不可用。</p><button className="wh-btn wh-outline" onClick={onManage}>打开插件中心</button></section>;
+  if (!plugin.enabled) return <section className="wh-plugin-state"><strong>插件已停用</strong><p>打开插件中心并启用后即可使用。</p><button className="wh-btn wh-outline" onClick={onManage}>管理插件</button></section>;
+  return <PluginRuntimeView key={pluginId} adapter={adapter} pluginId={pluginId} onClose={onManage}/>;
+}
+function Workspace({page, s, navigate, updates}: {page: CorePage; s: Session; navigate: (p: Page) => void; updates: ReturnType<typeof useUpdates>}) {
   const signed = s.auth.state === 'authenticated';
   const owner = signed ? s.auth.account : '';
   const [initial] = useState(() => {
@@ -160,12 +172,23 @@ function Workspace({page, s, navigate, updates}: {page: Page; s: Session; naviga
 export default function App() {
   const s = useSession();
   const updates = useUpdates();
+  const pluginAdapter = useMemo(() => new NativePluginCenterAdapter(), []);
+  const [installedPlugins, setInstalledPlugins] = useState<InstalledPlugin[]>([]);
   const [page, setPage] = useState<Page>('today');
+  const [selectedPluginId, setSelectedPluginId] = useState('');
   const main = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const firstRender = useRef(true);
   const openUpdatePanel = useRef(false);
   const signed = s.auth.state === 'authenticated';
+  useEffect(() => {
+    let current = true;
+    void pluginAdapter.getInstalled().then(items => {if (current) setInstalledPlugins(items);}).catch(() => {if (current) setInstalledPlugins([]);});
+    return () => {current = false;};
+  }, [pluginAdapter]);
+  const pageInfo = page === 'plugin' ? {...pages.plugin, title: installedPlugins.find(item => item.id === selectedPluginId)?.name ?? pages.plugin.title, lead: installedPlugins.find(item => item.id === selectedPluginId)?.enabled ? '由微湖大宿主渲染界面；插件仅能使用已授权的业务能力。' : pages.plugin.lead} : pages[page];
+  function selectPlugin(id:string) {setSelectedPluginId(id);setPage('plugin');}
+  const onInstalledChange = useCallback((items:InstalledPlugin[]) => {setInstalledPlugins(items);if(page === 'plugin' && selectedPluginId && !items.some(item => item.id === selectedPluginId)){setSelectedPluginId('');setPage('plugins');}},[page,selectedPluginId]);
   useEffect(() => {
     if (firstRender.current) {firstRender.current = false; return;}
     if (page === 'settings' && openUpdatePanel.current) {
@@ -180,12 +203,12 @@ export default function App() {
     main.current?.scrollTo(0, 0);
     heading.current?.focus({preventScroll: true});
   }, [page, signed]);
-  return <div className="wh-shell"><a className="wh-skip" href="#wh-page-heading">跳到主要内容</a><Sidebar page={page} navigate={setPage} s={s}/>
-    <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i>/</i><b>{pages[page].title}</b></div><ClockDate/></header>
-      <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pages[page].en}<span>/</span>{pages[page].no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pages[page].title}</h1><p>{pages[page].lead}</p></div>
+  return <div className="wh-shell"><a className="wh-skip" href="#wh-page-heading">跳到主要内容</a><Sidebar page={page} navigate={setPage} s={s} installedPlugins={installedPlugins} selectedPluginId={selectedPluginId} onSelectPlugin={selectPlugin}/>
+    <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i>/</i><b>{pageInfo.title}</b></div><ClockDate/></header>
+      <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pageInfo.en}<span>/</span>{pageInfo.no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pageInfo.title}</h1><p>{pageInfo.lead}</p></div>
         {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
         {page !== 'settings' && <UpdateNotice updates={updates} onOpen={() => {openUpdatePanel.current = true; setPage('settings');}}/>}
-        <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>
+        {page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={installedPlugins.find(item => item.id === selectedPluginId)} pluginId={selectedPluginId} adapter={pluginAdapter} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
       </div>
     </main>
     {s.loginOpen && <AuthDialog challenge={s.auth.state === 'sms'} message={s.auth.message} busy={s.busy} error={s.authError} onClose={s.close} onLogin={s.login} onVerify={s.verify}/>}

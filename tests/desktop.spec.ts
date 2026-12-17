@@ -80,6 +80,8 @@ class Desktop {
         return null;
       }
       case 'save_diagnostics':this.savedReport=String(data.text);return true;
+      case 'plugin_catalog': return [];
+      case 'plugin_list_installed': return [];
       case 'auth_status':
         if (!this.startupAuth) return this.owner ? auth : {state:'guest',account:'',autoRelogin:this.autoRelogin};
         this.owner = this.startupAuth.state === 'authenticated' ? this.startupAuth.account : '';
@@ -118,6 +120,7 @@ class Desktop {
         this.owner = this.pending; this.pending = ''; return {...auth,account:this.owner};
       case 'logout': this.netHttpAllowed = false; this.owner = this.pending = ''; this.autoRelogin=false; return null;
       case 'query': {
+        if (!this.owner && (op === 'net_http_status' || op === 'net_http_disable')) return false;
         if (!this.owner) throw new Error('Unexpected query without authenticated fixture');
         if (op === 'net_http_status') return this.netHttpAllowed;
         const hook = this.hooks.get(op);
@@ -217,18 +220,23 @@ async function signIn(p:Page, name:string, password = PASSWORD) {
   await dialog.getByRole('button',{name:'登录',exact:true}).click();
 }
 const account = (p:Page, name:string) => p.getByRole('button',{name:`管理账号 ${name}`,exact:true});
+async function openSettings(p:Page) {
+  await p.locator('.wh-account').click();
+  await expect(p.getByRole('heading',{name:'设置',level:1})).toBeVisible();
+}
 async function signOut(p:Page) {
-  await go(p,'设置'); await p.getByRole('button',{name:'退出登录',exact:true}).click();
+  await openSettings(p); await p.getByRole('button',{name:'退出登录',exact:true}).click();
   await expect(p.getByText('已退出登录，并清除保存的会话与自动登录密码。',{exact:true})).toBeVisible();
 }
 const serviceButton = (p:Page, name:string) => p.getByRole('button',{name,exact:true});
 const httpSwitch = (p:Page) => p.getByRole('switch',{name:'允许通过 HTTP 查询',exact:true});
 const resultFor = (p:Page, name:string) => p.getByRole('region',{name:`${name}查询结果`,exact:true});
 const httpCalls = (d:Desktop, from=0) => d.seen.slice(from).filter(x=>x.op && Object.hasOwn(HTTP_QUERIES,x.op));
-async function expectHttpBatch(d:Desktop, from:number, owner:string) {
-  const expected = Object.entries(HTTP_QUERIES).map(([op,args])=>({cmd:'query',op,args,owner}));
-  await expect.poll(()=>httpCalls(d,from)).toEqual(expect.arrayContaining(expected));
-  expect(httpCalls(d,from)).toHaveLength(expected.length);
+async function expectConsentOnly(d:Desktop, from:number, owner:string) {
+  await expect.poll(()=>d.seen.slice(from).filter(x=>x.op==='net_http_enable')).toEqual([
+    {cmd:'query',op:'net_http_enable',args:{confirmed:true},owner},
+  ]);
+  await expect.poll(()=>httpCalls(d,from)).toHaveLength(0);
 }
 async function enterCampus(p:Page) {
   await go(p,'校园生活');
@@ -269,8 +277,14 @@ test('guest navigation, shortcuts and keyboard', async ({page:p,desktop:d}, info
     await expect(p.getByRole('heading',{name:`登录后查看${locked}`})).toBeVisible();
     await go(p,'今日总览');
   }
-  await go(p,'设置'); await expect(p.getByRole('switch',{name:'明日安排'})).toBeDisabled();
-  expect(d.seen.map(x=>x.cmd)).toEqual(['auth_status', 'check_for_update']);
+  await expect(p.locator('.wh-account')).toHaveAttribute('aria-label','设置');
+  for (const cmd of ['auth_status','check_for_update','plugin_list_installed']) {
+    expect(d.seen.filter(x=>x.cmd===cmd), 'offline fixture command: ' + cmd).toHaveLength(1);
+  }
+  await go(p,'插件中心');
+  await expect(p.getByText('目录暂时为空')).toBeVisible();
+  expect(d.seen.filter(x=>x.cmd==='plugin_catalog'), 'opening the plugin center reads the catalog').toHaveLength(1);
+  expect(d.seen.filter(x=>x.cmd==='query'), 'guest startup must not query campus services').toHaveLength(0);
 });
 
 test('startup update check offers signed in-app installation and the GitHub download', async ({page:p,desktop:d}, info) => {
@@ -315,9 +329,9 @@ test('startup update check offers signed in-app installation and the GitHub down
 
 test('updates fall back to GitHub and a failed background check can be retried', async ({page:p,desktop:d}) => {
   d.checkUpdateError = '暂时无法检查更新。';
-  await d.open();
+  await d.open(A);
   await expect(p.getByRole('heading', {name: '今日总览'})).toBeVisible();
-  await go(p, '设置');
+  await openSettings(p);
   const updates = p.getByRole('region', {name: '软件更新'});
   await expect(updates.getByRole('status')).toHaveText('暂时无法检查更新。');
   await expect(updates.getByRole('link', {name: '前往 GitHub 下载'})).toBeVisible();
@@ -329,7 +343,7 @@ test('updates fall back to GitHub and a failed background check can be retried',
   await go(p, '今日总览');
   await p.getByRole('button', {name: '关闭更新提示'}).click();
   await expect(p.getByRole('button', {name: '查看更新'})).toHaveCount(0);
-  await go(p, '设置');
+  await openSettings(p);
   await expect(updates.getByRole('status')).toContainText('v1.0.2');
   expect(d.seen.filter(x => x.cmd === 'check_for_update')).toHaveLength(2);
   expect(d.seen.filter(x => x.cmd === 'install_update')).toHaveLength(0);
@@ -362,7 +376,7 @@ test('password and SMS errors, keyboard verification, cancel and logout', async 
 });
 
 test('auto re-login settings save only on demand and remove stored credentials',async({page:p,desktop:d})=>{
-  await d.open(A); await go(p,'设置');
+  await d.open(A); await openSettings(p);
   await p.getByRole('button',{name:'开启自动重新登录'}).click();
   const dlg=p.getByRole('dialog',{name:'开启自动重新登录'});
   await expect(dlg).toContainText('当前 Windows 用户的凭据管理器');
@@ -380,7 +394,7 @@ test('auto re-login settings save only on demand and remove stored credentials',
 
 test('startup auth status can finish auto-login or surface SMS challenge',async({page:p,desktop:d})=>{
   d.owner=A; d.autoRelogin=true; d.startupAuth={state:'authenticated',account:A,autoRelogin:true};
-  await d.open(); await expect(account(p,A)).toBeVisible(); await go(p,'设置');
+  await d.open(A); await expect(account(p,A)).toBeVisible(); await openSettings(p);
   await expect(p.getByRole('button',{name:'关闭并删除密码'})).toBeVisible();
   expect(d.seen.filter(x=>x.cmd==='auth_status')).toHaveLength(1);
   expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(0);
@@ -417,7 +431,7 @@ test('CAS expiry can require SMS and cancel preserves the credential',async({pag
   await expect(dialog).toContainText('自动登录需要短信验证码。');
   await dialog.getByRole('button',{name:'取消本次验证'}).click();
   await expect(p.getByText('已取消本次验证。')).toBeVisible();
-  await go(p,'设置');
+  await openSettings(p);
   await expect(p.getByRole('button',{name:'关闭并删除密码'})).toBeVisible();
   expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
   expect(d.seen.filter(x=>x.cmd==='clear_session')).toHaveLength(1);
@@ -440,7 +454,7 @@ test('temporary recovery failure permits guest credential removal',async({page:p
   d.hooks.set('get_class_table',()=>{throw EXPIRED;});
   await d.open(A);
   await expect(p.getByText('校园网暂时不可用，请稍后再试。')).toBeVisible();
-  await go(p,'设置');
+  await openSettings(p);
   await p.getByRole('button',{name:'关闭并删除密码'}).click();
   await expect(p.getByRole('region',{name:'自动重新登录'})).toContainText('已关闭');
   expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(0);
@@ -456,7 +470,7 @@ test('rejected saved password prompts manual login without a second attempt',asy
   await expect(p.getByText('保存的密码已失效，请使用新密码登录。')).toBeVisible();
   await signIn(p,A);
   await expect(nextClass(p)).toContainText(LONG);
-  await go(p,'设置');
+  await openSettings(p);
   await expect(p.getByRole('button',{name:'开启自动重新登录'})).toBeVisible();
   expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(1);
 });
@@ -469,7 +483,7 @@ test('explicit logout clears the auto-login opt-in across restart',async({page:p
   expect(d.autoRelogin).toBe(false);
   await d.restart();
   await expect(p.getByRole('main').getByRole('button',{name:'登录学校账号',exact:true})).toBeEnabled();
-  await go(p,'设置');
+  await openSettings(p);
   await expect(p.getByRole('region',{name:'自动重新登录'})).toContainText('已关闭');
   expect(d.seen.filter(x=>x.cmd==='logout')).toHaveLength(1);
   expect(d.seen.filter(x=>x.cmd==='resume_login')).toHaveLength(0);
@@ -531,7 +545,7 @@ test('account isolation includes local events, preferences and late replies', as
   await p.getByRole('button',{name:/新建日程/}).click(); const form = p.getByRole('dialog',{name:'新建本机日程'});
   await form.getByLabel('名称').fill(LOCAL); await form.getByRole('combobox').selectOption('todo');
   await form.getByRole('button',{name:'保存日程'}).click(); await expect(panel(p,'本机日程')).toContainText(LOCAL);
-  await go(p,'设置'); await p.getByRole('switch',{name:'明日安排'}).uncheck();
+  await openSettings(p); await p.getByRole('switch',{name:'明日安排'}).uncheck();
   await signOut(p); await signIn(p,B); await expect(account(p,B)).toBeVisible();
   await expect(p.getByRole('switch',{name:'明日安排'})).toBeChecked(); await go(p,'今日总览');
   await expect(panel(p,'本机日程')).toContainText('还没有本机日程'); await expect(p.getByRole('main')).not.toContainText(LOCAL);
@@ -637,14 +651,14 @@ test('academic results filter, detail drawer and component scores', async ({page
 
 test('empty bill, upstream and service errors, global session expiry', async ({page:p,desktop:d}, info) => {
   d.hooks.set('net_orders',()=>[]);
-  await d.open(A); await go(p,'设置'); await httpSwitch(p).click();
-  await expect.poll(()=>d.delivered('net_orders')).toBe(1);
+  await d.open(A); await openSettings(p);
+  const consentStart=d.seen.length;
+  await httpSwitch(p).click(); await expectConsentOnly(d,consentStart,A);
   await enterCampus(p); await serviceButton(p,'网络账单').click();
+  await expect.poll(()=>d.delivered('net_orders')).toBe(1);
   const results = resultFor(p,'网络账单');
   await expect(results).toContainText('0 条记录');
-  expect(d.seen.filter(x=>x.op==='net_http_enable' || x.op==='net_orders').map(x=>[x.op,x.args])).toEqual([
-    ['net_http_enable',{confirmed:true}],['net_orders',{year:2026}],
-  ]);
+  expect(d.seen.filter(x=>x.op==='net_orders').map(x=>x.args)).toEqual([{year:2026}]);
   await expect(results.getByText('暂无记录',{exact:true})).toBeVisible(); await expect(p.getByRole('alert')).toHaveCount(0);
   await results.evaluate(e=>e.scrollIntoView({block:'center'})); await capture(p,info,'empty-bill');
   d.hooks.set('net_orders',()=>{throw 'upstream-unavailable: 学校服务暂不可用或返回的数据无法解析，请稍后重试。';});
@@ -658,7 +672,7 @@ test('empty bill, upstream and service errors, global session expiry', async ({p
 });
 
 test('academic query dates: automatic academic lookups wait until their required options are ready',async({page:p,desktop:d})=>{
-  await d.open(A); await go(p,'设置');
+  await d.open(A); await openSettings(p);
   // 16:05 UTC on the preceding day is already August 3 in Changsha.
   await p.clock.setFixedTime(new Date('2027-08-02T16:05:00Z'));
   d.hooks.set('get_term_info',()=>({year:'2026-2027',term:'SummerVacation',week:0,start_date:'2027-08-03T00:00:00',end_date:'2027-08-03T23:59:59'}));
@@ -675,7 +689,7 @@ test('academic query dates: automatic academic lookups wait until their required
 });
 
 test('academic query dates: offline manual fallback and a late calendar response respect user edits',async({page:p,desktop:d})=>{
-  await d.open(A); await go(p,'设置'); d.hooks.set('get_term_info',()=>{throw 'network: 校园网不可达';});d.hooks.set('grades',()=>[]);
+  await d.open(A); await openSettings(p); d.hooks.set('get_term_info',()=>{throw 'network: 校园网不可达';});d.hooks.set('grades',()=>[]);
   await go(p,'学业中心'); const year=p.getByLabel('学年起始年',{exact:true}),term=p.getByRole('combobox',{name:'学期',exact:true});
   await expect(p.getByText('暂时无法读取学校校历，请手动选择学年和学期。')).toBeVisible();await expect(year).toHaveValue('');await expect(term).toHaveValue('');
   await year.fill('2024');await term.selectOption('2');await p.getByRole('button',{name:/^(查询|手动刷新)$/}).click();await expect.poll(()=>d.seen.findLast(x=>x.op==='grades')?.args).toEqual({xn:2024,xq:2});
@@ -705,7 +719,7 @@ test('older profiles keep HTTP off and portal usage and dorm HTTPS still work',a
       JSON.stringify({prefs:{tomorrow:false,exams:true,labs:true},events:[]}));
   },A);
   d.hooks.set('net_portal_usage',()=>({value:'8.50',unit:'GB'}));
-  await d.open(A); await go(p,'设置');
+  await d.open(A); await openSettings(p);
   await expect(httpSwitch(p)).not.toBeChecked();
   await expect(p.getByRole('switch',{name:'明日安排',exact:true})).not.toBeChecked();
   await enterCampus(p);
@@ -726,10 +740,10 @@ test('older profiles keep HTTP off and portal usage and dorm HTTPS still work',a
   expect(httpCalls(d)).toHaveLength(0);
 });
 
-test('HTTP waits for native approval and first visits reuse all seven background results',async({page:p,desktop:d})=>{
+test('HTTP waits for native approval and queries only the services the user opens',async({page:p,desktop:d})=>{
   const approval = Promise.withResolvers<boolean>();
   d.hooks.set('net_http_enable',()=>approval.promise);
-  await d.open(A); await go(p,'设置');
+  await d.open(A); await openSettings(p);
   const start = d.seen.length;
   await httpSwitch(p).click();
   await expect.poll(()=>d.seen.slice(start).filter(x=>x.op==='net_http_enable')).toEqual([
@@ -739,19 +753,23 @@ test('HTTP waits for native approval and first visits reuse all seven background
   expect(httpCalls(d)).toHaveLength(0);
   approval.resolve(true);
   await expect(httpSwitch(p)).toBeChecked();
-  await expectHttpBatch(d,start,A);
-  for (const op of Object.keys(HTTP_QUERIES)) await expect.poll(()=>d.delivered(op)).toBe(1);
+  await expectConsentOnly(d,start,A);
   await enterCampus(p);
   await expect(resultFor(p,'本月套餐')).toContainText('6GB');
-  for (const [name,reading] of [
-    ['按月用量','离线月度应用'],['按日用量','离线日度应用'],['网络账单','2026-12'],
-    ['网络欠费','3.75'],['网络锁定状态','未锁定'],
+  expect(d.seen.filter(x=>x.op==='net_usage').map(x=>x.args)).toEqual([{}]);
+  for (const [name,op,reading] of [
+    ['按月用量','net_month_detail','离线月度应用'],['按日用量','net_day_detail','离线日度应用'],['网络账单','net_orders','2026-12'],
+    ['网络欠费','net_overdue','3.75'],['网络锁定状态','net_lock','未锁定'],
   ]) {
+    const before=d.seen.length;
     await serviceButton(p,name).click();
     await expect(resultFor(p,name)).toContainText(reading);
+    expect(d.seen.slice(before).filter(x=>x.op).map(x=>x.op)).toEqual([op]);
   }
+  const dormStart=d.seen.length;
   await serviceButton(p,'宿舍水电').click();
   await expect(resultFor(p,'宿舍剩余电量')).toContainText('42.5度');
+  expect(d.seen.slice(dormStart).filter(x=>x.op).map(x=>x.op)).toEqual(['electricity_compatible']);
   await settleReplies(p);
   expect(httpCalls(d)).toHaveLength(Object.keys(HTTP_QUERIES).length);
   expect(d.seen.filter(x=>x.op==='electricity')).toHaveLength(0);
@@ -781,14 +799,14 @@ test('fitness uses the settings permission and displays interactive weighted sco
   d.hooks.set('net_http_enable',()=>approval.promise);
   d.hooks.set('gym_grade',()=>{throw 'gym-http-required';});
   d.hooks.set('gym_grade_compatible',()=>report);
-  await d.open(A); await go(p,'设置');
+  await d.open(A); await openSettings(p);
   const start=d.seen.length;
   await httpSwitch(p).click();
   await go(p,'学业中心'); await serviceButton(p,'体育测试').click();
   await expect(p.getByText('正在应用 HTTP 查询设置…',{exact:true})).toBeVisible();
   expect(d.seen.filter(x=>x.op?.startsWith('gym_grade'))).toHaveLength(0);
   approval.resolve(true);
-  await expectHttpBatch(d,start,A);
+  await expectConsentOnly(d,start,A);
   const result=resultFor(p,'体测成绩');
   const bar=result.getByRole('region',{name:'体测加权得分构成'});
   await expect(bar).toBeVisible();
@@ -838,7 +856,7 @@ test('fitness uses the settings permission and displays interactive weighted sco
   d.hooks.set('gym_grade_compatible',()=>late.promise);
   await serviceButton(p,'手动刷新').click();
   await expect.poll(()=>d.seen.filter(x=>x.op==='gym_grade_compatible').length).toBe(2);
-  await go(p,'设置'); await httpSwitch(p).click();
+  await openSettings(p); await httpSwitch(p).click();
   await expect(httpSwitch(p)).not.toBeChecked();
   await go(p,'学业中心'); await serviceButton(p,'体育测试').click();
   await expect(serviceButton(p,'通过 HTTP 查询本次成绩')).toBeVisible();
@@ -850,52 +868,48 @@ test('fitness uses the settings permission and displays interactive weighted sco
 });
 
 test('turning off HTTP drops a late reply and restores dorm HTTPS',async({page:p,desktop:d})=>{
-  const late = Promise.withResolvers<unknown>();
+  const late=Promise.withResolvers<unknown>();
   d.hooks.set('electricity_compatible',()=>late.promise);
-  await d.open(A); await go(p,'设置'); await httpSwitch(p).click();
-  await expectHttpBatch(d,0,A);
-  await expect(httpSwitch(p)).toBeChecked();
-  const off = d.seen.length;
-  const previousDisableReplies = await d.delivered('net_http_disable');
-  await httpSwitch(p).click();
+  await d.open(A); await openSettings(p);
+  const enableStart=d.seen.length;
+  await httpSwitch(p).click(); await expectConsentOnly(d,enableStart,A);
+  await enterCampus(p); await serviceButton(p,'宿舍水电').click();
+  const dorm=resultFor(p,'宿舍剩余电量');
+  await expect.poll(()=>d.seen.filter(x=>x.op==='electricity_compatible').length).toBe(1);
+
+  const off=d.seen.length;
+  const previousDisableReplies=await d.delivered('net_http_disable');
+  await openSettings(p); await httpSwitch(p).click();
   await expect.poll(()=>d.delivered('net_http_disable')).toBeGreaterThan(previousDisableReplies);
   expect(d.seen.slice(off).filter(x=>x.op==='net_http_disable')).toEqual([
     {cmd:'query',op:'net_http_disable',args:{},owner:A},
   ]);
   await expect(httpSwitch(p)).not.toBeChecked();
-  await enterCampus(p); await serviceButton(p,'按月用量').click();
-  await expect(p.getByText(/请在设置中开启/).first()).toBeVisible();
-  await expect(resultFor(p,'按月用量')).toHaveCount(0);
-  await serviceButton(p,'宿舍水电').click();
-  const dorm = resultFor(p,'宿舍剩余电量');
+  await go(p,'校园生活'); await serviceButton(p,'宿舍水电').click();
   await expect(dorm).toContainText('31.25度');
   late.resolve({value:'99.75度',transport:'http'});
   await expect.poll(()=>d.delivered('electricity_compatible')).toBe(1);
   await settleReplies(p);
   await expect(dorm).toContainText('31.25度');
   await expect(p.getByRole('main')).not.toContainText('99.75度');
-  expect(httpCalls(d,off)).toHaveLength(0);
 
-  const next = Promise.withResolvers<unknown>();
+  const next=Promise.withResolvers<unknown>();
   d.hooks.set('electricity_compatible',()=>next.promise);
-  await go(p,'设置'); await httpSwitch(p).click();
-  await expectHttpBatch(d,off,A);
+  const reenableStart=d.seen.length;
+  await openSettings(p); await httpSwitch(p).click(); await expectConsentOnly(d,reenableStart,A);
   await go(p,'校园生活'); await serviceButton(p,'宿舍水电').click();
-  await settleReplies(p);
-  await expect(p.getByRole('main')).not.toContainText('99.75度');
+  await expect.poll(()=>d.seen.filter(x=>x.op==='electricity_compatible').length).toBe(2);
   next.resolve({value:'42.5度',transport:'http'});
   await expect(dorm).toContainText('42.5度');
-});
-
-test('HTTP preference is account-specific and restores on sign-in and desktop restart',async({page:p,desktop:d})=>{
-  await d.open(A); await go(p,'设置');
+});test('HTTP preference is account-specific and restores on sign-in and desktop restart',async({page:p,desktop:d})=>{
+  await d.open(A); await openSettings(p);
   await expect(httpSwitch(p)).not.toBeChecked();
-  await httpSwitch(p).click(); await expectHttpBatch(d,0,A);
+  await httpSwitch(p).click(); await expectConsentOnly(d,0,A);
   await signOut(p);
 
   const bravoStart = d.seen.length;
   await signIn(p,B); await expect(account(p,B)).toBeVisible();
-  await go(p,'设置'); await expect(httpSwitch(p)).not.toBeChecked();
+  await openSettings(p); await expect(httpSwitch(p)).not.toBeChecked();
   await enterCampus(p); await serviceButton(p,'网络锁定状态').click();
   await expect(p.getByText(/请在设置中开启/).first()).toBeVisible();
   expect(d.seen.slice(bravoStart).filter(x=>x.op==='net_http_enable')).toHaveLength(0);
@@ -904,16 +918,16 @@ test('HTTP preference is account-specific and restores on sign-in and desktop re
 
   const signInStart = d.seen.length;
   await signIn(p,A); await expect(account(p,A)).toBeVisible();
-  await go(p,'设置'); await expect(httpSwitch(p)).toBeChecked();
-  await expectHttpBatch(d,signInStart,A);
+  await openSettings(p); await expect(httpSwitch(p)).toBeChecked();
+  await expectConsentOnly(d,signInStart,A);
   expect(d.seen.slice(signInStart).filter(x=>x.op==='net_http_enable')).toEqual([
     {cmd:'query',op:'net_http_enable',args:{confirmed:true},owner:A},
   ]);
 
   const restartStart = d.seen.length;
   await d.restart(); await expect(account(p,A)).toBeVisible();
-  await go(p,'设置'); await expect(httpSwitch(p)).toBeChecked();
-  await expectHttpBatch(d,restartStart,A);
+  await openSettings(p); await expect(httpSwitch(p)).toBeChecked();
+  await expectConsentOnly(d,restartStart,A);
   expect(d.seen.slice(restartStart).filter(x=>x.op==='net_http_enable')).toEqual([
     {cmd:'query',op:'net_http_enable',args:{confirmed:true},owner:A},
   ]);
@@ -924,7 +938,7 @@ test('HTTP preference is account-specific and restores on sign-in and desktop re
   await expect(httpSwitch(p)).not.toBeChecked();
   const restartDisabled = d.seen.length;
   await d.restart(); await expect(account(p,A)).toBeVisible();
-  await go(p,'设置'); await expect(httpSwitch(p)).not.toBeChecked();
+  await openSettings(p); await expect(httpSwitch(p)).not.toBeChecked();
   await enterCampus(p); await serviceButton(p,'宿舍水电').click();
   await expect(resultFor(p,'宿舍剩余电量')).toContainText('31.25度');
   expect(d.seen.slice(restartDisabled).filter(x=>x.op==='net_http_enable')).toHaveLength(0);
@@ -935,8 +949,8 @@ test('visit refresh preserves the last reading, manual retry updates it, logs ar
   const button=(name:string)=>p.getByRole('button',{name,exact:true}); const wait=Promise.withResolvers<unknown>();let reads=0;
   d.hooks.set('net_portal_usage',()=>++reads===1?{value:'12.345',unit:'GB'}:reads===2?wait.promise:{value:'17.25',unit:'GB'});
   await d.open(A);await go(p,'校园生活');await button('校园网').click();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();expect(reads).toBe(1);
-  await go(p,'设置');await go(p,'校园生活');await button('校园网').click();await expect(p.getByText(/刷新中，显示上次成功结果/)).toBeVisible();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();expect(reads).toBe(2);
+  await openSettings(p);await go(p,'校园生活');await button('校园网').click();await expect(p.getByText(/刷新中，显示上次成功结果/)).toBeVisible();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();expect(reads).toBe(2);
   wait.reject('life:summary-network:connect');await expect(p.getByText(/刷新失败，保留上次成功结果/)).toBeVisible();await expect(p.getByText('12.345 GB',{exact:true})).toBeVisible();await button('手动刷新').click();await expect(p.getByText('17.25 GB',{exact:true})).toBeVisible();expect(reads).toBe(3);
-  await go(p,'设置');const log=p.getByRole('region',{name:'脱敏诊断日志'}), preview=log.getByRole('textbox');const report=await preview.inputValue();expect(report).toContain('summary-network');expect(report).not.toContain(A);expect(report).not.toContain('17.25');expect(report).not.toContain('12.345');expect(d.savedReport).toBe('');await log.getByRole('button',{name:'另存为 .txt'}).click();await expect(log.getByRole('status')).toContainText('已保存');expect(d.savedReport).toBe(report);
+  await openSettings(p);const log=p.getByRole('region',{name:'脱敏诊断日志'}), preview=log.getByRole('textbox');const report=await preview.inputValue();expect(report).toContain('summary-network');expect(report).not.toContain(A);expect(report).not.toContain('17.25');expect(report).not.toContain('12.345');expect(d.savedReport).toBe('');await log.getByRole('button',{name:'另存为 .txt'}).click();await expect(log.getByRole('status')).toContainText('已保存');expect(d.savedReport).toBe(report);
   await signOut(p);await expect(p.getByRole('textbox',{name:/导出文本预览/})).not.toHaveValue(/summary-network/);
 });

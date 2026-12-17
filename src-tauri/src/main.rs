@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
+mod evaluation;
+mod evaluation_host;
+mod plugin_store;
 mod credentials;
 mod gym_native;
 mod reports;
@@ -10,7 +13,8 @@ mod netflow_native;
 mod updates;
 use credentials::CredentialVault;
 use hnu_query::cas::login::CasToken;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use serde_json::Value;
 use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tauri::{Manager,State};
@@ -31,6 +35,7 @@ struct Session {
     last_auto_attempt: Option<Instant>,
     traffic: Option<Arc<netflow_native::AuthorizedTraffic>>,
     gym_lifetime: Option<watch::Sender<()>>,
+    evaluation_lifetime: Option<watch::Sender<()>>,
 }
 
 impl Session {
@@ -52,6 +57,7 @@ impl Session {
         self.guest_message = None;
         generation.fetch_add(1, Ordering::SeqCst);
         self.gym_lifetime.take();
+        self.evaluation_lifetime.take();
         self.revoke_http().await;
     }
 }
@@ -60,6 +66,29 @@ struct AppState {
     generation: AtomicU64,
     vault: Vault,
     credentials: CredentialVault,
+    plugins: Option<plugin_store::PluginStore>,
+    evaluation_cache: Mutex<HashMap<(u64, String, String), CachedEvaluationTask>>,
+    evaluation_confirmations: Mutex<HashMap<String, EvaluationBatchAuthorization>>,
+}
+
+#[derive(Clone)]
+struct EvaluationBatchAuthorization {
+    plugin_id: String,
+    task_id: String,
+    batch_id: String,
+    course_ids: BTreeSet<String>,
+    session_generation: u64,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedEvaluationTask {
+    course_rows: Vec<Value>,
+    course_details: HashMap<String, Value>,
+    target_trees: HashMap<String, Value>,
+    staged_courses: BTreeSet<String>,
+    batch_id: Option<String>,
+    batch_courses: BTreeSet<String>,
 }
 
 impl AppState {
@@ -244,6 +273,9 @@ mod traffic_permission_tests {
             generation: AtomicU64::new(0),
             vault: Vault(std::path::PathBuf::new()),
             credentials: CredentialVault::new("weihuda-http-permission-fixture"),
+            plugins: None,
+            evaluation_cache: Mutex::new(HashMap::new()),
+            evaluation_confirmations: Mutex::new(HashMap::new()),
         };
         for op in ["electricity_compatible", "net_usage", "gym_grade_compatible", "gym_appointments_compatible"] {
             assert_eq!(query_with_session(op, json!({}), &st).await, Err(TRAFFIC_CONSENT.into()));
@@ -285,6 +317,9 @@ mod traffic_permission_tests {
             generation: AtomicU64::new(0),
             vault: Vault(std::path::PathBuf::new()),
             credentials: CredentialVault::new("weihuda-http-permission-fixture"),
+            plugins: None,
+            evaluation_cache: Mutex::new(HashMap::new()),
+            evaluation_confirmations: Mutex::new(HashMap::new()),
         };
         for (op, args, replacement_enabled) in [
             ("net_http_enable", json!({"confirmed": true}), false),
@@ -307,6 +342,422 @@ mod traffic_permission_tests {
 
 }
 
+const PLUGIN_TRUSTED_KEY: [u8; 32] = [0xbe, 0x38, 0x9f, 0x53, 0x80, 0x23, 0x42, 0x8d, 0xf9, 0x78, 0xb8, 0x82, 0x6e, 0xe8, 0x8f, 0x0b, 0xb4, 0x67, 0xf4, 0xc5, 0x9a, 0x7a, 0x76, 0x2f, 0x75, 0x37, 0x6b, 0xb2, 0xb9, 0x26, 0xc7, 0x43];
+const PLUGIN_CONFIRM: &str = "consent-required: 请确认本次插件管理操作。";
+const PLUGIN_LIMIT: &str = "invalid-args: 插件请求参数无效或过大。";
+const PLUGIN_EVAL_UNAVAILABLE: &str = "capability-unavailable: 此教学评价操作尚未接通。";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginWriteConfirmation { confirmed: bool }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledPluginDto { id: String, name: String, version: String, enabled: bool, granted_permissions: BTreeSet<plugin_store::Capability>, installed_at: String }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginRuntimeDto { plugin_id: String, enabled: bool, granted_permissions: BTreeSet<plugin_store::Capability>, wasm_base64: String }
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as usize;
+        let b = chunk.get(1).copied().unwrap_or(0) as usize;
+        let c = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[a >> 2] as char);
+        out.push(TABLE[((a & 3) << 4) | (b >> 4)] as char);
+        out.push(if chunk.len() > 1 { TABLE[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[c & 63] as char } else { '=' });
+    }
+    out
+}
+fn plugin_id_ok(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') }
+fn plugin_confirm(value: PluginWriteConfirmation) -> Result<(), String> { if value.confirmed { Ok(()) } else { Err(PLUGIN_CONFIRM.into()) } }
+fn installed_dto(manifest: plugin_store::Manifest, state: plugin_store::PluginState) -> InstalledPluginDto { InstalledPluginDto { id: manifest.id, name: manifest.name, version: manifest.version, enabled: state.enabled, granted_permissions: state.granted_permissions, installed_at: String::new() } }
+#[tauri::command]
+async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "系统时间无效。")?.as_secs() as i64;
+    let catalog = st.plugins.as_ref().ok_or("plugin-store-unavailable")?.fetch_catalog(now).await.map_err(|error| error.to_string())?;
+    let mut entries = Vec::with_capacity(catalog.entries.len());
+    for entry in catalog.entries {
+        let mut permissions = Vec::new();
+        let mut has_write = false;
+        for capability in &entry.manifest.permissions {
+            let (name, mode, description) = match capability {
+                plugin_store::Capability::Ui => ("ui", "read", "在微湖大内显示插件页面。"),
+                plugin_store::Capability::EvaluationRead => ("evaluation_read", "read", "读取当前账号可评价任务、课程与评价维度。"),
+                plugin_store::Capability::EvaluationStage | plugin_store::Capability::EvaluationSubmit => {
+                    if has_write { continue; }
+                    has_write = true;
+                    ("evaluation_stage", "write", "仅在你确认后暂存课程评价并提交任务。")
+                }
+            };
+            permissions.push(serde_json::json!({"capability":name,"mode":mode,"description":description}));
+        }
+        entries.push(serde_json::json!({
+            "id":entry.manifest.id,"version":entry.manifest.version,"name":entry.manifest.name,
+            "summary":entry.summary,"publisher":entry.publisher,"category":entry.category,
+            "signature":"已通过官方 Ed25519 签名验证","permissions":permissions
+        }));
+    }
+    Ok(entries)
+}
+#[tauri::command]
+fn plugin_list_installed(st: State<'_, AppState>) -> Result<Vec<InstalledPluginDto>, String> { st.plugins.as_ref().ok_or("plugin-store-unavailable")?.list().map(|xs| xs.into_iter().map(|(m,s)| installed_dto(m,s)).collect()).map_err(|e| e.to_string()) }
+#[tauri::command]
+async fn plugin_install(plugin_id: String, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> {
+    plugin_confirm(confirmation)?;
+    if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "系统时间无效。")?.as_secs() as i64;
+    let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
+    let catalog = store.fetch_catalog(now).await.map_err(|error| error.to_string())?;
+    store.download_and_install(&catalog, &plugin_id).await.map_err(|error| error.to_string())?;
+    let (manifest, state) = store.list().map_err(|error| error.to_string())?.into_iter().find(|(manifest, _)| manifest.id == plugin_id).ok_or("插件安装后状态丢失。")?;
+    Ok(installed_dto(manifest, state))
+}
+#[tauri::command]
+fn plugin_uninstall(plugin_id: String, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<(), String> { plugin_confirm(confirmation)?; if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } st.plugins.as_ref().ok_or("plugin-store-unavailable")?.uninstall(&plugin_id).map_err(|e| e.to_string()) }
+#[tauri::command]
+fn plugin_set_enabled(plugin_id: String, enabled: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> { plugin_confirm(confirmation)?; if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let (_,_,_) = st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e| e.to_string())?; let state=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.set_state(&plugin_id, enabled, st.plugins.as_ref().ok_or("plugin-store-unavailable")?.list().map_err(|e|e.to_string())?.into_iter().find(|(m,_)|m.id==plugin_id).ok_or("插件未安装")?.1.granted_permissions).map_err(|e|e.to_string())?; let (m,_,_)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; Ok(installed_dto(m,state)) }
+#[tauri::command]
+fn plugin_set_permission(plugin_id: String, capability: plugin_store::Capability, granted: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> { plugin_confirm(confirmation)?; if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let state=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.set_permission(&plugin_id, capability, granted).map_err(|e|e.to_string())?; let (m,_,_)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; Ok(installed_dto(m,state)) }
+#[tauri::command]
+fn plugin_runtime_context(plugin_id: String, st: State<'_, AppState>) -> Result<PluginRuntimeDto, String> { if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let (m,s,wasm)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; if !s.enabled { return Err("plugin-disabled: 插件未启用。".into()); } Ok(PluginRuntimeDto { plugin_id:m.id, enabled:s.enabled, granted_permissions:s.granted_permissions, wasm_base64:encode_base64(&wasm) }) }
+const EVALUATION_CONFIRMATION_TTL: Duration = Duration::from_secs(10 * 60);
+const EVALUATION_CONFIRM_REQUIRED: &str = "请先在 Windows 原生确认窗口中确认本评价批次。";
+
+fn validate_evaluation_confirmation(
+    authorization: Option<&EvaluationBatchAuthorization>,
+    token: Option<&str>,
+    plugin_id: &str,
+    task_id: &str,
+    batch_id: &str,
+    course_ids: &[String],
+    session_generation: u64,
+    now: Instant,
+) -> bool {
+    let Some(authorization) = authorization else { return false };
+    let requested: BTreeSet<String> = course_ids.iter().cloned().collect();
+    token.is_some_and(|token| !token.is_empty())
+        && authorization.plugin_id == plugin_id
+        && authorization.task_id == task_id
+        && authorization.batch_id == batch_id
+        && authorization.course_ids == requested
+        && requested.len() == course_ids.len()
+        && authorization.session_generation == session_generation
+        && authorization.expires_at > now
+}
+
+#[cfg(windows)]
+fn confirm_evaluation_batch_native(plugin_id: &str, task_id: &str, batch_id: &str, course_names: &[String]) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, IDYES};
+    let courses = course_names.iter().take(20).cloned().collect::<Vec<_>>().join("\n• ");
+    let more = if course_names.len() > 20 { format!("\n……另有 {} 门课程", course_names.len() - 20) } else { String::new() };
+    let message = format!(
+        "插件“{plugin_id}”请求提交期终评价。\n评价任务：{task_id}\n批次：{batch_id}\n课程（{} 门）：\n• {courses}{more}\n\n确认后，客户端将逐门暂存并提交以上课程。只有点击“是”才会向学校发送写入请求。",
+        course_names.len()
+    );
+    let title = "微湖大：确认评教批次";
+    let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
+}
+
+#[cfg(not(windows))]
+fn confirm_evaluation_batch_native(_: &str, _: &str, _: &str, _: &[String]) -> bool { false }
+
+fn new_evaluation_confirmation_token() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| "无法生成评教确认凭据。".to_owned())?;
+    Ok(encode_base64(&bytes))
+}
+
+#[tauri::command]
+async fn plugin_capability(plugin_id: String, capability: plugin_store::Capability, operation: String, payload: Value, st: State<'_, AppState>) -> Result<Value, String> {
+    if !plugin_id_ok(&plugin_id) || operation.len() > 64 || payload.to_string().len() > 64 * 1024 { return Err(PLUGIN_LIMIT.into()); }
+    let required = match (&capability, operation.as_str()) {
+        (plugin_store::Capability::Ui, "publishView") => plugin_store::Capability::Ui,
+        (plugin_store::Capability::EvaluationRead, "listTasks" | "getTaskDetails") => plugin_store::Capability::EvaluationRead,
+        (plugin_store::Capability::EvaluationStage, "stageCourseEvaluation" | "authorizeEvaluationBatch") => plugin_store::Capability::EvaluationStage,
+        (plugin_store::Capability::EvaluationSubmit, "submitEvaluationTask") => plugin_store::Capability::EvaluationSubmit,
+        _ => return Err(PLUGIN_LIMIT.into()),
+    };
+    st.plugins.as_ref().ok_or("plugin-store-unavailable")?.authorize(&plugin_id, required).map_err(|e| e.to_string())?;
+    if operation == "publishView" { return Ok(Value::Null); }
+    let epoch = st.generation.load(Ordering::SeqCst);
+    let (cas, cancel) = {
+        let mut session = st.session_at(epoch).await?;
+        let cas = session.active_token().map_err(str::to_owned)?.clone();
+        let cancel = session.evaluation_lifetime.get_or_insert_with(|| watch::channel(()).0).subscribe();
+        (cas, cancel)
+    };
+    let service = evaluation::EvaluationService::new(&cas, cancel);
+    if operation == "authorizeEvaluationBatch" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Request { task_id: String, course_ids: Vec<String>, batch_id: String }
+        let request: Request = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+        let cache_key = (epoch, plugin_id.clone(), request.task_id.clone());
+        let names = {
+            let cache = st.evaluation_cache.lock().await;
+            let task = cache.get(&cache_key).ok_or_else(|| PLUGIN_EVAL_UNAVAILABLE.to_owned())?;
+            if !batch_scope_valid(task, &request.batch_id, &request.course_ids) { return Err(PLUGIN_LIMIT.into()); }
+            request.course_ids.iter().map(|id| task.course_rows.iter().find(|row| row.get("xspjid").and_then(Value::as_str) == Some(id))
+                .and_then(|row| row.get("kcmc")).and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| id.clone())).collect::<Vec<_>>()
+        };
+        if !confirm_evaluation_batch_native(&plugin_id, &request.task_id, &request.batch_id, &names) {
+            return Err("evaluation-confirm-cancelled: 你取消了 Windows 原生评教批次确认。".into());
+        }
+        if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
+        let token = new_evaluation_confirmation_token()?;
+        let now = Instant::now();
+        let mut confirmations = st.evaluation_confirmations.lock().await;
+        confirmations.retain(|_, authorization| authorization.expires_at > now && authorization.session_generation == epoch);
+        if confirmations.len() >= 256 { return Err("待确认评教批次过多，请重新进入插件后再试。".into()); }
+        confirmations.insert(token.clone(), EvaluationBatchAuthorization {
+            plugin_id: plugin_id.clone(), task_id: request.task_id, batch_id: request.batch_id,
+            course_ids: request.course_ids.into_iter().collect(), session_generation: epoch,
+            expires_at: now + EVALUATION_CONFIRMATION_TTL,
+        });
+        drop(confirmations);
+        return Ok(serde_json::json!({"confirmationToken":token}));
+    }
+    match operation.as_str() {
+        "listTasks" => {
+            let query: evaluation::EvaluationTaskQuery = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+            let data = service.list_tasks(&query).await?;
+            if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
+            evaluation_host::normalize_tasks(&data).map_err(|e| e.to_string())
+        }
+        "getTaskDetails" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields, rename_all = "camelCase")]
+            struct Request { task_id: String, xnxq: String, pjfs: String }
+            let request: Request = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+            if request.task_id.trim().is_empty() { return Err(PLUGIN_LIMIT.into()); }
+            let query = evaluation::EvaluationCourseQuery {
+                page: evaluation::EvaluationCourseListPageQuery { conditions: String::new(), custom: serde_json::json!({}), order_by: String::new(), pageIndex: 1, pageSize: 100, paginationEnable: true },
+                kcmc: String::new(), jgxm: String::new(), taskid: request.task_id.clone(), xnxq: request.xnxq.clone(), pjfs: request.pjfs.clone(),
+            };
+            let data = service.list_courses(&query, evaluation::CourseDefinitionRoute::Standard).await?;
+            let course_rows = raw_rows(&data.0)?;
+            if course_rows.is_empty() { return Ok(serde_json::json!({"courses":[]})); }
+            let library_data = service.task_libraries(&request.task_id).await?;
+            let libraries = raw_rows(&library_data.0)?;
+            let mut targets = std::collections::BTreeMap::new();
+            let mut details = HashMap::new();
+            let mut normalized_courses = Vec::with_capacity(course_rows.len());
+            for course in &course_rows {
+                let course_id = course.get("xspjid").and_then(Value::as_str).ok_or_else(|| PLUGIN_LIMIT.to_owned())?;
+                let detail_query = evaluation::EvaluationCourseDetailQuery {
+                    page: evaluation::EvaluationPageQuery { conditions: String::new(), order_by: String::new(), pageIndex: 1, pageSize: 10, paginationEnable: true },
+                    keyword: String::new(), pjfs: request.pjfs.clone(), xnxq: request.xnxq.clone(), xspjid: course_id.to_owned(),
+                };
+                let detail_data = service.course_detail(&detail_query, evaluation::CourseDefinitionRoute::Standard).await?;
+                let mut detail_rows = raw_rows(&detail_data.0)?;
+                if detail_rows.len() != 1 { return Err("课程详情返回记录数异常，未执行写入。".into()); }
+                let mut detail = detail_rows.remove(0);
+                let category = row_string(&detail, "kcsxcode")?.or(row_string(course, "kcsxcode")?);
+                let existing_lib = row_string(&detail, "libid")?.or(row_string(course, "libid")?);
+                let library = existing_lib.or_else(|| category.as_deref().and_then(|code| libraries.iter().find(|lib| lib.get("kclbcode").and_then(Value::as_str)==Some(code))).and_then(|lib| lib.get("id").and_then(Value::as_str).map(str::to_owned))).ok_or_else(|| "平台没有返回与此课程类别匹配的评价指标库，已停止加载以避免选错评价规则。".to_owned())?;
+                if let Some(object) = detail.as_object_mut() { object.insert("libid".into(), Value::String(library.clone())); }
+                let target_query = evaluation::EvaluationTargetQuery {
+                    libid: Some(library), tkid: row_string(&detail, "tkid")?, taskid: course_id.to_owned(),
+                    xnxqid: Some(request.xnxq.clone()), evaluation_type: "student_jdp".into(),
+                    jxapid: row_string(&detail, "jxapid")?, jg0101id: row_string(&detail, "jg0101id")?,
+                    libtaskid: Some(request.task_id.clone()), kkdwid: row_string(&detail, "kkdwid")?,
+                    kclbcode: row_string(&detail, "kcsxcode")?,
+                };
+                let tree = service.target_tree(&target_query).await?;
+                normalized_courses.push(evaluation_host::normalize_course(&detail, &tree.0).map_err(|e| e.to_string())?);
+                targets.insert(course_id.to_owned(), tree.0);
+                details.insert(course_id.to_owned(), serde_json::json!({"items":[detail]}));
+            }
+            if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
+            let cache = CachedEvaluationTask { course_rows, course_details: details, target_trees: targets.into_iter().collect(), staged_courses: BTreeSet::new(), batch_id: None, batch_courses: BTreeSet::new() };
+            st.evaluation_cache.lock().await.insert((epoch, plugin_id, request.task_id), cache);
+            Ok(serde_json::json!({"courses":normalized_courses}))
+        }
+        "stageCourseEvaluation" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields, rename_all = "camelCase")]
+            struct Request { task_id: String, course_id: String, course_ids: Vec<String>, evaluation: evaluation_host::EvaluationDraft, batch_id: String, native_confirmation_token: String }
+            let request: Request = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+            if !request.course_ids.contains(&request.course_id) { return Err(PLUGIN_LIMIT.into()); }
+            let cache_key = (epoch, plugin_id.clone(), request.task_id.clone());
+            let (detail, tree) = {
+                let cache = st.evaluation_cache.lock().await;
+                let task = cache.get(&cache_key).ok_or_else(|| PLUGIN_EVAL_UNAVAILABLE.to_owned())?;
+                if !batch_scope_valid(task, &request.batch_id, &request.course_ids) { return Err(PLUGIN_LIMIT.into()); }
+                let detail = task.course_details.get(&request.course_id).cloned().ok_or_else(|| PLUGIN_LIMIT.to_owned())?;
+                let tree = task.target_trees.get(&request.course_id).cloned().ok_or_else(|| PLUGIN_EVAL_UNAVAILABLE.to_owned())?;
+                (detail, tree)
+            };
+            let token = request.native_confirmation_token.as_str();
+            {
+                let confirmations = st.evaluation_confirmations.lock().await;
+                if !validate_evaluation_confirmation(confirmations.get(token), Some(token), &plugin_id, &request.task_id, &request.batch_id, &request.course_ids, epoch, Instant::now()) {
+                    return Err(EVALUATION_CONFIRM_REQUIRED.into());
+                }
+            }
+            if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
+            let write = evaluation_host::build_course_payload_from_page_rows(&detail, &tree, &request.evaluation).map_err(|e| e.to_string())?;
+            let result = service.stage_course(&write).await?;
+            if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
+            if result != evaluation::EvaluationWriteStatus::Staged { return Err(PLUGIN_EVAL_UNAVAILABLE.into()); }
+            let mut cache = st.evaluation_cache.lock().await;
+            let task = cache.get_mut(&cache_key).ok_or_else(|| PLUGIN_EVAL_UNAVAILABLE.to_owned())?;
+            task.batch_id = Some(request.batch_id); task.batch_courses = request.course_ids.into_iter().collect(); task.staged_courses.insert(request.course_id);
+            Ok(serde_json::json!({"status":"staged"}))
+        }
+        "submitEvaluationTask" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields, rename_all = "camelCase")]
+            struct Request { task_id: String, course_ids: Vec<String>, batch_id: String, native_confirmation_token: String }
+            let request: Request = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+            let cache_key = (epoch, plugin_id.clone(), request.task_id.clone());
+            let token = request.native_confirmation_token.as_str();
+            {
+                let confirmations = st.evaluation_confirmations.lock().await;
+                if !validate_evaluation_confirmation(confirmations.get(token), Some(token), &plugin_id, &request.task_id, &request.batch_id, &request.course_ids, epoch, Instant::now()) {
+                    return Err(EVALUATION_CONFIRM_REQUIRED.into());
+                }
+            }
+            let rows = {
+                let cache = st.evaluation_cache.lock().await;
+                let task = cache.get(&cache_key).ok_or_else(|| PLUGIN_EVAL_UNAVAILABLE.to_owned())?;
+                if !batch_ready_to_submit(task, &request.batch_id, &request.course_ids) { return Err(PLUGIN_EVAL_UNAVAILABLE.into()); }
+                selected_course_rows(task, &request.course_ids).ok_or_else(|| PLUGIN_EVAL_UNAVAILABLE.to_owned())?
+            };
+            let submit = evaluation_host::build_submit_payload(&request.task_id, &rows).map_err(|e| e.to_string())?;
+            let result = service.submit_task(&submit).await?;
+            if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
+            if result != evaluation::EvaluationWriteStatus::TaskSubmitted { return Err(PLUGIN_EVAL_UNAVAILABLE.into()); }
+            st.evaluation_confirmations.lock().await.remove(token);
+            Ok(serde_json::json!({"status":"submitted"}))
+        }
+        _ => Err(PLUGIN_LIMIT.into()),
+    }
+}
+
+fn batch_scope_valid(task: &CachedEvaluationTask, batch_id: &str, course_ids: &[String]) -> bool {
+    let requested: BTreeSet<String> = course_ids.iter().cloned().collect();
+    let known: BTreeSet<String> = task.course_rows.iter().filter_map(|row| row.get("xspjid").and_then(Value::as_str).map(str::to_owned)).collect();
+    !batch_id.is_empty() && !requested.is_empty() && requested.len()==course_ids.len()
+        && requested.is_subset(&known)
+        && task.batch_id.as_deref().is_none_or(|id| id==batch_id)
+        && (task.batch_courses.is_empty() || task.batch_courses==requested)
+}
+
+fn batch_ready_to_submit(task: &CachedEvaluationTask, batch_id: &str, course_ids: &[String]) -> bool {
+    let requested: BTreeSet<String> = course_ids.iter().cloned().collect();
+    batch_scope_valid(task,batch_id,course_ids)
+        && task.batch_id.as_deref()==Some(batch_id)
+        && !task.batch_courses.is_empty()
+        && task.batch_courses==requested
+        && task.staged_courses==requested
+}
+
+fn selected_course_rows(task: &CachedEvaluationTask, course_ids: &[String]) -> Option<Vec<Value>> {
+    let requested: BTreeSet<&str> = course_ids.iter().map(String::as_str).collect();
+    if requested.is_empty() || requested.len() != course_ids.len() { return None; }
+    let rows: Vec<Value> = task.course_rows.iter().filter(|row| row.get("xspjid").and_then(Value::as_str).is_some_and(|id| requested.contains(id))).cloned().collect();
+    (rows.len() == requested.len()).then_some(rows)
+}
+
+fn raw_rows(value: &Value) -> Result<Vec<Value>, String> {
+    value.as_array().or_else(|| value.get("items").and_then(Value::as_array)).cloned()
+        .ok_or_else(|| "评教服务返回的课程列表格式无法识别。".into())
+}
+
+fn row_string(row: &Value, key: &str) -> Result<Option<String>, String> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(Value::Number(value)) => Ok(Some(value.to_string())),
+        _ => Err(PLUGIN_LIMIT.into()),
+    }
+}
+#[cfg(test)]
+mod evaluation_batch_tests {
+    use super::*;
+
+    fn fixture() -> CachedEvaluationTask {
+        CachedEvaluationTask {
+            course_rows: vec![serde_json::json!({"xspjid":"course-a"}),serde_json::json!({"xspjid":"course-b"})],
+            ..CachedEvaluationTask::default()
+        }
+    }
+
+    #[test]
+    fn retry_scope_is_fixed_to_unique_known_courses_and_batch() {
+        let mut task=fixture();
+        assert!(batch_scope_valid(&task,"batch-a",&["course-a".into(),"course-b".into()]));
+        assert!(!batch_scope_valid(&task,"",&["course-a".into()]));
+        assert!(!batch_scope_valid(&task,"batch-a",&["course-a".into(),"course-a".into()]));
+        assert!(!batch_scope_valid(&task,"batch-a",&["unknown".into()]));
+        task.batch_id=Some("batch-a".into());
+        task.batch_courses=["course-a".to_owned(),"course-b".to_owned()].into_iter().collect();
+        assert!(!batch_scope_valid(&task,"batch-b",&["course-a".into(),"course-b".into()]));
+        assert!(!batch_scope_valid(&task,"batch-a",&["course-a".into()]));
+    }
+
+    #[test]
+    fn confirmation_token_is_bound_to_plugin_task_batch_courses_and_session() {
+        let authorization = EvaluationBatchAuthorization {
+            plugin_id: "hnu-course-evaluation".into(), task_id: "task-a".into(), batch_id: "batch-a".into(),
+            course_ids: ["course-a".to_owned(), "course-b".to_owned()].into_iter().collect(),
+            session_generation: 7, expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let courses = vec!["course-a".to_owned(), "course-b".to_owned()];
+        let now = Instant::now();
+        assert!(validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "hnu-course-evaluation", "task-a", "batch-a", &courses, 7, now));
+        assert!(!validate_evaluation_confirmation(None, None, "hnu-course-evaluation", "task-a", "batch-a", &courses, 7, now));
+        assert!(!validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "other-plugin", "task-a", "batch-a", &courses, 7, now));
+        assert!(!validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "hnu-course-evaluation", "task-b", "batch-a", &courses, 7, now));
+        assert!(!validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "hnu-course-evaluation", "task-a", "batch-b", &courses, 7, now));
+        assert!(!validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "hnu-course-evaluation", "task-a", "batch-a", &courses, 8, now));
+        assert!(!validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "hnu-course-evaluation", "task-a", "batch-a", &courses, 7, authorization.expires_at));
+        assert!(!validate_evaluation_confirmation(Some(&authorization), Some("opaque-token"), "hnu-course-evaluation", "task-a", "batch-a", &["course-a".into()], 7, now));
+    }
+
+    #[test]
+    fn final_submit_rows_include_only_the_confirmed_selected_courses() {
+        let task = fixture();
+        let selected = selected_course_rows(&task, &["course-b".into()]).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["xspjid"], "course-b");
+        assert!(selected_course_rows(&task, &["course-b".into(), "course-b".into()]).is_none());
+        assert!(selected_course_rows(&task, &["missing".into()]).is_none());
+    }
+
+    #[test]
+    fn final_submit_waits_for_every_selected_course_and_retry_skips_successes() {
+        let mut task=fixture();
+        task.batch_id=Some("batch-a".into());
+        task.batch_courses=["course-a".to_owned(),"course-b".to_owned()].into_iter().collect();
+        task.staged_courses.insert("course-a".into());
+        let selected=vec!["course-a".to_owned(),"course-b".to_owned()];
+        assert!(!batch_ready_to_submit(&task,"batch-a",&selected));
+        assert!(task.staged_courses.contains("course-a"));
+        task.staged_courses.insert("course-b".into());
+        assert!(batch_ready_to_submit(&task,"batch-a",&selected));
+        assert!(!batch_ready_to_submit(&task,"batch-a",&["course-a".into()]));
+    }
+}
+
+#[cfg(test)]
+mod plugin_host_tests {
+    use super::encode_base64;
+
+    #[test]
+    fn runtime_context_uses_standard_base64() {
+        assert_eq!(encode_base64(b"Wasm"), "V2FzbQ==");
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -317,6 +768,9 @@ fn main() {
                 generation: AtomicU64::new(0),
                 vault: Vault(app.path().app_local_data_dir()?),
                 credentials: CredentialVault::new(&app.config().identifier),
+                plugins: Some(plugin_store::PluginStore::new(app.path().app_local_data_dir()?.join("plugin-store"), vec![PLUGIN_TRUSTED_KEY]).map_err(std::io::Error::other)?),
+                evaluation_cache: Mutex::new(HashMap::new()),
+                evaluation_confirmations: Mutex::new(HashMap::new()),
             });
             Ok(())
         })
@@ -325,6 +779,7 @@ fn main() {
             auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::set_auto_relogin_retention, auth::disable_auto_relogin,
             query, open_reference, reports::save_diagnostics,
             updates::check_for_update, updates::install_update,
+            plugin_catalog, plugin_list_installed, plugin_install, plugin_uninstall, plugin_set_enabled, plugin_set_permission, plugin_runtime_context, plugin_capability,
         ])
         .run(tauri::generate_context!())
         .expect("无法启动校园桌面");

@@ -1,0 +1,66 @@
+import type {PluginCapability, PluginCenterAdapter, PluginHostEvent, PluginRuntimeContext, PluginViewDescription, PluginViewNode, PluginWorkerEvent} from '../center/types';
+export interface RuntimeOptions {adapter:PluginCenterAdapter; onView:(view:PluginViewDescription)=>void; onError:(message:string)=>void; onReady?:()=>void; capabilityPolicy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean; onBusyChange?:(busy:boolean)=>void}
+const allowedOperations:Record<PluginCapability,ReadonlySet<string>>={'ui.render':new Set(['publishView']),'campus.evaluation.read':new Set(['listTasks','getTaskDetails']),'campus.evaluation.write':new Set(['stageCourseEvaluation','submitEvaluationTask'])};
+const supportedNodes=new Set(['text','heading','button','field','select','checkbox','list','notice']);
+export function validatePluginView(value:unknown):PluginViewDescription {
+ if(!record(value)||value.protocol!==1||typeof value.title!=='string'||!Array.isArray(value.nodes))throw new Error('插件视图协议无效。');
+ const visit=(nodes:unknown[],depth=0):PluginViewNode[]=>{if(depth>8||nodes.length>300)throw new Error('插件视图超出允许范围。');return nodes.map(raw=>{
+  if(!record(raw)||typeof raw.type!=='string'||!supportedNodes.has(raw.type))throw new Error('插件请求了不支持的界面组件。');
+  switch(raw.type){
+   case'text':if(typeof raw.text==='string')return{type:'text',text:limit(raw.text)};break;
+   case'heading':if((raw.level===2||raw.level===3)&&typeof raw.text==='string')return{type:'heading',level:raw.level,text:limit(raw.text)};break;
+   case'button':if(str(raw.id)&&str(raw.label)&&str(raw.action))return{type:'button',id:limit(raw.id),label:limit(raw.label),action:limit(raw.action),disabled:raw.disabled===true};break;
+   case'field':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string')return{type:'field',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),placeholder:typeof raw.placeholder==='string'?limit(raw.placeholder):undefined,multiline:raw.multiline===true,disabled:raw.disabled===true};break;
+   case'select':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string'&&Array.isArray(raw.options)&&raw.options.length<=100&&raw.options.every(option=>record(option)&&typeof option.label==='string'&&typeof option.value==='string'))return{type:'select',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),options:raw.options.map(option=>({label:limit(option.label),value:limit(option.value)})),disabled:raw.disabled===true};break;
+   case'checkbox':if(str(raw.id)&&str(raw.label)&&typeof raw.checked==='boolean')return{type:'checkbox',id:limit(raw.id),label:limit(raw.label),checked:raw.checked,disabled:raw.disabled===true};break;
+   case'list':if(Array.isArray(raw.items))return{type:'list',items:visit(raw.items,depth+1)};break;
+   case'notice':if(['info','success','warning','error'].includes(String(raw.tone))&&typeof raw.text==='string')return{type:'notice',tone:raw.tone,text:limit(raw.text)};break;
+  }
+  throw new Error('插件组件字段无效。');
+ });};return{protocol:1,title:limit(value.title),nodes:visit(value.nodes)};
+}
+export class PluginHostBridge {
+ constructor(private pluginId:string,private grants:ReadonlySet<PluginCapability>,private adapter:PluginCenterAdapter,private policy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean,private onBusyChange?:(busy:boolean)=>void){ }
+ async handle(raw:unknown,post:(message:PluginHostEvent)=>void,onView:(view:PluginViewDescription)=>void,onReady?:()=>void){
+  if(!record(raw)||raw.protocol!==1)throw new Error('插件消息版本不受支持。');const event=raw as PluginWorkerEvent;
+  if(event.type==='plugin.ready'){onReady?.();return;}if(event.type==='plugin.error')throw new Error(limit(event.message));
+  if(event.type==='plugin.view'){if(!this.allowed('ui.render','publishView',event.view))throw new Error('插件没有发布界面的权限。');onView(validatePluginView(event.view));return;}
+  if(event.type!=='plugin.capability.request')throw new Error('未知插件消息。');
+  const {requestId,capability,operation,payload}=event;if(typeof requestId!=='string'||requestId.length>128)throw new Error('插件请求标识无效。');
+  if(!this.allowed(capability,operation,payload)){post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:'CAPABILITY_DENIED',message:'该插件未获准执行此操作。'}});return;}
+  const withinScope=capability!=='campus.evaluation.write'||(record(payload)&&typeof payload.taskId==='string'&&typeof payload.batchId==='string'&&Array.isArray(payload.courseIds)&&payload.courseIds.every(id=>typeof id==='string')&&(operation==='submitEvaluationTask'||(typeof payload.courseId==='string'&&payload.courseIds.includes(payload.courseId))));
+  if(!withinScope){post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:'CAPABILITY_DENIED',message:'评教写入请求超出已选课程批次范围。'}});return;}
+  this.onBusyChange?.(true);
+  try{const value=await this.adapter.invokePluginCapability(this.pluginId,capability,operation,payload);post({protocol:1,type:'host.capability.result',requestId,ok:true,value});}
+  catch(error){const message=typeof error==='string'?error:error instanceof Error?error.message:'宿主能力调用失败。';const cancelled=message.startsWith('evaluation-confirm-cancelled:');post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:cancelled?'USER_CANCELLED':'CAPABILITY_FAILED',message:cancelled?message.slice('evaluation-confirm-cancelled:'.length).trim():message}});}
+  finally{this.onBusyChange?.(false);}
+ }
+ private allowed(capability:unknown,operation:string,payload:unknown){return isCapability(capability)&&this.grants.has(capability)&&typeof operation==='string'&&allowedOperations[capability].has(operation)&&(!this.policy||this.policy(capability,operation,payload));}
+}
+export class WasmPluginRuntime {
+ private worker?:Worker;private bridge?:PluginHostBridge;private closed=false;private seq=0;private watchdog?:number;
+ constructor(private options:RuntimeOptions){}
+ async start(context:PluginRuntimeContext,input?:unknown){
+  if(this.worker)throw new Error('插件运行时已启动。');if(context.pluginId.length>128||context.wasmBytes.byteLength===0||context.wasmBytes.byteLength>16*1024*1024)throw new Error('插件包无效或超出大小限制。');if(!context.enabled)throw new Error('插件未启用。');if(!context.grantedCapabilities.includes('ui.render'))throw new Error('插件缺少界面显示权限。');
+  const wasmBuffer=new Uint8Array(context.wasmBytes).buffer;validateWasmMemoryLimit(context.wasmBytes);const module=await WebAssembly.compile(wasmBuffer);const imports=WebAssembly.Module.imports(module);const allowedImports=new Set(['emit','read_input','write_output']);if(imports.some(item=>item.module!=='whuda_host'||item.kind!=='function'||!allowedImports.delete(item.name))||allowedImports.size!==0)throw new Error('Wasm 包引用了未允许或不完整的 ABI。');const exports=WebAssembly.Module.exports(module);for(const required of ['memory','alloc','plugin_start','on_host_message'])if(!exports.some(item=>item.name===required))throw new Error('Wasm 包缺少 ABI v1 导出：'+required);
+  this.closed=false;this.worker=new Worker(new URL('./wasm-worker.ts',import.meta.url),{type:'module'});this.bridge=new PluginHostBridge(context.pluginId,new Set(context.grantedCapabilities),this.options.adapter,this.options.capabilityPolicy,this.options.onBusyChange);const worker=this.worker;
+  worker.onmessage=event=>{if(this.closed)return;this.clearWatchdog();void this.bridge?.handle(event.data,message=>{worker.postMessage(message);this.armWatchdog();},this.options.onView,this.options.onReady).catch(error=>this.fail(error));};worker.onerror=event=>this.fail(new Error(event.message||'插件 Worker 发生错误。'));this.armWatchdog();
+  const wasmBytes=context.wasmBytes.slice().buffer;worker.postMessage({protocol:1,type:'runtime.start',pluginId:context.pluginId,grantedCapabilities:context.grantedCapabilities,input,wasmBytes},[wasmBytes]);
+ }
+ sendUiEvent(controlId:string,action:string,value?:string|boolean){if(!this.worker||this.closed)throw new Error('插件运行时未启动。');const eventId=`ui-${++this.seq}`;const event:PluginHostEvent={protocol:1,type:'host.ui.event',eventId,controlId,action,value};this.worker.postMessage({protocol:1,type:'runtime.ui',event});this.armWatchdog();}
+ stop(){this.closed=true;this.clearWatchdog();this.worker?.terminate();this.worker=undefined;this.bridge=undefined;}
+ private armWatchdog(){this.clearWatchdog();this.watchdog=globalThis.setTimeout(()=>this.fail(new Error('插件运行超时，已停止该插件。')),35_000);}
+ private clearWatchdog(){if(this.watchdog!==undefined){clearTimeout(this.watchdog);this.watchdog=undefined;}}
+ private fail(error:unknown){this.options.onError(error instanceof Error?error.message:'插件运行失败。');this.stop();}
+}
+const str=(v:unknown):v is string=>typeof v==='string'&&v.length<=512;const limit=(v:string)=>v.slice(0,4000);const record=(v:unknown):v is Record<string,any>=>typeof v==='object'&&v!==null&&!Array.isArray(v);const isCapability=(v:unknown):v is PluginCapability=>v==='ui.render'||v==='campus.evaluation.read'||v==='campus.evaluation.write';
+
+
+/** Require a single bounded, non-shared wasm32 memory before compiling untrusted modules. */
+function validateWasmMemoryLimit(bytes:Uint8Array){
+ if(bytes.length<8||bytes[0]!==0||bytes[1]!==97||bytes[2]!==115||bytes[3]!==109)throw new Error('Wasm 文件头无效。');
+ let offset=8;let found=false;
+ const readU32=()=>{let value=0,shift=0;for(let count=0;count<5;count++){if(offset>=bytes.length)throw new Error('Wasm 内存段损坏。');const byte=bytes[offset++];value|=(byte&127)<<shift;if((byte&128)===0)return value>>>0;shift+=7;}throw new Error('Wasm 内存段编码无效。');};
+ while(offset<bytes.length){const section=bytes[offset++];const size=readU32();const end=offset+size;if(end>bytes.length)throw new Error('Wasm 段长度无效。');if(section===5){if(found)throw new Error('Wasm 不允许多个内存段。');found=true;const previousEnd=bytes.length;const count=readU32();if(count!==1)throw new Error('Wasm 必须且只能声明一块内存。');const flags=readU32();if((flags&1)===0||(flags&~1)!==0)throw new Error('Wasm 必须声明固定上限且不能使用共享内存。');const minimum=readU32();const maximum=readU32();if(minimum>256||maximum>256||maximum<minimum)throw new Error('Wasm 内存上限不能超过 16 MiB。');if(offset>end)throw new Error('Wasm 内存段损坏。');offset=end;void previousEnd;continue;}offset=end;}
+ if(!found)throw new Error('Wasm 缺少受限内存段。');
+}

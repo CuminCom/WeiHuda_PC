@@ -1,0 +1,624 @@
+//! Fixed, typed HDJW end-of-term evaluation API.
+//!
+//! All URLs, methods, headers, and JSON envelopes are owned by this module. Callers provide
+//! the active CAS token and typed evaluation data only; they cannot provide a URL, method,
+//! Cookie, or arbitrary request body. Read payloads remain raw JSON until the UI has enough
+//! verified metadata to interpret school-specific fields and choice encodings.
+
+use hnu_query::{cas::login::CasToken, hdjw::login::HdjwToken};
+use reqwest::{
+    Client, StatusCode,
+    header::{CONTENT_TYPE, COOKIE, HeaderValue},
+    redirect::Policy,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{sync::LazyLock, time::Duration};
+use tokio::{sync::watch, time::timeout};
+
+const HDJW_ORIGIN: &str = "https://hdjw.hnu.edu.cn";
+const TASKS_PATH: &str = "/api/TSysDdJxapController/tSysDdJxap/findJdpStudentTask";
+const COURSES_PATH: &str = "/api/TSysDdJxapController/tSysDdJxap/findJdpXqByTaskid";
+const COURSES_HZ_PATH: &str = "/api/TSysDdJxapController/tSysDdJxap/findJdpXqByTaskidHZ";
+const TARGET_TREE_PATH: &str = "/api/TSysDdEvalTargetController/queryEvalTargetTreeForEval";
+const TASK_LIBRARIES_PATH: &str = "/api/TSysDdKbxxController/getTasklib/";
+const SAVE_COURSE_PATH: &str = "/api/TSysDdEvalResultJdpController/tSysDdEvalResultJdp/saveJdp";
+const SUBMIT_TASK_PATH: &str = "/api/TSysDdJxapController/saveJdpjg";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const CANCELLED: &str = "账号已切换，本次评教操作已取消。";
+const TIMEOUT_ERROR: &str = "评教服务连接超时，请稍后重试。";
+const AUTH_ERROR: &str = "学校登录已失效，请重新登录后再试。";
+const NETWORK_ERROR: &str = "评教服务暂不可用，请稍后重试。";
+const FORMAT_ERROR: &str = "评教服务返回内容无法识别，未确认本次操作结果。";
+const RESPONSE_REJECTED: &str = "学校评教服务未接受本次操作。";
+
+static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
+    Client::builder()
+        .redirect(Policy::none())
+        .referer(false)
+        .retry(reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+});
+
+/// Inputs to the fixed task-list query. Values are passed as strings exactly as obtained
+/// from the page route or upstream metadata; the service does not invent numeric codes.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationTaskQuery {
+    pub xnxq: String,
+    pub pjfs: String,
+}
+
+/// Selects one of the two known course/definition read routes.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CourseDefinitionRoute {
+    Standard,
+    Hz,
+}
+
+/// Fixed query input for the course/definition read routes.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationCourseQuery {
+    pub page: EvaluationCourseListPageQuery,
+    pub kcmc: String,
+    pub jgxm: String,
+    pub taskid: String,
+    pub xnxq: String,
+    pub pjfs: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationCourseListPageQuery {
+    pub conditions: String,
+    pub custom: Value,
+    #[serde(rename = "orderBy")]
+    pub order_by: String,
+    pub pageIndex: u32,
+    pub pageSize: u32,
+    pub paginationEnable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationCourseDetailQuery {
+    pub page: EvaluationPageQuery,
+    pub keyword: String,
+    pub pjfs: String,
+    pub xnxq: String,
+    pub xspjid: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationPageQuery {
+    pub conditions: String,
+    #[serde(rename = "orderBy")]
+    pub order_by: String,
+    pub pageIndex: u32,
+    pub pageSize: u32,
+    pub paginationEnable: bool,
+}
+
+/// Exact query parameters used by the page when loading a course's evaluation tree.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationTargetQuery {
+    pub libid: Option<String>,
+    pub tkid: Option<String>,
+    pub taskid: String,
+    pub xnxqid: Option<String>,
+    #[serde(rename = "type")]
+    pub evaluation_type: String,
+    pub jxapid: Option<String>,
+    pub jg0101id: Option<String>,
+    pub libtaskid: Option<String>,
+    pub kkdwid: Option<String>,
+    pub kclbcode: Option<String>,
+}
+
+/// Uninterpreted `data` returned by a successful fixed evaluation read endpoint.
+/// The wrapper code is validated before this value is exposed.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct EvaluationReadData(pub Value);
+
+/// The page's per-dimension object. All known fields are required and retained in their
+/// original JSON scalar form: this module does not guess field encodings or score types.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationResultItem {
+    pub id: Value,
+    pub taskid: Value,
+    pub zbid: Value,
+    pub dfdj: Value,
+    pub subjectContent: Value,
+    pub xnxqid: Value,
+    pub zblx: Value,
+    pub rwid: Value,
+    pub kkdwid: Value,
+    pub dwid: Value,
+    pub libid: Value,
+    pub score: Value,
+    pub evaltype: Value,
+    pub mlid: Value,
+    pub mlmc: Value,
+    pub pjsjid: Value,
+    pub cpztcode: Value,
+    pub issubmit: Value,
+    pub isgrading: Value,
+    pub yzbdid: Value,
+    pub cyfz: Value,
+    pub cydj: Value,
+    pub kqyzzb: Value,
+    pub sfdx: Value,
+    pub sfkyd: Value,
+    pub dbfs: Value,
+}
+
+/// The task object required by the page's per-course `saveJdp` call.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationTaskPayload {
+    pub id: Value,
+    pub zpf: Value,
+    pub issave: Value,
+    pub issubmit: Value,
+    pub libid: Value,
+    pub dfyy: Value,
+    pub pjsc: Value,
+}
+
+/// Exact per-course staging payload mapped by the page before its save request.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationCoursePayload {
+    pub resultList: Vec<EvaluationResultItem>,
+    pub task: EvaluationTaskPayload,
+}
+
+/// One raw task row for the page's task-level `saveJdpjg` call. The page spreads each
+/// source row and then overrides `xnxqid`, `id`, and `issubmit`; retain the captured fields.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct EvaluationSubmitRow(pub Value);
+
+/// Task-level final submission body in the shape used by the page.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationSubmitPayload {
+    pub ismydtz: i64,
+    pub pjsjxs: Vec<EvaluationSubmitRow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationWriteStatus {
+    Staged,
+    TaskSubmitted,
+}
+
+/// Service bound to the active account. The receiver must be signalled on logout or account
+/// replacement; every in-flight login exchange and HTTP operation is cancelled on change.
+pub struct EvaluationService<'a> {
+    cas: &'a CasToken,
+    account_changed: watch::Receiver<()>,
+}
+
+impl<'a> EvaluationService<'a> {
+    pub fn new(cas: &'a CasToken, account_changed: watch::Receiver<()>) -> Self {
+        Self { cas, account_changed }
+    }
+
+    /// Read the current account's task list. `data` is intentionally raw until its concrete
+    /// response DTO is established; no response fields are silently discarded.
+    pub async fn list_tasks(
+        &self,
+        query: &EvaluationTaskQuery,
+    ) -> Result<EvaluationReadData, String> {
+        validate_nonempty("xnxq", &query.xnxq)?;
+        validate_nonempty("pjfs", &query.pjfs)?;
+        self.post_read(TASKS_PATH, json!({"xnxq": query.xnxq.clone(), "pjfs": query.pjfs.clone()}))
+            .await
+    }
+
+    /// Read a task's courses and evaluation definitions from one of the two fixed routes.
+    pub async fn list_courses(
+        &self,
+        query: &EvaluationCourseQuery,
+        route: CourseDefinitionRoute,
+    ) -> Result<EvaluationReadData, String> {
+        validate_nonempty("taskid", &query.taskid)?;
+        validate_nonempty("xnxq", &query.xnxq)?;
+        validate_nonempty("pjfs", &query.pjfs)?;
+        let path = match route {
+            CourseDefinitionRoute::Standard => COURSES_PATH,
+            CourseDefinitionRoute::Hz => COURSES_HZ_PATH,
+        };
+        self.post_read(
+            path,
+            json!({"page": query.page, "kcmc": query.kcmc, "jgxm": query.jgxm, "taskid": query.taskid, "xnxq": query.xnxq, "pjfs": query.pjfs}),
+        )
+        .await
+    }
+
+    pub async fn course_detail(&self, query: &EvaluationCourseDetailQuery, route: CourseDefinitionRoute) -> Result<EvaluationReadData, String> {
+        validate_nonempty("xspjid", &query.xspjid)?;
+        validate_nonempty("xnxq", &query.xnxq)?;
+        validate_nonempty("pjfs", &query.pjfs)?;
+        let path = match route { CourseDefinitionRoute::Standard => COURSES_PATH, CourseDefinitionRoute::Hz => COURSES_HZ_PATH };
+        self.post_read(path, serde_json::to_value(query).map_err(|_| FORMAT_ERROR.to_owned())?).await
+    }
+
+    pub async fn task_libraries(&self, task_id: &str) -> Result<EvaluationReadData, String> {
+        if task_id.is_empty() || task_id.len() > 80 || !task_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err(FORMAT_ERROR.to_owned()); }
+        self.post_read_dynamic(format!("{TASK_LIBRARIES_PATH}{task_id}"), json!({})).await
+    }
+
+    /// Read a course's evaluation dimensions using the page's fixed POST-with-query
+    /// parameters. No URL or request metadata is accepted from the caller.
+    pub async fn target_tree(
+        &self,
+        query: &EvaluationTargetQuery,
+    ) -> Result<EvaluationReadData, String> {
+        validate_nonempty("taskid", &query.taskid)?;
+        validate_nonempty("type", &query.evaluation_type)?;
+        let mut account_changed = self.account_changed.clone();
+        if account_changed.has_changed().unwrap_or(true) {
+            return Err(CANCELLED.to_owned());
+        }
+        let cas = self.cas;
+        let query = query.clone();
+        let work = async move {
+            let hdjw = HdjwToken::acquire_by_cas_login(cas)
+                .await
+                .map_err(|_| AUTH_ERROR.to_owned())?;
+            let cookie = hdjw.headers().get(COOKIE).cloned().ok_or_else(|| AUTH_ERROR.to_owned())?;
+            let client: &'static Client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+            let response = client.post(format!("{HDJW_ORIGIN}{TARGET_TREE_PATH}"))
+                .header(COOKIE, cookie)
+                .query(&query)
+                .send().await
+                .map_err(|error| if error.is_timeout() { TIMEOUT_ERROR.to_owned() } else { NETWORK_ERROR.to_owned() })?;
+            checked_response(response, false).await
+        };
+        tokio::select! {
+            biased;
+            changed = account_changed.changed() => { let _ = changed; Err(CANCELLED.to_owned()) },
+            result = timeout(REQUEST_TIMEOUT, work) => {
+                let envelope = result.unwrap_or_else(|_| Err(TIMEOUT_ERROR.to_owned()))?;
+                let data = envelope.as_object().and_then(|object| object.get("data"))
+                    .cloned().ok_or_else(|| FORMAT_ERROR.to_owned())?;
+                Ok(EvaluationReadData(data))
+            }
+        }
+    }
+
+    /// Save one course's evaluation answers. This is staging only; it does not submit the
+    /// task. Success is reported only when HTTP status and wrapper code both indicate 200.
+    pub async fn stage_course(
+        &self,
+        payload: &EvaluationCoursePayload,
+    ) -> Result<EvaluationWriteStatus, String> {
+        validate_course_payload(payload)?;
+        let body = serde_json::to_value(payload).map_err(|_| FORMAT_ERROR.to_owned())?;
+        self.post_write(SAVE_COURSE_PATH, body, EvaluationWriteStatus::Staged)
+            .await
+    }
+
+    /// Finalize the task after the caller has recorded successful staging for every course.
+    pub async fn submit_task(
+        &self,
+        payload: &EvaluationSubmitPayload,
+    ) -> Result<EvaluationWriteStatus, String> {
+        validate_submit_payload(payload)?;
+        let body = submit_body(payload);
+        self.post_write(SUBMIT_TASK_PATH, body, EvaluationWriteStatus::TaskSubmitted)
+            .await
+    }
+
+    async fn post_read(&self, path: &'static str, body: Value) -> Result<EvaluationReadData, String> {
+        let envelope = self.request(path, body, false).await?;
+        let data = envelope.as_object().and_then(|object| object.get("data"))
+            .cloned().ok_or_else(|| FORMAT_ERROR.to_owned())?;
+        Ok(EvaluationReadData(data))
+    }
+
+    async fn post_read_dynamic(&self, path: String, body: Value) -> Result<EvaluationReadData, String> {
+        let envelope = self.request(&path, body, false).await?;
+        let data = envelope.as_object().and_then(|object| object.get("data")).cloned().ok_or_else(|| FORMAT_ERROR.to_owned())?;
+        Ok(EvaluationReadData(data))
+    }
+
+    async fn post_write(
+        &self,
+        path: &'static str,
+        body: Value,
+        status: EvaluationWriteStatus,
+    ) -> Result<EvaluationWriteStatus, String> {
+        self.request(path, body, true).await?;
+        Ok(status)
+    }
+
+    async fn request(&self, path: &str, body: Value, allow_plain_success: bool) -> Result<Value, String> {
+        let mut account_changed = self.account_changed.clone();
+        if account_changed.has_changed().unwrap_or(true) {
+            return Err(CANCELLED.to_owned());
+        }
+        let cas = self.cas;
+        let work = async move {
+            let hdjw = HdjwToken::acquire_by_cas_login(cas)
+                .await
+                .map_err(|_| AUTH_ERROR.to_owned())?;
+            let cookie = hdjw.headers().get(COOKIE).cloned().ok_or_else(|| AUTH_ERROR.to_owned())?;
+            let client: &'static Client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+            let response = send_json(client, path, &cookie, body).await?;
+            checked_response(response, allow_plain_success).await
+        };
+        tokio::select! {
+            biased;
+            changed = account_changed.changed() => {
+                let _ = changed;
+                Err(CANCELLED.to_owned())
+            },
+            result = timeout(REQUEST_TIMEOUT, work) => {
+                result.unwrap_or_else(|_| Err(TIMEOUT_ERROR.to_owned()))
+            },
+        }
+    }
+}
+
+fn submit_body(payload: &EvaluationSubmitPayload) -> Value {
+    let rows = payload.pjsjxs.iter().map(|row| {
+        let mut row = row.0.as_object().cloned().unwrap_or_default();
+        if let Some(xnxqid) = row.get("xnxqid").cloned() { row.insert("xnxqid".into(), xnxqid); }
+        if let Some(xspjid) = row.get("xspjid").cloned() { row.insert("id".into(), xspjid); }
+        row.insert("issubmit".into(), Value::String("0".into()));
+        Value::Object(row)
+    }).collect::<Vec<_>>();
+    json!({"ismydtz": 1, "pjsjxs": rows})
+}
+
+fn empty_string() -> Value { Value::String(String::new()) }
+
+fn deserialize_resultid<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?.unwrap_or_else(empty_string);
+    let is_falsy = match &value {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(text) => text.is_empty(),
+        Value::Number(number) => number.as_i64() == Some(0) || number.as_f64() == Some(0.0),
+        _ => false,
+    };
+    Ok(if is_falsy { empty_string() } else { value })
+}
+
+fn validate_nonempty(name: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.len() > 256 {
+        return Err(format!("评教参数无效：{name}。"));
+    }
+    Ok(())
+}
+
+fn validate_scalar(name: &str, value: &Value) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(text) if text.len() <= 16 * 1024 => Ok(()),
+        Value::Number(_) | Value::Bool(_) => Ok(()),
+        _ => Err(format!("评教字段缺失或类型无效：{name}。")),
+    }
+}
+
+fn validate_course_payload(payload: &EvaluationCoursePayload) -> Result<(), String> {
+    if payload.resultList.is_empty() || payload.resultList.len() > 256 {
+        return Err("评价维度数量无效，未发送保存请求。".into());
+    }
+    for (index, row) in payload.resultList.iter().enumerate() {
+        macro_rules! scalar { ($field:ident) => { validate_scalar(concat!("resultList.", stringify!($field)), &row.$field)?; } }
+        scalar!(id);
+
+        scalar!(taskid);
+        scalar!(zbid);
+        scalar!(dfdj);
+        scalar!(subjectContent);
+        scalar!(xnxqid);
+        scalar!(zblx);
+        scalar!(rwid);
+        scalar!(kkdwid);
+        scalar!(dwid);
+        scalar!(libid);
+        scalar!(score);
+        scalar!(evaltype);
+        scalar!(mlid);
+        scalar!(mlmc);
+        scalar!(pjsjid);
+        scalar!(cpztcode);
+        scalar!(issubmit);
+        scalar!(isgrading);
+        scalar!(yzbdid);
+        scalar!(cyfz);
+        scalar!(cydj);
+        scalar!(kqyzzb);
+        scalar!(sfdx);
+        scalar!(sfkyd);
+        scalar!(dbfs);
+        if index > 0 && row.taskid != payload.resultList[0].taskid {
+            return Err("单课保存内容包含多个任务，未发送请求。".into());
+        }
+    }
+    let task = &payload.task;
+    for (name, value) in [
+        ("task.id", &task.id), ("task.zpf", &task.zpf), ("task.issave", &task.issave),
+        ("task.issubmit", &task.issubmit),
+        ("task.libid", &task.libid), ("task.dfyy", &task.dfyy), ("task.pjsc", &task.pjsc),
+    ] {
+        validate_scalar(name, value)?;
+    }
+    if task.id != payload.resultList[0].taskid {
+        return Err("课程评价与任务标识不匹配，未发送请求。".into());
+    }
+    Ok(())
+}
+
+fn validate_submit_payload(payload: &EvaluationSubmitPayload) -> Result<(), String> {
+    if payload.ismydtz != 1 || payload.pjsjxs.is_empty() || payload.pjsjxs.len() > 256 {
+        return Err("任务提交内容无效，未发送请求。".into());
+    }
+    for row in &payload.pjsjxs {
+        let row = row.0.as_object().ok_or_else(|| "任务提交课程行无效，未发送请求。".to_owned())?;
+        for field in ["xnxqid", "xspjid", "taskid"] {
+            validate_scalar("pjsjxs.course field", row.get(field).ok_or_else(|| FORMAT_ERROR.to_owned())?)?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_json(
+    client: &Client,
+    path: &str,
+    cookie: &HeaderValue,
+    body: Value,
+) -> Result<reqwest::Response, String> {
+    let url = format!("{HDJW_ORIGIN}{path}");
+    let encoded = serde_json::to_vec(&body).map_err(|_| FORMAT_ERROR.to_owned())?;
+    if encoded.len() > MAX_BODY_BYTES { return Err(FORMAT_ERROR.into()); }
+    let mut cookie = cookie.clone();
+    cookie.set_sensitive(true);
+    client.post(url)
+        .header(COOKIE, cookie)
+        .header(CONTENT_TYPE, "application/json")
+        .body(encoded)
+        .send()
+        .await
+        .map_err(|error| if error.is_timeout() { TIMEOUT_ERROR.into() } else { NETWORK_ERROR.into() })
+}
+
+async fn checked_response(mut response: reqwest::Response, allow_plain_success: bool) -> Result<Value, String> {
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED { return Err(AUTH_ERROR.into()); }
+    if status == StatusCode::INTERNAL_SERVER_ERROR { return Err(RESPONSE_REJECTED.into()); }
+    if status.is_redirection() { return Err(RESPONSE_REJECTED.into()); }
+    if !status.is_success() { return Err(RESPONSE_REJECTED.into()); }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() { TIMEOUT_ERROR.to_owned() } else { NETWORK_ERROR.to_owned() }
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES { return Err(FORMAT_ERROR.into()); }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    if allow_plain_success && body == b"success" {
+        return Ok(json!({"code": 200, "message": "success"}));
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| FORMAT_ERROR.to_owned())?;
+    let object = value.as_object().ok_or_else(|| FORMAT_ERROR.to_owned())?;
+    let code = wrapper_code(object.get("code"));
+    if code == 401 { return Err(AUTH_ERROR.into()); }
+    if code != 200 { return Err(RESPONSE_REJECTED.into()); }
+    Ok(value)
+}
+
+/// Match the page wrapper's JavaScript `data.code || 200` defaulting while still requiring
+/// an explicit, unambiguous numeric 200 after that fallback.
+fn wrapper_code(code: Option<&Value>) -> i64 {
+    match code {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => 200,
+        Some(Value::String(text)) if text.is_empty() => 200,
+        Some(Value::Number(number)) if number.as_i64() == Some(0) || number.as_f64() == Some(0.0) => 200,
+        Some(Value::Number(number)) => number.as_i64()
+            .or_else(|| number.as_f64().filter(|value| value.fract() == 0.0).map(|value| value as i64))
+            .unwrap_or(-1),
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn course_list_query_keeps_the_platform_page_and_filter_fields() {
+        let query = EvaluationCourseQuery {
+            page: EvaluationCourseListPageQuery { conditions: String::new(), custom: json!({}), order_by: String::new(), pageIndex: 1, pageSize: 100, paginationEnable: true },
+            kcmc: String::new(), jgxm: String::new(), taskid: "synthetic-task".into(), xnxq: "2030-2031-1".into(), pjfs: "4".into(),
+        };
+        let body = serde_json::to_value(query).unwrap();
+        let keys: std::collections::BTreeSet<_> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["jgxm", "kcmc", "page", "pjfs", "taskid", "xnxq"].into_iter().collect());
+        let page_keys: std::collections::BTreeSet<_> = body["page"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(page_keys, ["conditions", "custom", "orderBy", "pageIndex", "pageSize", "paginationEnable"].into_iter().collect());
+    }
+
+    #[test]    fn wrapper_code_uses_page_default_and_rejects_ambiguous_codes() {
+        assert_eq!(wrapper_code(None), 200);
+        assert_eq!(wrapper_code(Some(&Value::Null)), 200);
+        assert_eq!(wrapper_code(Some(&json!(0))), 200);
+        assert_eq!(wrapper_code(Some(&json!(200))), 200);
+        assert_eq!(wrapper_code(Some(&json!(200.0))), 200);
+        assert_eq!(wrapper_code(Some(&json!(0.0))), 200);
+        assert_eq!(wrapper_code(Some(&json!(401))), 401);
+        assert_eq!(wrapper_code(Some(&json!(500))), 500);
+        assert_eq!(wrapper_code(Some(&json!("200"))), -1);
+    }
+
+    #[test]
+    fn synthetic_success_envelope_preserves_unknown_read_fields() {
+        let fixture = json!({"code": 200, "data": [{"syntheticField": "fixture"}]});
+        let object = fixture.as_object().unwrap();
+        assert_eq!(wrapper_code(object.get("code")), 200);
+        assert_eq!(object.get("data").unwrap()[0]["syntheticField"], "fixture");
+    }
+
+    #[test]
+    fn staging_dto_matches_captured_page_payload_and_allows_observed_nulls() {
+        let fixture = json!({
+            "resultList": [{
+                "id": "dimension", "taskid": "task", "zbid": "criterion", "dfdj": "choice",
+                "subjectContent": "item", "xnxqid": "term", "zblx": "type", "rwid": "work",
+                "kkdwid": "unit", "dwid": "department", "libid": "library", "score": "score",
+                "evaltype": "evaluation", "mlid": "catalog", "mlmc": "catalog-name",
+                "pjsjid": "evaluation-id", "cpztcode": "status", "issubmit": "0",
+                "isgrading": "0", "yzbdid": "rule", "cyfz": "weight", "cydj": "level",
+                "kqyzzb": null, "sfdx": null, "sfkyd": 0, "dbfs": null
+            }],
+            "task": {"id":"task", "zpf":0, "issave":"0", "issubmit":0,
+                "libid":"library", "dfyy":"", "pjsc":0}
+        });
+        let parsed: EvaluationCoursePayload = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(parsed.resultList[0].id, json!("dimension"));
+        assert_eq!(parsed.resultList[0].sfdx, Value::Null);
+        validate_course_payload(&parsed).unwrap();
+        let mut unknown = fixture.clone();
+        unknown["task"]["unexpected"] = json!("fixture");
+        assert!(serde_json::from_value::<EvaluationCoursePayload>(unknown).is_err());
+        let mut missing = fixture;
+        missing["resultList"][0].as_object_mut().unwrap().remove("score");
+        assert!(serde_json::from_value::<EvaluationCoursePayload>(missing).is_err());
+    }
+
+    #[test]
+    fn final_submit_fixture_forces_observed_submit_marker() {
+        let payload = EvaluationSubmitPayload {
+            ismydtz: 1,
+            pjsjxs: vec![EvaluationSubmitRow(json!({
+                "xnxqid":"term", "taskid":"task", "xspjid":"course", "kcmc":"synthetic",
+                "issubmit":"1", "id":"old-id"
+            }))],
+        };
+        validate_submit_payload(&payload).unwrap();
+        let body = submit_body(&payload);
+        assert_eq!(body["ismydtz"], 1);
+        assert_eq!(body["pjsjxs"][0]["issubmit"], "0");
+        assert_eq!(body["pjsjxs"][0]["id"], "course");
+        assert_eq!(body["pjsjxs"][0]["kcmc"], "synthetic");
+        assert_eq!(SUBMIT_TASK_PATH, "/api/TSysDdJxapController/saveJdpjg");
+    }
+}

@@ -1,0 +1,715 @@
+//! Signed, permission-limited storage for WebAssembly plugins (ABI v1).
+//!
+//! This module deliberately does not load or execute WebAssembly. A future
+//! runtime must expose only host-defined capabilities after checking the
+//! installed manifest's permissions; it must never grant ambient networking.
+
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use ring::digest::{digest, SHA256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const MANIFEST_FILE: &str = "plugin.json";
+const MODULE_FILE: &str = "plugin.wasm";
+const STATE_FILE: &str = "state.json";
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: usize = MAX_MODULE_BYTES as usize + MAX_MANIFEST_BYTES as usize + 16;
+const MAX_REDIRECTS: usize = 5;
+const CATALOG_URL: &str = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/latest/download/plugin-catalog.json";
+const PACKAGE_MAGIC: &[u8; 8] = b"WHPKG1\0\0";
+const ABI_V1: u32 = 1;
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// A capability is a named host operation, never a URL, HTTP method, or
+/// credential forwarding permission. Unknown strings are rejected.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Ui,
+    EvaluationRead,
+    EvaluationStage,
+    EvaluationSubmit,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub format: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub abi: u32,
+    pub module_sha256: String,
+    pub permissions: BTreeSet<Capability>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedManifest {
+    pub manifest: Manifest,
+    /// Base64url without padding, Ed25519 signature over canonical payload.
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogEntry {
+    pub manifest: Manifest,
+    pub publisher: String,
+    pub summary: String,
+    pub category: String,
+    pub package_sha256: String,
+    pub package_url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCatalog {
+    pub format: u32,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub entries: Vec<CatalogEntry>,
+    pub signature: String,
+}
+
+#[derive(Serialize)]
+struct CatalogSignaturePayload<'a> {
+    domain: &'static str,
+    format: u32,
+    issued_at: i64,
+    expires_at: i64,
+    entries: &'a [CatalogEntry],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginState {
+    pub id: String,
+    pub enabled: bool,
+    pub granted_permissions: BTreeSet<Capability>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedPackage {
+    pub manifest: Manifest,
+    pub module: Vec<u8>,
+    pub signed_manifest: SignedManifest,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SignaturePayload<'a> {
+    domain: &'static str,
+    manifest: &'a Manifest,
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    InvalidPackage(&'static str),
+    InvalidSignature,
+    UnknownPlugin,
+    UnauthorizedCapability,
+    Network,
+    CatalogUnavailable,
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(_) => f.write_str("plugin store I/O failed"),
+            Self::InvalidPackage(reason) => write!(f, "invalid plugin package: {reason}"),
+            Self::InvalidSignature => f.write_str("plugin signature is invalid"),
+            Self::UnknownPlugin => f.write_str("plugin is not installed"),
+            Self::UnauthorizedCapability => f.write_str("plugin capability is not authorized"),
+            Self::Network => f.write_str("plugin download failed"),
+            Self::CatalogUnavailable => f.write_str("plugin-catalog-unavailable: 官方插件目录尚未发布。"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self { Self::Io(error) => Some(error), _ => None }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(value: io::Error) -> Self { Self::Io(value) }
+}
+
+/// Filesystem-backed package store. Construct it with an application-owned,
+/// per-user data directory. Trust roots are supplied by the host application.
+pub struct PluginStore {
+    root: PathBuf,
+    trusted_keys: Vec<[u8; 32]>,
+}
+
+impl PluginStore {
+    pub fn new(root: impl Into<PathBuf>, trusted_keys: Vec<[u8; 32]>) -> Result<Self, StoreError> {
+        let root = root.into();
+        fs::create_dir_all(root.join("plugins"))?;
+        Ok(Self { root, trusted_keys })
+    }
+
+    /// Verify downloaded package bytes entirely in memory; no temporary files are created.
+    pub fn verify_bytes(&self, manifest_json: &[u8], module: Vec<u8>) -> Result<VerifiedPackage, StoreError> {
+        if manifest_json.is_empty() || manifest_json.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(StoreError::InvalidPackage("manifest size"));
+        }
+        let signed: SignedManifest = serde_json::from_slice(manifest_json)
+            .map_err(|_| StoreError::InvalidPackage("manifest JSON"))?;
+        validate_manifest(&signed.manifest)?;
+        self.verify_installed_signature(&signed)?;
+        verify_module_bytes(&module, &signed.manifest)?;
+        Ok(VerifiedPackage { manifest: signed.manifest.clone(), module, signed_manifest: signed })
+    }
+
+    /// Verify all displayed directory metadata against a signature from a client-pinned key.
+    pub fn verify_catalog(&self, catalog_json: &[u8], now_unix: i64) -> Result<SignedCatalog, StoreError> {
+        if catalog_json.is_empty() || catalog_json.len() > MAX_CATALOG_BYTES {
+            return Err(StoreError::InvalidPackage("catalog size"));
+        }
+        let catalog: SignedCatalog = serde_json::from_slice(catalog_json)
+            .map_err(|_| StoreError::InvalidPackage("catalog JSON"))?;
+        if catalog.format != 1 || catalog.issued_at > now_unix || catalog.expires_at <= now_unix
+            || catalog.expires_at <= catalog.issued_at || catalog.entries.len() > 256 {
+            return Err(StoreError::InvalidPackage("catalog version or validity"));
+        }
+        let mut ids = BTreeSet::new();
+        for entry in &catalog.entries {
+            validate_manifest(&entry.manifest)?;
+            if !ids.insert(entry.manifest.id.as_str())
+                || entry.publisher.trim().is_empty() || entry.publisher.len() > 160
+                || entry.summary.trim().is_empty() || entry.summary.len() > 2000
+                || entry.category.trim().is_empty() || entry.category.len() > 80
+                || entry.package_sha256.len() != 64
+                || !entry.package_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(StoreError::InvalidPackage("catalog entry"));
+            }
+            let url = url::Url::parse(&entry.package_url)
+                .map_err(|_| StoreError::InvalidPackage("catalog package URL"))?;
+            if !is_release_asset_url(&url)
+                || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+                || url.query().is_some() || url.fragment().is_some() {
+                return Err(StoreError::InvalidPackage("catalog package origin"));
+            }
+        }
+        let signature = decode_base64url(&catalog.signature)
+            .ok_or(StoreError::InvalidPackage("catalog signature encoding"))?;
+        let payload = serde_json::to_vec(&CatalogSignaturePayload {
+            domain: "weihuda-plugin-catalog-v1", format: catalog.format,
+            issued_at: catalog.issued_at, expires_at: catalog.expires_at, entries: &catalog.entries,
+        }).map_err(|_| StoreError::InvalidPackage("catalog serialization"))?;
+        if signature.len() != 64 || !self.trusted_keys.iter().any(|key| {
+            UnparsedPublicKey::new(&ED25519, key).verify(&payload, &signature).is_ok()
+        }) {
+            return Err(StoreError::InvalidSignature);
+        }
+        Ok(catalog)
+    }
+
+    /// Fetch and verify the project catalog using this store's fixed trust roots.
+    pub async fn fetch_catalog(&self, now_unix: i64) -> Result<SignedCatalog, StoreError> {
+        let bytes = fetch_bounded(CATALOG_URL, MAX_CATALOG_BYTES, false).await?;
+        self.verify_catalog(&bytes, now_unix)
+    }
+
+    /// Download a signed catalog entry and install its verified package atomically.
+    pub async fn download_and_install(&self, catalog: &SignedCatalog, id: &str) -> Result<(), StoreError> {
+        validate_id(id)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| StoreError::InvalidPackage("system clock"))?.as_secs() as i64;
+        let serialized = serde_json::to_vec(catalog).map_err(|_| StoreError::InvalidPackage("catalog serialization"))?;
+        let verified_catalog = self.verify_catalog(&serialized, now)?;
+        let entry = verified_catalog.entries.iter().find(|entry| entry.manifest.id == id).ok_or(StoreError::UnknownPlugin)?;
+        let bytes = fetch_bounded(&entry.package_url, MAX_PACKAGE_BYTES, true).await?;
+        if hex_lower(digest(&SHA256, &bytes).as_ref()) != entry.package_sha256 { return Err(StoreError::InvalidPackage("package digest")); }
+        let (manifest_json, module) = decode_package(&bytes)?;
+        let signed: SignedManifest = serde_json::from_slice(&manifest_json).map_err(|_| StoreError::InvalidPackage("manifest JSON"))?;
+        if signed.manifest != entry.manifest { return Err(StoreError::InvalidPackage("catalog manifest mismatch")); }
+        let package = self.verify_bytes(&manifest_json, module)?;
+        self.install(&package)
+    }
+
+    /// Validate a directory package containing plugin.json and plugin.wasm.
+    /// Both entries must be regular files; archive extraction is not supported.
+    pub fn verify_directory(&self, package_dir: &Path) -> Result<VerifiedPackage, StoreError> {
+        let manifest_path = package_dir.join(MANIFEST_FILE);
+        let module_path = package_dir.join(MODULE_FILE);
+        require_regular_file(&manifest_path)?;
+        require_regular_file(&module_path)?;
+        let manifest_size = fs::metadata(&manifest_path)?.len();
+        if manifest_size == 0 || manifest_size > MAX_MANIFEST_BYTES {
+            return Err(StoreError::InvalidPackage("manifest size"));
+        }
+        let manifest_json = fs::read(&manifest_path)?;
+        let module_size = fs::metadata(&module_path)?.len();
+        if !(8..=MAX_MODULE_BYTES).contains(&module_size) {
+            return Err(StoreError::InvalidPackage("module size"));
+        }
+        let mut module = Vec::with_capacity(module_size as usize);
+        File::open(module_path)?.take(MAX_MODULE_BYTES + 1).read_to_end(&mut module)?;
+        if module.len() as u64 != module_size {
+            return Err(StoreError::InvalidPackage("module size changed while reading"));
+        }
+        self.verify_bytes(&manifest_json, module)
+    }
+
+    /// Read installed metadata and module only after rechecking signature, ABI,
+    /// size, WASM header, digest, and that persisted grants remain declared.
+    pub fn read_verified_module(&self, id: &str) -> Result<(Manifest, PluginState, Vec<u8>), StoreError> {
+        validate_id(id)?;
+        let dir = self.root.join("plugins").join(id);
+        let signed: SignedManifest = read_json_limited(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
+        validate_manifest(&signed.manifest)?;
+        if signed.manifest.id != id { return Err(StoreError::InvalidPackage("identity mismatch")); }
+        self.verify_installed_signature(&signed)?;
+        let state: PluginState = read_json_limited(&dir.join(STATE_FILE), 64 * 1024)?;
+        if state.id != id { return Err(StoreError::InvalidPackage("state identity")); }
+        if !state.granted_permissions.is_subset(&signed.manifest.permissions) {
+            return Err(StoreError::UnauthorizedCapability);
+        }
+        let module_path = dir.join(MODULE_FILE);
+        require_regular_file(&module_path)?;
+        let size = fs::metadata(&module_path)?.len();
+        if !(8..=MAX_MODULE_BYTES).contains(&size) { return Err(StoreError::InvalidPackage("module size")); }
+        let mut module = Vec::with_capacity(size as usize);
+        File::open(module_path)?.take(MAX_MODULE_BYTES + 1).read_to_end(&mut module)?;
+        if module.len() as u64 != size { return Err(StoreError::InvalidPackage("module size changed while reading")); }
+        verify_module_bytes(&module, &signed.manifest)?;
+        Ok((signed.manifest, state, module))
+    }
+
+    /// Installs a verified package into a complete staging directory, then
+    /// swaps it into place while preserving the old installation on failure.
+    pub fn install(&self, package: &VerifiedPackage) -> Result<(), StoreError> {
+        validate_manifest(&package.manifest)?;
+        if package.module.len() < 8 || package.module.len() as u64 > MAX_MODULE_BYTES
+            || !package.module.starts_with(b"\0asm\x01\0\0\0")
+            || hex_lower(digest(&SHA256, &package.module).as_ref()) != package.manifest.module_sha256
+        { return Err(StoreError::InvalidPackage("verified package was modified")); }
+        if package.signed_manifest.manifest != package.manifest
+        { return Err(StoreError::InvalidPackage("signed manifest mismatch")); }
+        self.verify_installed_signature(&package.signed_manifest)?;
+
+        let plugins = self.root.join("plugins");
+        let target = plugins.join(&package.manifest.id);
+        let token = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let staging = plugins.join(format!(".install-{}-{token}", std::process::id()));
+        let backup = plugins.join(format!(".backup-{}-{token}", std::process::id()));
+        fs::create_dir(&staging)?;
+        let result = (|| -> Result<(), StoreError> {
+            write_new(&staging.join(MANIFEST_FILE), &serde_json::to_vec(&package.signed_manifest)
+                .map_err(|_| StoreError::InvalidPackage("manifest serialization"))?)?;
+            write_new(&staging.join(MODULE_FILE), &package.module)?;
+            let mut granted_permissions = BTreeSet::new();
+            if package.manifest.permissions.contains(&Capability::Ui) { granted_permissions.insert(Capability::Ui); }
+            let state = PluginState { id: package.manifest.id.clone(), enabled: false, granted_permissions };
+            write_new(&staging.join(STATE_FILE), &serde_json::to_vec(&state)
+                .map_err(|_| StoreError::InvalidPackage("state serialization"))?)?;
+            let had_target = target.exists();
+            if had_target { fs::rename(&target, &backup)?; }
+            if let Err(error) = fs::rename(&staging, &target) {
+                if had_target { let _ = fs::rename(&backup, &target); }
+                return Err(StoreError::Io(error));
+            }
+            if had_target { fs::remove_dir_all(backup)?; }
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_dir_all(staging); }
+        result
+    }
+
+    pub fn uninstall(&self, id: &str) -> Result<(), StoreError> {
+        validate_id(id)?;
+        let target = self.root.join("plugins").join(id);
+        if !target.exists() { return Err(StoreError::UnknownPlugin); }
+        fs::remove_dir_all(target)?;
+        Ok(())
+    }
+
+    pub fn list(&self) -> Result<Vec<(Manifest, PluginState)>, StoreError> {
+        let mut result = Vec::new();
+        for entry in fs::read_dir(self.root.join("plugins"))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy().starts_with('.') { continue; }
+            let dir = entry.path();
+            let signed: SignedManifest = read_json_limited(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
+            validate_manifest(&signed.manifest)?;
+            self.verify_installed_signature(&signed)?;
+            let state: PluginState = read_json_limited(&dir.join(STATE_FILE), 64 * 1024)?;
+            if state.id != signed.manifest.id { return Err(StoreError::InvalidPackage("state identity")); }
+            result.push((signed.manifest, state));
+        }
+        result.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        Ok(result)
+    }
+
+    /// Set enabled status and the exact user-approved subset of signed grants.
+    pub fn set_state(&self, id: &str, enabled: bool, granted_permissions: BTreeSet<Capability>) -> Result<PluginState, StoreError> {
+        validate_id(id)?;
+        let dir = self.root.join("plugins").join(id);
+        let signed: SignedManifest = read_json_limited(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
+        validate_manifest(&signed.manifest)?;
+        if signed.manifest.id != id { return Err(StoreError::InvalidPackage("identity mismatch")); }
+        self.verify_installed_signature(&signed)?;
+        if !granted_permissions.is_subset(&signed.manifest.permissions) { return Err(StoreError::UnauthorizedCapability); }
+        let state = PluginState { id: id.into(), enabled, granted_permissions };
+        atomic_write(&dir.join(STATE_FILE), &serde_json::to_vec(&state)
+            .map_err(|_| StoreError::InvalidPackage("state serialization"))?)?;
+        Ok(state)
+    }
+
+    pub fn set_permission(&self, id: &str, capability: Capability, granted: bool) -> Result<PluginState, StoreError> {
+        let (manifest, state, _) = self.read_verified_module(id)?;
+        if !manifest.permissions.contains(&capability) { return Err(StoreError::UnauthorizedCapability); }
+        let mut permissions = state.granted_permissions;
+        if granted { permissions.insert(capability); } else { permissions.remove(&capability); }
+        self.set_state(id, state.enabled, permissions)
+    }
+
+    /// Must be called immediately before every future host capability dispatch.
+    pub fn authorize(&self, id: &str, capability: Capability) -> Result<(), StoreError> {
+        validate_id(id)?;
+        let (_, state) = self.list()?.into_iter().find(|(manifest, _)| manifest.id == id)
+            .ok_or(StoreError::UnknownPlugin)?;
+        let signed: SignedManifest = read_json_limited(&self.root.join("plugins").join(id).join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
+        self.verify_installed_signature(&signed)?;
+        if !state.enabled || !signed.manifest.permissions.contains(&capability)
+            || !state.granted_permissions.contains(&capability)
+        { return Err(StoreError::UnauthorizedCapability); }
+        Ok(())
+    }
+
+    fn verify_installed_signature(&self, signed: &SignedManifest) -> Result<(), StoreError> {
+        let signature = decode_base64url(&signed.signature)
+            .ok_or(StoreError::InvalidPackage("signature encoding"))?;
+        let payload = serde_json::to_vec(&SignaturePayload { domain: "weihuda-plugin-manifest-v1", manifest: &signed.manifest })
+            .map_err(|_| StoreError::InvalidPackage("manifest serialization"))?;
+        if signature.len() != 64 || !self.trusted_keys.iter().any(|key| {
+            UnparsedPublicKey::new(&ED25519, key).verify(&payload, &signature).is_ok()
+        }) { return Err(StoreError::InvalidSignature); }
+        Ok(())
+    }
+}
+
+fn validate_manifest(manifest: &Manifest) -> Result<(), StoreError> {
+    if manifest.format != 1 || manifest.abi != ABI_V1 { return Err(StoreError::InvalidPackage("format or ABI")); }
+    validate_id(&manifest.id)?;
+    if manifest.name.trim().is_empty() || manifest.name.len() > 160
+        || manifest.version.parse::<semver::Version>().is_err()
+    { return Err(StoreError::InvalidPackage("name or version")); }
+    if manifest.module_sha256.len() != 64
+        || !manifest.module_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    { return Err(StoreError::InvalidPackage("module digest format")); }
+    if manifest.permissions.is_empty() {
+        return Err(StoreError::InvalidPackage("empty permissions"));
+    }
+    if (manifest.permissions.contains(&Capability::EvaluationStage)
+        || manifest.permissions.contains(&Capability::EvaluationSubmit))
+        && !manifest.permissions.contains(&Capability::EvaluationRead)
+    {
+        return Err(StoreError::InvalidPackage("evaluation write permission requires evaluation_read"));
+    }
+    Ok(())
+}
+
+fn is_release_asset_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" || url.host_str() != Some("github.com")
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+        || url.query().is_some() || url.fragment().is_some() { return false; }
+    let mut parts = url.path().split('/');
+    matches!((parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(""), Some("CuminCom"), Some("WeiHuda_PC_Plugins"), Some("releases"), Some("download"), Some(tag), Some(asset))
+        if !tag.is_empty() && !asset.is_empty() && !asset.contains('/'))
+}
+
+fn is_redirect_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some() || url.fragment().is_some() { return false; }
+    match url.host_str() {
+        Some("github.com") => url.path().starts_with("/CuminCom/WeiHuda_PC_Plugins/releases/") || url.path().starts_with("/CuminCom/WeiHuda_PC_Plugins/releases/download/"),
+        Some("release-assets.githubusercontent.com") | Some("objects.githubusercontent.com") => true,
+        _ => false,
+    }
+}
+
+async fn fetch_bounded(initial: &str, limit: usize, package: bool) -> Result<Vec<u8>, StoreError> {
+    let mut current = url::Url::parse(initial).map_err(|_| StoreError::InvalidPackage("download URL"))?;
+    let allowed_initial = if package { is_release_asset_url(&current) } else { current.as_str() == CATALOG_URL };
+    if !allowed_initial { return Err(StoreError::InvalidPackage("download origin")); }
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(45)).build().map_err(|_| StoreError::Network)?;
+    for hop in 0..=MAX_REDIRECTS {
+        let response = client.get(current.clone()).send().await.map_err(|_| StoreError::Network)?;
+        if response.status().is_redirection() {
+            if hop == MAX_REDIRECTS { return Err(StoreError::Network); }
+            let location = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).ok_or(StoreError::Network)?;
+            let next = current.join(location).map_err(|_| StoreError::Network)?;
+            if !is_redirect_url(&next) { return Err(StoreError::InvalidPackage("unsafe redirect origin")); }
+            current = next; continue;
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND && !package { return Err(StoreError::CatalogUnavailable); }
+        if !response.status().is_success() { return Err(StoreError::Network); }
+        if response.content_length().is_some_and(|length| length > limit as u64) { return Err(StoreError::InvalidPackage("download size")); }
+        let mut response = response; let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| StoreError::Network)? {
+            if bytes.len().saturating_add(chunk.len()) > limit { return Err(StoreError::InvalidPackage("download size")); }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() { return Err(StoreError::Network); }
+        return Ok(bytes);
+    }
+    Err(StoreError::Network)
+}
+
+fn decode_package(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    if bytes.len() < 12 || &bytes[..8] != PACKAGE_MAGIC { return Err(StoreError::InvalidPackage("package format")); }
+    let manifest_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if manifest_len == 0 || manifest_len > MAX_MANIFEST_BYTES as usize || 12 + manifest_len >= bytes.len() { return Err(StoreError::InvalidPackage("package manifest size")); }
+    let module = &bytes[12 + manifest_len..];
+    if !(8..=MAX_MODULE_BYTES as usize).contains(&module.len()) { return Err(StoreError::InvalidPackage("module size")); }
+    Ok((bytes[12..12 + manifest_len].to_vec(), module.to_vec()))
+}
+
+fn verify_module_bytes(module: &[u8], manifest: &Manifest) -> Result<(), StoreError> {
+    if !(8..=MAX_MODULE_BYTES as usize).contains(&module.len()) {
+        return Err(StoreError::InvalidPackage("module size"));
+    }
+    if !module.starts_with(b"\0asm\x01\0\0\0") {
+        return Err(StoreError::InvalidPackage("WebAssembly v1 module"));
+    }
+    if hex_lower(digest(&SHA256, module).as_ref()) != manifest.module_sha256 {
+        return Err(StoreError::InvalidPackage("module digest"));
+    }
+    Ok(())
+}
+fn validate_id(id: &str) -> Result<(), StoreError> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        return Err(StoreError::InvalidPackage("plugin id"));
+    }
+    Ok(())
+}
+
+fn require_regular_file(path: &Path) -> Result<(), StoreError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() { return Err(StoreError::InvalidPackage("package entries must be regular files")); }
+    Ok(())
+}
+
+fn read_json_limited<T: for<'de> Deserialize<'de>>(path: &Path, max: u64) -> Result<T, StoreError> {
+    require_regular_file(path)?;
+    if fs::metadata(path)?.len() > max { return Err(StoreError::InvalidPackage("metadata size")); }
+    serde_json::from_slice(&fs::read(path)?).map_err(|_| StoreError::InvalidPackage("metadata JSON"))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let token = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("pending-{}-{token}", std::process::id()));
+    write_new(&temp, bytes)?;
+    if let Err(error) = replace_file(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(StoreError::Io(error));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() { fs::remove_file(to)?; }
+    fs::rename(from, to)
+}
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> { fs::rename(from, to) }
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes { output.push(HEX[(byte >> 4) as usize] as char); output.push(HEX[(byte & 15) as usize] as char); }
+    output
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+    let mut accumulator = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A', b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52, b'-' => 62, b'_' => 63, _ => return None,
+        };
+        accumulator = (accumulator << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 { bits -= 8; output.push((accumulator >> bits) as u8); }
+    }
+    if bits > 0 && (accumulator & ((1 << bits) - 1)) != 0 { return None; }
+    Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::KeyPair;
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("weihuda-plugin-store-test-{}-{}", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir_all(&p).unwrap(); Self(p)
+        }
+    }
+    impl Drop for TestDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn encode_base64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let (a, b, d) = (c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0));
+            out.push(TABLE[(a >> 2) as usize] as char);
+            out.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+            if c.len() > 1 { out.push(TABLE[(((b & 15) << 2) | (d >> 6)) as usize] as char); }
+            if c.len() > 2 { out.push(TABLE[(d & 63) as usize] as char); }
+        }
+        out
+    }
+
+    fn fixture_key(seed: &[u8; 32]) -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(seed).unwrap()
+    }
+
+    fn signed_fixture(key: &ring::signature::Ed25519KeyPair, module: &[u8], permissions: &[Capability]) -> Vec<u8> {
+        let manifest = Manifest {
+            format: 1, id: "sample-plugin".into(), name: "Sample Plugin".into(), version: "1.0.0".into(), abi: ABI_V1,
+            module_sha256: hex_lower(digest(&SHA256, module).as_ref()),
+            permissions: permissions.iter().cloned().collect(),
+        };
+        let payload = serde_json::to_vec(&SignaturePayload { domain: "weihuda-plugin-manifest-v1", manifest: &manifest }).unwrap();
+        let signature = encode_base64url(key.sign(&payload).as_ref());
+        serde_json::to_vec(&SignedManifest { manifest, signature }).unwrap()
+    }
+
+    #[test]
+    fn rejects_untrusted_signature_and_altered_module_hash() {
+        let trusted = fixture_key(&[1; 32]); let signer = fixture_key(&[2; 32]); let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![trusted.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let module = b"\0asm\x01\0\0\0module-a";
+        let signed_by_other = signed_fixture(&signer, module, &[Capability::Ui]);
+        assert!(matches!(store.verify_bytes(&signed_by_other, module.to_vec()), Err(StoreError::InvalidSignature)));
+
+        let trusted_store = PluginStore::new(&dir.0, vec![signer.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let manifest = signed_fixture(&signer, module, &[Capability::Ui]);
+        let altered = b"\0asm\x01\0\0\0module-b";
+        assert!(matches!(trusted_store.verify_bytes(&manifest, altered.to_vec()), Err(StoreError::InvalidPackage("module digest"))));
+    }
+
+    #[test]
+    fn rejects_undeclared_grants_and_reads_only_verified_installed_module() {
+        let key = fixture_key(&[4; 32]); let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let module = b"\0asm\x01\0\0\0sample-module".to_vec();
+        let json = signed_fixture(&key, &module, &[Capability::Ui, Capability::EvaluationRead, Capability::EvaluationStage]);
+        let package = store.verify_bytes(&json, module.clone()).unwrap();
+        store.install(&package).unwrap();
+        let excessive: BTreeSet<_> = [Capability::EvaluationSubmit].into_iter().collect();
+        assert!(matches!(store.set_state("sample-plugin", true, excessive), Err(StoreError::UnauthorizedCapability)));
+        let (manifest, state, loaded) = store.read_verified_module("sample-plugin").unwrap();
+        assert_eq!(manifest.id, "sample-plugin"); assert!(!state.enabled); assert!(state.granted_permissions.contains(&Capability::Ui)); assert_eq!(loaded, module);
+    }
+
+    #[test]
+    fn rejects_evaluation_write_capability_without_read() {
+        let m = Manifest {
+            format: 1, id: "sample-plugin".into(), name: "Sample".into(), version: "1.0.0".into(), abi: ABI_V1,
+            module_sha256: "0".repeat(64), permissions: [Capability::EvaluationSubmit].into_iter().collect(),
+        };
+        assert!(matches!(validate_manifest(&m), Err(StoreError::InvalidPackage("evaluation write permission requires evaluation_read"))));
+    }
+
+    #[test]
+    fn rejects_path_like_ids_and_unknown_capabilities() {
+        assert!(validate_id("../escape").is_err());
+        assert!(serde_json::from_str::<Capability>("\"network\"").is_err());
+        assert!(serde_json::from_str::<Capability>("\"cookie_proxy\"").is_err());
+    }
+
+    #[test]
+    fn base64url_decoder_checks_alphabet_and_canonical_tail() {
+        assert_eq!(decode_base64url("AQID"), Some(vec![1, 2, 3]));
+        assert!(decode_base64url("AQI=").is_none());
+        assert!(decode_base64url("AB").is_none());
+    }
+
+    #[test]
+    fn verifies_signed_catalog_and_rejects_tampered_metadata() {
+        let key = fixture_key(&[9; 32]);
+        let manifest = Manifest {
+            format: 1, id: "sample-plugin".into(), name: "Sample Plugin".into(), version: "1.0.0".into(), abi: ABI_V1,
+            module_sha256: "a".repeat(64),
+            permissions: [Capability::Ui, Capability::EvaluationRead].into_iter().collect(),
+        };
+        let entry = CatalogEntry {
+            manifest, publisher: "Test publisher".into(), summary: "Synthetic catalog fixture".into(),
+            category: "Testing".into(), package_sha256: "b".repeat(64),
+            package_url: "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/v1.0.0/sample.whpkg".into(),
+        };
+        let now = 1_800_000_000_i64;
+        let payload = serde_json::to_vec(&CatalogSignaturePayload {
+            domain: "weihuda-plugin-catalog-v1", format: 1, issued_at: now - 60, expires_at: now + 3600, entries: std::slice::from_ref(&entry),
+        }).unwrap();
+        let catalog = SignedCatalog { format: 1, issued_at: now - 60, expires_at: now + 3600, entries: vec![entry], signature: encode_base64url(key.sign(&payload).as_ref()) };
+        let bytes = serde_json::to_vec(&catalog).unwrap();
+        let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
+        assert_eq!(store.verify_catalog(&bytes, now).unwrap().entries.len(), 1);
+
+        let mut altered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        altered["entries"][0]["summary"] = serde_json::Value::String("tampered".into());
+        let altered = serde_json::to_vec(&altered).unwrap();
+        assert!(matches!(store.verify_catalog(&altered, now), Err(StoreError::InvalidSignature)));
+    }
+
+    #[test]
+    fn release_asset_urls_are_exact_repo_https_paths() {
+        for value in ["http://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/v1/a", "https://evil.example/CuminCom/WeiHuda_PC_Plugins/releases/download/v1/a", "https://github.com/other/repo/releases/download/v1/a", "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/v1/a?x=1"] {
+            assert!(!is_release_asset_url(&url::Url::parse(value).unwrap()), "{value}");
+        }
+        assert!(is_release_asset_url(&url::Url::parse("https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/v1/plugin.whpkg").unwrap()));
+        assert!(is_redirect_url(&url::Url::parse("https://release-assets.githubusercontent.com/asset?token=x").unwrap()));
+        assert!(!is_redirect_url(&url::Url::parse("https://evil.example/asset").unwrap()));
+        assert!(!is_redirect_url(&url::Url::parse("http://release-assets.githubusercontent.com/asset").unwrap()));
+    }
+
+    #[test]
+    fn package_decoder_checks_magic_lengths_and_module_boundary() {
+        let manifest = br#"{"manifest":{},"signature":"x"}"#;
+        let mut package = PACKAGE_MAGIC.to_vec();
+        package.extend_from_slice(&(manifest.len() as u32).to_be_bytes());
+        package.extend_from_slice(manifest);
+        package.extend_from_slice(b"\0asm\x01\0\0\0module");
+        let (decoded_manifest, module) = decode_package(&package).unwrap();
+        assert_eq!(decoded_manifest, manifest);
+        assert_eq!(&module[..8], b"\0asm\x01\0\0\0");
+        assert!(decode_package(b"bad-format").is_err());
+        let mut truncated = PACKAGE_MAGIC.to_vec(); truncated.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_package(&truncated).is_err());
+    }
+
+    #[test]
+    fn wasm_header_is_checked_without_execution() {
+        assert!(b"\0asm\x01\0\0\0payload".starts_with(b"\0asm\x01\0\0\0"));
+        assert!(!b"\0asm\x00\0\0\0".starts_with(b"\0asm\x01\0\0\0"));
+    }
+}

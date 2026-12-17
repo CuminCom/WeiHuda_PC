@@ -1,0 +1,49 @@
+/** Versioned, structured-clone-safe protocol between the host and a plugin Worker. */
+export const PLUGIN_PROTOCOL_VERSION = 1 as const;
+export type PluginCapability = 'ui.render' | 'campus.evaluation.read' | 'campus.evaluation.write';
+export type PluginPermissionMode = 'read' | 'write';
+export interface PluginPermission { capability: PluginCapability; mode: PluginPermissionMode; description: string }
+export interface PluginCatalogEntry {
+  id: string; version: string; name: string; summary: string; publisher: string; category: string;
+  permissions: PluginPermission[]; signature: string; packageUrl?: string; wasmBytes?: Uint8Array;
+}
+export interface InstalledPlugin { id: string; name: string; version: string; enabled: boolean; grantedCapabilities: PluginCapability[]; installedAt: string; lastError?: string }
+export interface PluginCenterSnapshot { catalog: PluginCatalogEntry[]; installed: InstalledPlugin[]; loading: boolean; error?: string; installedError?: string }
+export type PluginViewNode =
+  | {type:'text'; text:string}
+  | {type:'heading'; level:2|3; text:string}
+  | {type:'button'; id:string; label:string; action:string; disabled?:boolean}
+  | {type:'field'; id:string; label:string; value:string; placeholder?:string; multiline?:boolean; disabled?:boolean}
+  | {type:'select'; id:string; label:string; value:string; options:Array<{label:string;value:string}>; disabled?:boolean}
+  | {type:'checkbox'; id:string; label:string; checked:boolean; disabled?:boolean}
+  | {type:'list'; items:PluginViewNode[]}
+  | {type:'notice'; tone:'info'|'success'|'warning'|'error'; text:string};
+export interface PluginViewDescription {protocol:typeof PLUGIN_PROTOCOL_VERSION; title:string; nodes:PluginViewNode[]}
+export type PluginHostEvent =
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.init'; pluginId:string; grantedCapabilities:PluginCapability[]; input?:unknown}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.ui.event'; eventId:string; controlId:string; action:string; value?:string|boolean}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.capability.result'; requestId:string; ok:true; value:unknown}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.capability.result'; requestId:string; ok:false; error:{code:string;message:string}};
+export type PluginWorkerEvent =
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'plugin.ready'}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'plugin.view'; view:PluginViewDescription}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'plugin.capability.request'; requestId:string; capability:PluginCapability; operation:string; payload:unknown}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'plugin.error'; code:string; message:string};
+/** Host-only adapter. Catalog, persistence, signature checks and native IPC are replaceable. */
+export interface PluginRuntimeContext {pluginId:string; enabled:boolean; grantedCapabilities:PluginCapability[]; wasmBytes:Uint8Array}
+export interface PluginCenterAdapter {
+  listCatalog(): Promise<PluginCatalogEntry[]>;
+  getInstalled(): Promise<InstalledPlugin[]>;
+  install(pluginId:string,confirmed:true): Promise<InstalledPlugin>;
+  uninstall(pluginId:string,confirmed:true): Promise<void>;
+  toggle(pluginId:string,enabled:boolean,confirmed:true): Promise<InstalledPlugin>;
+  getRuntimeContext(pluginId:string): Promise<PluginRuntimeContext>;
+  /** Must independently authorize capability+operation; never accept arbitrary URLs or request details. */
+  invokePluginCapability(pluginId:string,capability:PluginCapability,operation:string,payload:unknown): Promise<unknown>;
+  setCapability?(pluginId:string,capability:PluginCapability,granted:boolean,confirmed:true): Promise<InstalledPlugin>;
+}
+export const permissionLabel: Record<PluginCapability,string> = {
+  'ui.render':'在微湖大内显示插件页面',
+  'campus.evaluation.read':'读取当前账号可评价的教学任务与课程信息',
+  'campus.evaluation.write':'按你的确认暂存评价并提交教学任务',
+};

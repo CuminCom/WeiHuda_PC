@@ -25,6 +25,9 @@ impl Fixture {
             generation: AtomicU64::new(0),
             vault: Vault(self.data.clone()),
             credentials: CredentialVault::new(&self.id),
+            plugins: None,
+            evaluation_cache: Mutex::new(std::collections::HashMap::new()),
+            evaluation_confirmations: Mutex::new(std::collections::HashMap::new()),
         }
     }
 

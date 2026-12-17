@@ -1,0 +1,1 @@
+{"target":"wasm32-unknown-unknown","profile":"release","artifact":"target/wasm32-unknown-unknown/release/weihuda_evaluation_plugin.wasm","abi":1,"id":"hnu-course-evaluation","name":"期终教学评价","permissions":["ui.render","campus.evaluation.read","campus.evaluation.write"]}

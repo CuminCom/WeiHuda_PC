@@ -1,5 +1,6 @@
 [package]
 name = "weihuda-desktop"
+default-run = "weihuda-desktop"
 version = "1.0.3"
 edition = "2024"
 license = "AGPL-3.0-only"
@@ -14,6 +15,7 @@ semver = "1"
 hnu_query = { path = "../vendor/hnu_query", version = "=5.2.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+ring = "=0.17.14"
 zeroize = "=1.9.2"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["sync", "time", "macros"] }
