@@ -4,7 +4,7 @@ fn main() {
         "enable_auto_relogin", "set_auto_relogin_retention", "disable_auto_relogin", "query", "open_reference", "save_diagnostics",
         "check_for_update", "install_update",
         "plugin_catalog", "plugin_list_installed", "plugin_install", "plugin_uninstall",
-        "plugin_set_enabled", "plugin_set_permission", "plugin_runtime_context", "plugin_capability", "plugin_preview_read_only",
+        "plugin_set_enabled", "plugin_set_permission", "plugin_runtime_context", "plugin_capability", "plugin_preview_read_only", "plugin_evaluation_preview_mode",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build Tauri application manifest");

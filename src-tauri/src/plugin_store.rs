@@ -27,9 +27,13 @@ const CATALOG_URL: &str = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releas
 
 #[cfg(feature = "plugin-offline-preview")]
 const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-offline-preview/plugin-catalog.json");
+#[cfg(feature = "plugin-evaluation-stage-preview")]
+const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/plugin-catalog.json");
 #[cfg(feature = "plugin-offline-preview")]
 const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-offline-preview/hnu-course-evaluation-1.0.0.whpkg");
-#[cfg(feature = "plugin-offline-preview")]
+#[cfg(feature = "plugin-evaluation-stage-preview")]
+const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/hnu-course-evaluation-1.0.0.whpkg");
+#[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
 const OFFLINE_PREVIEW_PLUGIN_ID: &str = "hnu-course-evaluation";
 const PACKAGE_MAGIC: &[u8; 8] = b"WHPKG1\0\0";
 const ABI_V1: u32 = 1;
@@ -233,14 +237,14 @@ impl PluginStore {
     ///
     /// The asset is compiled into the preview binary; this method accepts no
     /// filesystem path and never performs network I/O.
-    #[cfg(feature = "plugin-offline-preview")]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
     pub fn offline_preview_catalog(&self, now_unix: i64) -> Result<SignedCatalog, StoreError> {
         self.verify_catalog(OFFLINE_PREVIEW_CATALOG, now_unix)
     }
 
     /// Install the fixed preview package through the same catalog and package
     /// verification path used by the normal catalog flow.
-    #[cfg(feature = "plugin-offline-preview")]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
     pub fn install_offline_preview(&self, now_unix: i64, id: &str) -> Result<(), StoreError> {
         validate_id(id)?;
         if id != OFFLINE_PREVIEW_PLUGIN_ID {
@@ -632,7 +636,7 @@ mod tests {
 
     // Public verification key already pinned by the host application. This is
     // public material; no signing key is included or accessed by the test.
-    #[cfg(feature = "plugin-offline-preview")]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
     const PLUGIN_TRUSTED_KEY_FOR_TESTS: [u8; 32] = [
         0xbe, 0x38, 0x9f, 0x53, 0x80, 0x23, 0x42, 0x8d,
         0xf9, 0x78, 0xb8, 0x82, 0x6e, 0xe8, 0x8f, 0x0b,
@@ -742,7 +746,7 @@ mod tests {
         assert!(!is_redirect_url(&url::Url::parse("http://release-assets.githubusercontent.com/asset").unwrap()));
     }
 
-    #[cfg(feature = "plugin-offline-preview")]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
     #[test]
     fn embedded_offline_preview_uses_signed_catalog_and_package() {
         let catalog: SignedCatalog = serde_json::from_slice(OFFLINE_PREVIEW_CATALOG).unwrap();
@@ -759,7 +763,7 @@ mod tests {
         assert_eq!(hex_lower(digest(&SHA256, &module).as_ref()), manifest.module_sha256);
     }
 
-    #[cfg(feature = "plugin-offline-preview")]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
     #[test]
     fn embedded_offline_preview_rejects_expired_catalog() {
         let catalog: SignedCatalog = serde_json::from_slice(OFFLINE_PREVIEW_CATALOG).unwrap();

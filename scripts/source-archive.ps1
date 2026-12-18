@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets)
+param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets)
 # Only whitelisted source files; no logins, captures, .git, tools or build results.
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -44,12 +44,18 @@ function AddVendorRust([string]$file){
  try{$bytes=[Text.Encoding]::UTF8.GetBytes($text);$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
 }
 try {
- $names='.gitignore','.gitattributes','LICENSE','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json','src-tauri/tauri.netflow-preview.conf.json','src-tauri/tauri.evaluation-readonly-preview.conf.json'
+ $names='.gitignore','.gitattributes','LICENSE','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json','src-tauri/tauri.netflow-preview.conf.json','src-tauri/tauri.evaluation-readonly-preview.conf.json','src-tauri/tauri.evaluation-stage-preview.conf.json'
  foreach($name in $names){AddSource "$root/$name"}
  if ($IncludeOfflineEvaluationPreviewAssets) {
   # These are the two signed distribution artifacts, not a directory of local inputs.
   foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
    AddSource "$root/src-tauri/plugin-offline-preview/$name"
+  }
+ }
+ if ($IncludeEvaluationStagePreviewAssets) {
+  # Include only the stage preview's signed, freshly generated package and catalog.
+  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
+   AddSource "$root/src-tauri/plugin-evaluation-stage-preview/$name"
   }
  }
  foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs','plugins'){

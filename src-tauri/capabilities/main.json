@@ -8,6 +8,6 @@
     "allow-query", "allow-open-reference", "allow-save-diagnostics",
     "allow-check-for-update", "allow-install-update",
     "allow-plugin-catalog", "allow-plugin-list-installed", "allow-plugin-install", "allow-plugin-uninstall",
-    "allow-plugin-set-enabled", "allow-plugin-set-permission", "allow-plugin-runtime-context", "allow-plugin-capability", "allow-plugin-preview-read-only"
+    "allow-plugin-set-enabled", "allow-plugin-set-permission", "allow-plugin-runtime-context", "allow-plugin-capability", "allow-plugin-preview-read-only", "allow-plugin-evaluation-preview-mode"
   ]
 }

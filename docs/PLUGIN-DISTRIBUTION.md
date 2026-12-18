@@ -44,3 +44,10 @@
 ## 实际提交尚未开放
 
 本地保存的学校页面脚本表明，最终提交前会通过 `findPjDxqk` 获取任务的独立课程清单，并按任务条件校验满意度规则；不能把初始课程查询返回的行直接视为该清单。正式开放前需补齐这两项核验及提交后的状态确认。遇到不能确认的响应要停止后续学校写入，且不能把中止当作回滚。
+
+
+## Windows 暂存测试预览
+
+仅在维护者明确启动构建时，使用 `scripts/build-evaluation-stage-preview.ps1` 生成暂存测试版。脚本调用现有 `scripts/plugin-package.ps1`，从当前 `plugins/evaluation` 源码编译并签发新插件包；随后以本地已签名目录为元数据基线，更新新包对应的清单、包摘要和短期目录有效期，再调用签名器 `--catalog` 签发独立目录。签名私钥只由签名器读取，不由脚本读取、打印或复制。目录签发后，脚本先调用签名器 `--verify-catalog` 按 Rust 同一 canonical payload 和固定公钥本地验签，成功后才复制到内置目录。版本化工作目录 `release/evaluation-stage-work-rN/` 会保留供检查，其中包含新插件包、待签名目录和已签名目录；清理由维护者自行决定。
+
+暂存版的内置目录与插件包位于 `src-tauri/plugin-evaluation-stage-preview/`，与只读预览资产隔离。源码归档只在明确选择暂存版归档时纳入这两个签名文件，其余敏感样本排除规则继续生效。暂存测试版允许经用户确认写入课程暂存，并禁止最终任务提交；其输出目录、EXE 文件名和应用 identifier 与正式版及只读预览分开。生成必须显式指定未占用的 revision，例如 `./scripts/build-evaluation-stage-preview.ps1 -Revision 48`。

@@ -1,5 +1,5 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
-import type {PluginCenterAdapter,PluginViewDescription} from '../center/types';
+import type {PluginCenterAdapter,PluginEvaluationPreviewMode,PluginViewDescription} from '../center/types';
 import {PluginViewRenderer} from './PluginViewRenderer';
 import {WasmPluginRuntime} from './host';
 
@@ -8,7 +8,7 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
   const [view,setView]=useState<PluginViewDescription>();
   const [busy,setBusy]=useState(false);
   const [launching,setLaunching]=useState(false);
-  const [previewReadOnly,setPreviewReadOnly]=useState(true);
+  const [previewMode,setPreviewMode]=useState<PluginEvaluationPreviewMode>('read-only');
   const [readGranted,setReadGranted]=useState(false);
   const [contextLoaded,setContextLoaded]=useState(false);
   const [writeGranted,setWriteGranted]=useState(false);
@@ -23,7 +23,8 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
     const id=++launchId.current;
     setError(undefined);setTerminal(false);setLaunching(true);
     try{
-      const [context,readOnly]=await Promise.all([adapter.getRuntimeContext(pluginId),adapter.getPreviewReadOnly?.() ?? Promise.resolve(true)]);
+      const modePromise=adapter.getEvaluationPreviewMode?.() ?? adapter.getPreviewReadOnly?.().then(readOnly=>readOnly?'read-only':'normal') ?? Promise.resolve('read-only' as const);
+      const [context,mode]=await Promise.all([adapter.getRuntimeContext(pluginId),modePromise]);
       if(id!==launchId.current)return;
       setContextLoaded(true);
       if(!context.enabled)throw new Error('此插件当前已停用，请前往插件中心启用。');
@@ -32,11 +33,11 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
       setReadGranted(hasRead);
       setWriteGranted(context.grantedCapabilities.includes('campus.evaluation.write'));
       if(evaluation&&!hasRead)return;
-      const blockWrites=readOnly!==false;
-      setPreviewReadOnly(blockWrites);
-      const instance=new WasmPluginRuntime({adapter,onView:next=>{if(id===launchId.current)setView(next);},onError:message=>{if(id===launchId.current){setError(message);setTerminal(true);setBusy(false);}},onReady:()=>{if(id===launchId.current)onReady?.();},onBusyChange:next=>{if(id===launchId.current)setBusy(next);},capabilityPolicy:cap=>!blockWrites||cap!=='campus.evaluation.write'});
+      const blockWrites=mode==='read-only';
+      setPreviewMode(mode);
+      const instance=new WasmPluginRuntime({adapter,onView:next=>{if(id===launchId.current)setView(next);},onError:message=>{if(id===launchId.current){setError(message);setTerminal(true);setBusy(false);}},onReady:()=>{if(id===launchId.current)onReady?.();},onBusyChange:next=>{if(id===launchId.current)setBusy(next);},capabilityPolicy:(cap,operation)=>!blockWrites&&(mode!=='stage-only'||cap!=='campus.evaluation.write'||operation==='stageCourseEvaluation')});
       const params=input&&typeof input==='object'?input as Record<string,unknown>:{};
-      const runtimeInput=evaluation?{...params,currentTerm:params.currentTerm||currentAcademicTerm(),pjfs:params.pjfs||'4',batchNonce:crypto.randomUUID()}:input;
+      const runtimeInput=evaluation?{...params,currentTerm:params.currentTerm||currentAcademicTerm(),pjfs:params.pjfs||'4',batchNonce:crypto.randomUUID(),...(mode==='stage-only'?{stageOnly:true}:{})}:input;
       await instance.start(context,runtimeInput);
       if(id!==launchId.current){instance.stop();return;}
       viewRef.current=instance;
@@ -53,8 +54,9 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
     :needsReadGrant?<div className="wh-plugin-state"><strong>缺少教学任务读取权限</strong><p>此插件需要“读取当前账号可评价的教学任务与课程信息”权限。尚未启动插件，也没有发起查询。</p><button className="wh-btn wh-primary" onClick={onManage}>前往插件中心授权</button></div>
     :view?<>
       <div className="wh-plugin-runtime-tools"><button className="wh-btn wh-outline" onClick={close}>返回插件中心</button></div>
-      {evaluation&&previewReadOnly&&<div className="wh-plugin-view-notice is-warning" role="status">只读预览：当前版本不会向学校暂存或提交评价。</div>}
-      <PluginViewRenderer view={view} busy={busy||terminal} hideEvaluationWrites={evaluation&&(previewReadOnly||!readGranted||!writeGranted)} onEvent={(controlId,action,value)=>{if(terminal)return;try{viewRef.current?.sendUiEvent(controlId,action,value);}catch(reason){viewRef.current?.stop();viewRef.current=undefined;setError(reason instanceof Error?reason.message:'无法发送插件操作。');setTerminal(true);}}}/>
+      {evaluation&&previewMode==='read-only'&&<div className="wh-plugin-view-notice is-warning" role="status">只读预览：当前版本不会向学校暂存或提交评价。</div>}
+      {evaluation&&previewMode==='stage-only'&&<div className="wh-plugin-view-notice is-warning" role="alert"><strong>测试模式：允许逐门暂存，绝不执行任务最终提交；暂存不能撤销。</strong></div>}
+      <PluginViewRenderer view={view} busy={busy||terminal} hideEvaluationWrites={evaluation&&(previewMode==='read-only'||!readGranted||!writeGranted)} onEvent={(controlId,action,value)=>{if(terminal)return;try{viewRef.current?.sendUiEvent(controlId,action,value);}catch(reason){viewRef.current?.stop();viewRef.current=undefined;setError(reason instanceof Error?reason.message:'无法发送插件操作。');setTerminal(true);}}}/>
     </>
     :error?null:<div className="wh-plugin-state"><strong>{launching?'正在启动插件…':'插件尚未运行'}</strong><p>插件需要已安装、启用并获得所需权限。</p>{!launching&&<button className="wh-btn wh-primary" onClick={()=>void launch()}>重新启动</button>}</div>}
   </section>;

@@ -5,6 +5,7 @@ import type {
   PluginCapability,
   PluginCatalogEntry,
   PluginCenterAdapter,
+  PluginEvaluationPreviewMode,
   PluginPermission,
   PluginRuntimeContext,
 } from './center/types';
@@ -139,9 +140,13 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     return installed;
   }
 
-  async getPreviewReadOnly(): Promise<boolean> {
-    if (!isTauri()) return false;
-    return invoke<boolean>('plugin_preview_read_only');
+  async getEvaluationPreviewMode(): Promise<PluginEvaluationPreviewMode> {
+    if (!isTauri()) return 'normal';
+    const mode = await invoke<PluginEvaluationPreviewMode>('plugin_evaluation_preview_mode');
+    if (mode !== 'read-only' && mode !== 'stage-only' && mode !== 'normal') {
+      throw new Error('原生插件服务返回了无效的评教测试模式。');
+    }
+    return mode;
   }
 
   async getRuntimeContext(pluginId: string): Promise<PluginRuntimeContext> {

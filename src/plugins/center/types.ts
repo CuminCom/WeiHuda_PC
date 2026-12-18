@@ -19,6 +19,7 @@ export type PluginViewNode =
   | {type:'list'; items:PluginViewNode[]}
   | {type:'notice'; tone:'info'|'success'|'warning'|'error'; text:string};
 export interface PluginViewDescription {protocol:typeof PLUGIN_PROTOCOL_VERSION; title:string; nodes:PluginViewNode[]}
+export type PluginEvaluationPreviewMode = 'read-only' | 'stage-only' | 'normal';
 export type PluginHostEvent =
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.init'; pluginId:string; grantedCapabilities:PluginCapability[]; input?:unknown}
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.ui.event'; eventId:string; controlId:string; action:string; value?:string|boolean}
@@ -38,6 +39,8 @@ export interface PluginCenterAdapter {
   uninstall(pluginId:string,confirmed:true): Promise<void>;
   toggle(pluginId:string,enabled:boolean,confirmed:true): Promise<InstalledPlugin>;
   getRuntimeContext(pluginId:string): Promise<PluginRuntimeContext>;
+  getEvaluationPreviewMode?(): Promise<PluginEvaluationPreviewMode>;
+  /** Legacy simulation adapter support. */
   getPreviewReadOnly?(): Promise<boolean>;
   /** Must independently authorize capability+operation; never accept arbitrary URLs or request details. */
   invokePluginCapability(pluginId:string,capability:PluginCapability,operation:string,payload:unknown): Promise<unknown>;

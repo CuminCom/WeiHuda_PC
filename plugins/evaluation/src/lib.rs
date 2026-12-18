@@ -4,6 +4,7 @@ use std::{str, sync::Mutex};
 
 const MAX_MESSAGE: usize = 1_000_000;
 
+#[cfg(not(test))]
 #[link(wasm_import_module = "whuda_host")]
 extern "C" {
     fn emit(ptr: u32, len: u32);
@@ -18,6 +19,16 @@ pub extern "C" fn alloc(len: u32) -> u32 {
     unsafe { heap_alloc(layout) as u32 }
 }
 
+#[cfg(test)]
+#[no_mangle]
+pub extern "C" fn emit(_ptr: u32, _len: u32) {}
+#[cfg(test)]
+#[no_mangle]
+pub extern "C" fn read_input(_ptr: u32, _capacity: u32) -> u32 { 0 }
+#[cfg(test)]
+#[no_mangle]
+pub extern "C" fn write_output(_ptr: u32, _len: u32) -> u32 { 0 }
+
 #[derive(Default)]
 struct App {
     tasks: Vec<Value>, selected_task: Option<String>, courses: Vec<Value>,
@@ -25,7 +36,7 @@ struct App {
     selected: Vec<String>, expanded: Option<String>, drafts: serde_json::Map<String, Value>,
     batch_label: String, notice: String, tone: &'static str,
     batch_id: String, batch_nonce: String, next_batch: u64, confirmation_summary: Vec<String>,
-    staged: Vec<String>, failed: Vec<String>, submit_pending: bool, final_submitted: bool,
+    staged: Vec<String>, failed: Vec<String>, submit_pending: bool, final_submitted: bool, stage_only: bool, result_unknown: bool,
     waiting_request: Option<String>, next_request: u64, in_flight_course: Option<String>, in_flight_final: bool,
 }
 
@@ -35,7 +46,7 @@ static APP: Mutex<Option<App>> = Mutex::new(None);
 pub extern "C" fn plugin_start() {
     let mut app = App { tone: "info", notice: "请填写学年学期与评价方式后查询待评价任务。".into(), ..App::default() };
     let input_ptr = alloc(65_536);
-    if input_ptr != 0 { let input_len = unsafe { read_input(input_ptr, 65_536) }; if input_len > 0 && input_len <= 65_536 { let bytes = unsafe { std::slice::from_raw_parts(input_ptr as *const u8, input_len as usize) }; if let Ok(input) = serde_json::from_slice::<Value>(bytes) { if input.get("tasks").is_some() { app.tasks = input.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default(); } if let Some(term)=input.get("currentTerm").and_then(Value::as_str) { app.xnxq=term.chars().take(32).collect(); } if let Some(mode)=input.get("pjfs").and_then(Value::as_str) { app.pjfs=mode.chars().take(16).collect(); } if let Some(nonce)=input.get("batchNonce").and_then(Value::as_str) { app.batch_nonce=nonce.chars().filter(|c| c.is_ascii_alphanumeric() || *c=='-').take(64).collect(); } } } }
+    if input_ptr != 0 { let input_len = unsafe { read_input(input_ptr, 65_536) }; if input_len > 0 && input_len <= 65_536 { let bytes = unsafe { std::slice::from_raw_parts(input_ptr as *const u8, input_len as usize) }; if let Ok(input) = serde_json::from_slice::<Value>(bytes) { if input.get("tasks").is_some() { app.tasks = input.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default(); } if let Some(stage_only)=input.get("stageOnly").and_then(Value::as_bool).or_else(|| input.pointer("/runtimeInput/stageOnly").and_then(Value::as_bool)) { app.stage_only=stage_only; } if let Some(term)=input.get("currentTerm").and_then(Value::as_str) { app.xnxq=term.chars().take(32).collect(); } if let Some(mode)=input.get("pjfs").and_then(Value::as_str) { app.pjfs=mode.chars().take(16).collect(); } if let Some(nonce)=input.get("batchNonce").and_then(Value::as_str) { app.batch_nonce=nonce.chars().filter(|c| c.is_ascii_alphanumeric() || *c=='-').take(64).collect(); } } } }
     if let Ok(mut state) = APP.lock() { *state = Some(app); }
     emit_json(json!({"protocol":1,"type":"plugin.ready"}));
     if let Ok(mut state) = APP.lock() { if let Some(app)=state.as_mut() { if !app.xnxq.trim().is_empty() && !app.pjfs.trim().is_empty() { app.read("listTasks",json!({"xnxq":app.xnxq.trim(),"pjfs":app.pjfs.trim()})); } } }
@@ -75,6 +86,7 @@ fn handle_ui(app: &mut App, event: &Value) {
     let id = event.get("controlId").and_then(Value::as_str).unwrap_or("");
     let action = event.get("action").and_then(Value::as_str).unwrap_or("");
     let value = event.get("value");
+    if app.result_unknown && !(id == "query-tasks" && action == "click") { return; }
     if app.submit_pending && !(id == "retry" && action == "click") { return; }
     match (id, action) {
         ("xnxq", "change") => { if let Some(term)=value.and_then(Value::as_str) { app.xnxq=term.chars().take(32).collect(); } }
@@ -82,12 +94,12 @@ fn handle_ui(app: &mut App, event: &Value) {
         ("query-tasks", "click") => {
             let term=app.xnxq.trim(); let mode=app.pjfs.trim();
             if term.is_empty() || mode.is_empty() { app.notice="请先填写学年学期和评价方式。".into(); app.tone="warning"; }
-            else { app.tasks.clear(); app.selected_task=None; app.courses.clear(); app.selected.clear(); app.drafts.clear(); app.staged.clear(); app.failed.clear(); app.notice="正在查询待评价任务…".into(); app.tone="info"; app.read("listTasks",json!({"xnxq":term,"pjfs":mode})); }
+            else { app.tasks.clear(); app.selected_task=None; app.courses.clear(); app.selected.clear(); app.drafts.clear(); app.staged.clear(); app.failed.clear(); app.result_unknown=false; app.notice="正在查询待评价任务…".into(); app.tone="info"; app.read("listTasks",json!({"xnxq":term,"pjfs":mode})); }
         }
         ("task", "change") => {
             if let Some(task_id) = value.and_then(Value::as_str) {
                 app.selected_task = Some(task_id.to_owned());
-                app.courses.clear(); app.drafts.clear(); app.selected.clear(); app.staged.clear(); app.failed.clear();
+                app.courses.clear(); app.drafts.clear(); app.selected.clear(); app.staged.clear(); app.failed.clear(); app.result_unknown=false;
                 app.notice = "正在读取课程与评价维度…".into(); app.tone = "info";
                 app.read("getTaskDetails", json!({"taskId":task_id,"xnxq":app.xnxq.trim(),"pjfs":app.pjfs.trim()}));
             }
@@ -147,16 +159,17 @@ fn handle_ui(app: &mut App, event: &Value) {
 fn submit(app: &mut App) {
     if app.selected.is_empty() || app.selected_task.is_none() || app.final_submitted { return; }
     if let Some(missing) = missing_required(app) { app.notice=format!("请先完成必填评价维度：{}。",missing); app.tone="warning"; return; }
-    app.failed.clear(); app.staged.clear(); app.submit_pending = true;
+    app.failed.clear(); app.staged.clear(); app.result_unknown=false; app.submit_pending = true;
     app.next_batch += 1; app.batch_id = format!("evaluation-batch-{}-{}", app.batch_nonce, app.next_batch);
     app.confirmation_summary = evaluation_summary(app);
-    app.notice = "提交确认：以下草稿将逐门暂存，全部成功后提交评教任务。".into(); app.tone = "info";
+    app.notice = if app.stage_only { "暂存测试：以下草稿将逐门暂存，不会执行任务最终提交。" } else { "提交确认：以下草稿将逐门暂存，全部成功后提交评教任务。" }.into(); app.tone = "info";
     stage_next(app);
 }
 fn retry(app: &mut App) {
     if app.final_submitted { return; }
     if app.submit_pending {
         if app.failed.is_empty() && app.staged.len() == app.selected.len() {
+            if app.stage_only { finish_stage_only(app); return; }
             let Some(task_id) = app.selected_task.clone() else { return };
             app.notice = "等待宿主确认后，提交整个评价任务…".into();
             app.in_flight_final = true; app.in_flight_course = None;
@@ -166,9 +179,18 @@ fn retry(app: &mut App) {
         }
     }
 }
+fn finish_stage_only(app: &mut App) {
+    app.submit_pending = false;
+    app.in_flight_final = false;
+    app.in_flight_course = None;
+    app.failed.clear();
+    app.notice = "学校已确认课程暂存；任务尚未最终提交".into();
+    app.tone = "success";
+}
 fn stage_next(app: &mut App) {
     let Some(cid) = app.selected.iter().find(|id| !app.staged.contains(id) && !app.failed.contains(id)).cloned() else {
         if app.failed.is_empty() && app.staged.len() == app.selected.len() {
+            if app.stage_only { finish_stage_only(app); return; }
             let Some(task_id) = app.selected_task.clone() else { return };
             app.notice = "所有课程已暂存，等待宿主确认最终提交…".into(); app.tone = "success";
             app.in_flight_final = true; app.in_flight_course = None;
@@ -186,9 +208,19 @@ fn handle_result(app: &mut App, msg: &Value) {
     if app.waiting_request.as_deref() != Some(request_id) { return; }
     app.waiting_request = None;
     if msg.get("ok").and_then(Value::as_bool) != Some(true) {
+        if is_unknown_write_result(msg) {
+            app.result_unknown = true;
+            app.submit_pending = false;
+            app.in_flight_final = false;
+            app.in_flight_course = None;
+            app.failed.clear();
+            app.notice = "结果未知，请重新查询学校状态后再开始新批次".into();
+            app.tone = "error";
+            return;
+        }
         let cancelled = msg.pointer("/error/code").and_then(Value::as_str) == Some("USER_CANCELLED");
         app.notice = msg.pointer("/error/message").and_then(Value::as_str).unwrap_or("操作失败。可检查后重试。 ").to_owned(); app.tone = if cancelled { "warning" } else { "error" };
-        if cancelled { app.submit_pending=false; app.in_flight_final=false; app.in_flight_course=None; app.failed.clear(); app.staged.clear(); app.notice.push_str(" 本地草稿保留，尚未发送学校写入请求。"); return; }
+        if cancelled { app.submit_pending=false; app.in_flight_final=false; app.in_flight_course=None; app.failed.clear(); if app.staged.is_empty() { app.notice.push_str(" 本地草稿保留，尚未有课程暂存成功。"); } else { app.notice=format!("{}；此前已暂存 {} 门课程仍在学校端。", app.notice, app.staged.len()); } return; }
         if app.submit_pending { if app.in_flight_final { app.in_flight_final = false; app.notice.push_str("请使用重试，仅重试最终提交。"); } else if let Some(cid) = app.in_flight_course.take() { if !app.failed.contains(&cid) { app.failed.push(cid); } stage_next(app); } }
         return;
     }
@@ -220,6 +252,11 @@ fn handle_result(app: &mut App, msg: &Value) {
 
         }
     }
+}
+fn is_unknown_write_result(msg: &Value) -> bool {
+    let code = msg.pointer("/error/code").and_then(Value::as_str).unwrap_or("");
+    let message = msg.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+    code.starts_with("evaluation-write-result-unknown") || message.starts_with("evaluation-write-result-unknown")
 }
 fn course_id(course: &Value) -> Option<String> { course.get("id").and_then(Value::as_str).map(str::to_owned) }
 fn code_label(value: &Value) -> Option<String> { match value { Value::String(s) => Some(s.clone()), Value::Number(n) => Some(n.to_string()), Value::Bool(b) => Some(b.to_string()), _ => None } }
@@ -289,9 +326,73 @@ fn render() {
                     }}
                 }
             }
-            nodes.push(json!({"type":"button","id":"submit","label":if app.final_submitted{"已完成提交"}else{"提交所选课程评价"},"action":"click","disabled":app.final_submitted||app.selected.is_empty()||app.submit_pending}));
-            if app.submit_pending { nodes.push(json!({"type":"button","id":"retry","label":"重试失败步骤","action":"click","disabled":app.waiting_request.is_some()})); }
-            if !app.staged.is_empty() || !app.failed.is_empty() { nodes.push(json!({"type":"text","text":format!("已暂存 {} 门课程；失败 {} 门。",app.staged.len(),app.failed.len())})); }
+            nodes.push(json!({"type":"button","id":"submit","label":if app.stage_only{"确认暂存所选课程"}else if app.final_submitted{"已完成提交"}else{"提交所选课程评价"},"action":"click","disabled":app.final_submitted||app.selected.is_empty()||app.submit_pending}));
+            if app.submit_pending && !app.result_unknown { nodes.push(json!({"type":"button","id":"retry","label":"重试失败步骤","action":"click","disabled":app.waiting_request.is_some()})); }
+            if !app.staged.is_empty() || !app.failed.is_empty() { nodes.push(json!({"type":"text","text":format!("已暂存 {} 门课程；失败 {} 门。{}",app.staged.len(),app.failed.len(),if app.stage_only{"逐门暂存，不会执行任务最终提交。"}else{""})})); }
         }
         emit_view("湖南大学期终评教",nodes);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage_only_app() -> App {
+        App {
+            stage_only: true,
+            selected: vec!["course-1".into()],
+            staged: vec!["course-1".into()],
+            selected_task: Some("task-1".into()),
+            submit_pending: true,
+            tone: "info",
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn stage_only_finishes_without_task_submission() {
+        let mut app = stage_only_app();
+        stage_next(&mut app);
+        assert!(!app.submit_pending);
+        assert!(!app.in_flight_final);
+        assert_eq!(app.notice, "学校已确认课程暂存；任务尚未最终提交");
+        assert_eq!(app.staged, ["course-1"]);
+    }
+
+    #[test]
+    fn unknown_write_result_locks_batch_and_retry() {
+        let mut app = stage_only_app();
+        app.waiting_request = Some("eval-1".into());
+        app.in_flight_course = Some("course-2".into());
+        let result = json!({
+            "requestId":"eval-1", "ok":false,
+            "error":{"code":"evaluation-write-result-unknown:timeout","message":"timeout"}
+        });
+        handle_result(&mut app, &result);
+        assert!(app.result_unknown);
+        assert!(!app.submit_pending);
+        assert!(app.failed.is_empty());
+        assert_eq!(app.notice, "结果未知，请重新查询学校状态后再开始新批次");
+        retry(&mut app);
+        assert!(app.result_unknown);
+        assert_eq!(app.staged, ["course-1"]);
+    }
+
+    #[test]
+    fn unknown_result_prefix_in_message_is_recognized() {
+        assert!(is_unknown_write_result(&json!({"error":{"message":"evaluation-write-result-unknown: connection lost"}})));
+        assert!(!is_unknown_write_result(&json!({"error":{"code":"validation-error"}})));
+    }
+
+    #[test]
+    fn cancellation_preserves_successful_stage_count() {
+        let mut app = stage_only_app();
+        app.waiting_request = Some("eval-1".into());
+        let result = json!({"requestId":"eval-1","ok":false,"error":{"code":"USER_CANCELLED","message":"用户取消"}});
+        handle_result(&mut app, &result);
+        assert!(!app.submit_pending);
+        assert_eq!(app.staged.len(), 1);
+        assert!(app.notice.contains("此前已暂存 1 门课程仍在学校端"));
+    }
 }
