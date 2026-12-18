@@ -564,7 +564,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
         let cancel = session.evaluation_lifetime.get_or_insert_with(|| watch::channel(()).0).subscribe();
         (cas, cancel)
     };
-    let service = evaluation::EvaluationService::new(&cas, cancel);
+    let service = evaluation::EvaluationService::new(&cas, cancel)?;
     if operation == "authorizeEvaluationBatch" {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields, rename_all = "camelCase")]

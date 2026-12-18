@@ -13,7 +13,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::LazyLock, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::{OnceCell, watch}, time::timeout};
 
 const HDJW_ORIGIN: &str = "https://hdjw.hnu.edu.cn";
@@ -45,21 +45,24 @@ impl EvaluationProxyRouting {
     }
 }
 
-static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
+fn evaluation_client() -> Result<(Client, Arc<super::evaluation_auth::HdwjCookieStore>), reqwest::Error> {
     let routing = EvaluationProxyRouting::for_offline_preview(super::PLUGIN_OFFLINE_PREVIEW);
+    let cookies = Arc::new(super::evaluation_auth::HdwjCookieStore::default());
     let builder = Client::builder();
     let builder = match routing {
         EvaluationProxyRouting::SystemConfigured => builder,
         EvaluationProxyRouting::Direct => builder.no_proxy(),
     };
     builder
+        .cookie_provider(cookies.clone())
         .redirect(Policy::none())
         .referer(false)
         .retry(reqwest::retry::never())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
-});
+        .map(|client| (client, cookies))
+}
 
 /// Inputs to the student evaluation task list observed in the page bundle.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -226,17 +229,20 @@ pub struct EvaluationService<'a> {
     cas: &'a CasToken,
     account_changed: watch::Receiver<()>,
     read_authorization: OnceCell<HeaderValue>,
+    client: Client,
+    cookies: Arc<super::evaluation_auth::HdwjCookieStore>,
 }
 
 impl<'a> EvaluationService<'a> {
-    pub fn new(cas: &'a CasToken, account_changed: watch::Receiver<()>) -> Self {
-        Self { cas, account_changed, read_authorization: OnceCell::new() }
+    pub fn new(cas: &'a CasToken, account_changed: watch::Receiver<()>) -> Result<Self, String> {
+        let (client, cookies) = evaluation_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+        Ok(Self { cas, account_changed, read_authorization: OnceCell::new(), client, cookies })
     }
 
     // A details operation may read many courses. Exchange one ticket for the whole
     // operation, and never persist the bearer or share it across session generations.
     async fn read_session(&self, client: &Client) -> Result<&HeaderValue, String> {
-        self.read_authorization.get_or_try_init(|| super::evaluation_auth::acquire(client, self.cas)).await
+        self.read_authorization.get_or_try_init(|| super::evaluation_auth::acquire(client, &self.cookies, self.cas)).await
     }
 
     /// Read the student evaluation task list using the page's HZ list route and request shape.
@@ -295,7 +301,7 @@ impl<'a> EvaluationService<'a> {
             return Err(CANCELLED.to_owned());
         }
         let work = async {
-            let client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+            let client = &self.client;
             let auth = self.read_session(client).await?;
             let response = client.post(format!("{HDJW_ORIGIN}{TARGET_TREE_PATH}"))
                 .header(AUTHORIZATION, auth.clone())
@@ -366,7 +372,7 @@ impl<'a> EvaluationService<'a> {
             return Err(CANCELLED.to_owned());
         }
         let work = async {
-            let client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+            let client = &self.client;
             // Writes remain unchanged and blocked at the host in the preview. Do not
             // silently transfer the newly verified read session to an unverified write flow.
             let (header, credential) = if allow_plain_success {

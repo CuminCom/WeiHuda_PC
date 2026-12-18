@@ -2,7 +2,48 @@
 use hnu_query::cas::login::CasToken;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION}};
 use serde::Deserialize;
+use reqwest::cookie::{CookieStore, Jar};
 
+/// In-memory cookie store dedicated to one evaluation service instance.
+/// It accepts only the observed HDJW application session cookies and never
+/// exposes a cookie to CAS, proxies, plugins, or another account session.
+#[derive(Default)]
+pub(super) struct HdwjCookieStore { jar: Jar }
+
+fn is_hdwj_https(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some("hdjw.hnu.edu.cn") && url.port().is_none()
+}
+
+fn is_allowed_session_cookie(header: &HeaderValue) -> bool {
+    let Ok(text) = header.to_str() else { return false; };
+    let Ok(cookie) = cookie::Cookie::parse(text) else { return false; };
+    let name = cookie.name();
+    if !matches!(name, "sdp_app_session-443" | "sdp_app_session-legacy-443" | "sdp_app_session-80" | "sdp_app_session-legacy-80") { return false; }
+    if cookie.domain().is_some_and(|domain| domain.trim_start_matches('.').eq_ignore_ascii_case("hdjw.hnu.edu.cn") == false) { return false; }
+    if cookie.path().is_some_and(|path| path != "/" && path != "/pjxt" && path != "/pjxt/") { return false; }
+    true
+}
+
+impl HdwjCookieStore {
+    pub(super) fn has_session_cookie(&self) -> bool {
+        Url::parse(BOOTSTRAP).ok().and_then(|url| self.cookies(&url)).is_some()
+    }
+}
+
+impl CookieStore for HdwjCookieStore {
+    fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        if !is_hdwj_https(url) { return; }
+        let allowed: Vec<&HeaderValue> = headers.filter(|header| is_allowed_session_cookie(header)).collect();
+        self.jar.set_cookies(&mut allowed.iter().copied(), url);
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        if !is_hdwj_https(url) { return None; }
+        self.jar.cookies(url)
+    }
+}
+
+const BOOTSTRAP: &str = "https://hdjw.hnu.edu.cn/pjxt/";
 const CAS_LOGIN: &str = "https://cas.hnu.edu.cn/cas/login";
 // The school's login configuration advertises this legacy service *identifier*. It
 // is used only inside a request to HTTPS CAS, never as a request destination.
@@ -34,6 +75,38 @@ fn ticket_from_location(location: &str) -> Option<String> {
     Some(value.into_owned())
 }
 
+
+/// Build the fixed HTTPS bootstrap request that initializes the HDJW host-only session.
+fn bootstrap_request(client: &Client) -> RequestBuilder {
+    client.get(BOOTSTRAP)
+}
+
+fn validate_bootstrap_response(status: StatusCode, final_url: &Url, content_type: Option<&str>) -> Result<(), &'static str> {
+    if status != StatusCode::OK {
+        return Err("学校评教会话初始化未成功；已停止。");
+    }
+    let expected = Url::parse(BOOTSTRAP).expect("static bootstrap URL");
+    if final_url != &expected {
+        return Err("学校评教会话初始化地址异常；已停止。");
+    }
+    let media_type = content_type.and_then(|value| value.split(';').next()).map(str::trim);
+    if !media_type.is_some_and(|value| value.eq_ignore_ascii_case("text/html")) {
+        return Err("学校评教会话初始化响应格式异常；已停止。");
+    }
+    Ok(())
+}
+
+async fn initialize_session(client: &Client, cookies: &HdwjCookieStore) -> Result<(), String> {
+    let response = bootstrap_request(client).send().await
+        .map_err(|_| "连接学校评教会话初始化接口失败。")?;
+    let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
+    validate_bootstrap_response(response.status(), response.url(), content_type)
+        .map_err(str::to_owned)?;
+    if !cookies.has_session_cookie() {
+        return Err("学校评教会话初始化未建立有效会话；已停止。".into());
+    }
+    Ok(())
+}
 
 /// Build only the observed fixed verification request. The CAS ticket is a
 /// query value; the CAS Cookie must never be attached to this API request.
@@ -141,7 +214,11 @@ fn read_verification_redirect(location: Option<&str>) -> Result<HeaderValue, &'s
     }
 }
 
-pub(super) async fn acquire(client: &Client, cas: &CasToken) -> Result<HeaderValue, String> {
+pub(super) async fn acquire(client: &Client, cookies: &HdwjCookieStore, cas: &CasToken) -> Result<HeaderValue, String> {
+    // Establish the HDJW session before requesting and redeeming the CAS ticket.
+    // Redirects and retries are disabled on this client; unexpected responses stop here.
+    initialize_session(client, cookies).await?;
+
     let mut cookie = HeaderValue::from_str(cas.cookie()).map_err(|_| "无法使用当前统一认证会话。")?;
     cookie.set_sensitive(true);
     // `evaluation` supplies a no-redirect, no-retry client. CAS Cookie goes only to CAS.
@@ -188,6 +265,56 @@ pub(super) async fn acquire(client: &Client, cas: &CasToken) -> Result<HeaderVal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::redirect::Policy;
+
+    #[test]
+    fn bootstrap_request_is_fixed_https_get_without_query_or_cookie() {
+        let client = Client::builder().redirect(Policy::none()).build().unwrap();
+        let request = bootstrap_request(&client).build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().as_str(), BOOTSTRAP);
+        assert!(request.headers().get(COOKIE).is_none());
+        assert!(request.url().query().is_none());
+    }
+
+    #[test]
+    fn bootstrap_rejects_redirects_errors_and_unexpected_urls() {
+        let expected = Url::parse(BOOTSTRAP).unwrap();
+        assert!(validate_bootstrap_response(StatusCode::OK, &expected, Some("text/html; charset=utf-8")).is_ok());
+        assert!(validate_bootstrap_response(StatusCode::OK, &expected, Some("application/json")).is_err());
+        assert!(validate_bootstrap_response(StatusCode::OK, &expected, None).is_err());
+        assert!(validate_bootstrap_response(StatusCode::FOUND, &expected, Some("text/html")).is_err());
+        assert!(validate_bootstrap_response(StatusCode::FORBIDDEN, &expected, Some("text/html")).is_err());
+        assert!(validate_bootstrap_response(StatusCode::OK, &Url::parse("http://hdjw.hnu.edu.cn/pjxt/").unwrap(), Some("text/html")).is_err());
+        assert!(validate_bootstrap_response(StatusCode::OK, &Url::parse("https://other.example/pjxt/").unwrap(), Some("text/html")).is_err());
+    }
+
+    #[test]
+    fn cookie_store_is_host_scoped_path_limited_and_instance_local() {
+        let first = HdwjCookieStore::default();
+        let second = HdwjCookieStore::default();
+        let hdjw = Url::parse("https://hdjw.hnu.edu.cn/pjxt/").unwrap();
+        let foreign = Url::parse("https://cas.hnu.edu.cn/cas/login").unwrap();
+        let insecure = Url::parse("http://hdjw.hnu.edu.cn/pjxt/").unwrap();
+        let cookie = HeaderValue::from_static("sdp_app_session-443=synthetic; Path=/; HttpOnly; Secure; SameSite=None");
+        first.set_cookies(&mut std::iter::once(&cookie), &hdjw);
+        assert!(first.cookies(&hdjw).is_some());
+        assert!(first.cookies(&foreign).is_none());
+        assert!(first.cookies(&insecure).is_none());
+        assert!(second.cookies(&hdjw).is_none());
+
+        let broad_domain = HeaderValue::from_static("sdp_app_session-443=synthetic; Domain=.hnu.edu.cn; Path=/; Secure");
+        first.set_cookies(&mut std::iter::once(&broad_domain), &hdjw);
+        let wrong_path = HeaderValue::from_static("sdp_app_session-443=synthetic; Domain=other.example; Path=/; Secure");
+        first.set_cookies(&mut std::iter::once(&wrong_path), &hdjw);
+        let unrelated_name = HeaderValue::from_static("session=synthetic; Path=/; Secure");
+        first.set_cookies(&mut std::iter::once(&unrelated_name), &hdjw);
+        assert!(!is_allowed_session_cookie(&broad_domain));
+        assert!(!is_allowed_session_cookie(&wrong_path));
+        assert!(!is_allowed_session_cookie(&unrelated_name));
+        let unknown_suffix = HeaderValue::from_static("sdp_app_session-other=value; Path=/; Secure");
+        assert!(!is_allowed_session_cookie(&unknown_suffix));
+    }
 
     #[test]
     fn accepts_only_a_ticket_redirect_to_the_configured_callback() {
