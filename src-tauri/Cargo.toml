@@ -5,6 +5,10 @@ version = "1.0.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 
+[features]
+default = []
+plugin-offline-preview = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

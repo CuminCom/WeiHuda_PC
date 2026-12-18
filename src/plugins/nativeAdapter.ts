@@ -54,10 +54,17 @@ function mapPermission(value: NativePluginPermission): PluginCapability {
   throw new Error(`原生插件服务返回了未知权限：${String(value)}`);
 }
 
+function grantsFor(value: Pick<NativeInstalledPlugin,'grantedCapabilities'|'grantedPermissions'>): PluginCapability[] {
+  const raw = value.grantedPermissions ?? value.grantedCapabilities ?? [];
+  const grants = new Set(raw.map(mapPermission));
+  if (value.grantedPermissions && (!value.grantedPermissions.includes('evaluation_stage') || !value.grantedPermissions.includes('evaluation_submit'))) {
+    grants.delete('campus.evaluation.write');
+  }
+  return [...grants];
+}
+
 function mapInstalled(value: NativeInstalledPlugin): InstalledPlugin {
-  const raw = value.grantedCapabilities ?? value.grantedPermissions ?? [];
-  const grantedCapabilities = [...new Set(raw.map(mapPermission))];
-  return { ...value, name: value.name ?? value.id, grantedCapabilities };
+  return { ...value, name: value.name ?? value.id, grantedCapabilities: grantsFor(value) };
 }
 
 function mapCatalogEntry(value: NativeCatalogEntry): PluginCatalogEntry {
@@ -132,6 +139,11 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     return installed;
   }
 
+  async getPreviewReadOnly(): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('plugin_preview_read_only');
+  }
+
   async getRuntimeContext(pluginId: string): Promise<PluginRuntimeContext> {
     if (!isTauri()) {
       const previewContext = await this.preview.getRuntimeContext(pluginId);
@@ -141,7 +153,7 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     return {
       pluginId: context.pluginId,
       enabled: context.enabled,
-      grantedCapabilities: [...new Set((context.grantedCapabilities ?? context.grantedPermissions ?? []).map(mapPermission))],
+      grantedCapabilities: grantsFor(context),
       wasmBytes: decodeBase64(context.wasmBase64),
     };
   }

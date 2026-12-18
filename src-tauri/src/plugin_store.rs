@@ -24,6 +24,13 @@ const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = MAX_MODULE_BYTES as usize + MAX_MANIFEST_BYTES as usize + 16;
 const MAX_REDIRECTS: usize = 5;
 const CATALOG_URL: &str = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/latest/download/plugin-catalog.json";
+
+#[cfg(feature = "plugin-offline-preview")]
+const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-offline-preview/plugin-catalog.json");
+#[cfg(feature = "plugin-offline-preview")]
+const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-offline-preview/hnu-course-evaluation-1.0.0.whpkg");
+#[cfg(feature = "plugin-offline-preview")]
+const OFFLINE_PREVIEW_PLUGIN_ID: &str = "hnu-course-evaluation";
 const PACKAGE_MAGIC: &[u8; 8] = b"WHPKG1\0\0";
 const ABI_V1: u32 = 1;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -220,6 +227,39 @@ impl PluginStore {
     pub async fn fetch_catalog(&self, now_unix: i64) -> Result<SignedCatalog, StoreError> {
         let bytes = fetch_bounded(CATALOG_URL, MAX_CATALOG_BYTES, false).await?;
         self.verify_catalog(&bytes, now_unix)
+    }
+
+    /// Verify the fixed, signed preview catalog embedded at build time.
+    ///
+    /// The asset is compiled into the preview binary; this method accepts no
+    /// filesystem path and never performs network I/O.
+    #[cfg(feature = "plugin-offline-preview")]
+    pub fn offline_preview_catalog(&self, now_unix: i64) -> Result<SignedCatalog, StoreError> {
+        self.verify_catalog(OFFLINE_PREVIEW_CATALOG, now_unix)
+    }
+
+    /// Install the fixed preview package through the same catalog and package
+    /// verification path used by the normal catalog flow.
+    #[cfg(feature = "plugin-offline-preview")]
+    pub fn install_offline_preview(&self, now_unix: i64, id: &str) -> Result<(), StoreError> {
+        validate_id(id)?;
+        if id != OFFLINE_PREVIEW_PLUGIN_ID {
+            return Err(StoreError::UnknownPlugin);
+        }
+        let catalog = self.offline_preview_catalog(now_unix)?;
+        let entry = catalog.entries.iter().find(|entry| entry.manifest.id == id)
+            .ok_or(StoreError::UnknownPlugin)?;
+        if hex_lower(digest(&SHA256, OFFLINE_PREVIEW_PACKAGE).as_ref()) != entry.package_sha256 {
+            return Err(StoreError::InvalidPackage("package digest"));
+        }
+        let (manifest_json, module) = decode_package(OFFLINE_PREVIEW_PACKAGE)?;
+        let signed: SignedManifest = serde_json::from_slice(&manifest_json)
+            .map_err(|_| StoreError::InvalidPackage("manifest JSON"))?;
+        if signed.manifest != entry.manifest {
+            return Err(StoreError::InvalidPackage("catalog manifest mismatch"));
+        }
+        let package = self.verify_bytes(&manifest_json, module)?;
+        self.install(&package)
     }
 
     /// Download a signed catalog entry and install its verified package atomically.
@@ -590,6 +630,16 @@ mod tests {
         ring::signature::Ed25519KeyPair::from_seed_unchecked(seed).unwrap()
     }
 
+    // Public verification key already pinned by the host application. This is
+    // public material; no signing key is included or accessed by the test.
+    #[cfg(feature = "plugin-offline-preview")]
+    const PLUGIN_TRUSTED_KEY_FOR_TESTS: [u8; 32] = [
+        0xbe, 0x38, 0x9f, 0x53, 0x80, 0x23, 0x42, 0x8d,
+        0xf9, 0x78, 0xb8, 0x82, 0x6e, 0xe8, 0x8f, 0x0b,
+        0xb4, 0x67, 0xf4, 0xc5, 0x9a, 0x7a, 0x76, 0x2f,
+        0x75, 0x37, 0x6b, 0xb2, 0xb9, 0x26, 0xc7, 0x43,
+    ];
+
     fn signed_fixture(key: &ring::signature::Ed25519KeyPair, module: &[u8], permissions: &[Capability]) -> Vec<u8> {
         let manifest = Manifest {
             format: 1, id: "sample-plugin".into(), name: "Sample Plugin".into(), version: "1.0.0".into(), abi: ABI_V1,
@@ -690,6 +740,32 @@ mod tests {
         assert!(is_redirect_url(&url::Url::parse("https://release-assets.githubusercontent.com/asset?token=x").unwrap()));
         assert!(!is_redirect_url(&url::Url::parse("https://evil.example/asset").unwrap()));
         assert!(!is_redirect_url(&url::Url::parse("http://release-assets.githubusercontent.com/asset").unwrap()));
+    }
+
+    #[cfg(feature = "plugin-offline-preview")]
+    #[test]
+    fn embedded_offline_preview_uses_signed_catalog_and_package() {
+        let catalog: SignedCatalog = serde_json::from_slice(OFFLINE_PREVIEW_CATALOG).unwrap();
+        let now = catalog.issued_at + 1;
+        let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![PLUGIN_TRUSTED_KEY_FOR_TESTS]).unwrap();
+
+        let verified_catalog = store.offline_preview_catalog(now).unwrap();
+        assert_eq!(verified_catalog.entries.len(), 1);
+        assert!(matches!(store.install_offline_preview(now, "other-plugin"), Err(StoreError::UnknownPlugin)));
+        store.install_offline_preview(now, OFFLINE_PREVIEW_PLUGIN_ID).unwrap();
+        let (manifest, _, module) = store.read_verified_module(OFFLINE_PREVIEW_PLUGIN_ID).unwrap();
+        assert_eq!(manifest.id, OFFLINE_PREVIEW_PLUGIN_ID);
+        assert_eq!(hex_lower(digest(&SHA256, &module).as_ref()), manifest.module_sha256);
+    }
+
+    #[cfg(feature = "plugin-offline-preview")]
+    #[test]
+    fn embedded_offline_preview_rejects_expired_catalog() {
+        let catalog: SignedCatalog = serde_json::from_slice(OFFLINE_PREVIEW_CATALOG).unwrap();
+        let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![PLUGIN_TRUSTED_KEY_FOR_TESTS]).unwrap();
+        assert!(matches!(store.offline_preview_catalog(catalog.expires_at), Err(StoreError::InvalidPackage("catalog version or validity"))));
     }
 
     #[test]

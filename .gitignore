@@ -23,3 +23,6 @@ playwright-report/
 **/test-results/
 /docs/corresponding-source.zip
 /AGENTS.md
+
+# Prepared signed offline plugin preview assets (never commit)
+/src-tauri/plugin-offline-preview/

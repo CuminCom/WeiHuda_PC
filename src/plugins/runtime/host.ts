@@ -20,7 +20,7 @@ export function validatePluginView(value:unknown):PluginViewDescription {
  });};return{protocol:1,title:limit(value.title),nodes:visit(value.nodes)};
 }
 export class PluginHostBridge {
- constructor(private pluginId:string,private grants:ReadonlySet<PluginCapability>,private adapter:PluginCenterAdapter,private policy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean,private onBusyChange?:(busy:boolean)=>void){ }
+ constructor(private pluginId:string,private grants:ReadonlySet<PluginCapability>,private adapter:PluginCenterAdapter,private policy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean,private onBusyChange?:(busy:boolean)=>void,private active:()=>boolean=()=>true){ }
  async handle(raw:unknown,post:(message:PluginHostEvent)=>void,onView:(view:PluginViewDescription)=>void,onReady?:()=>void){
   if(!record(raw)||raw.protocol!==1)throw new Error('插件消息版本不受支持。');const event=raw as PluginWorkerEvent;
   if(event.type==='plugin.ready'){onReady?.();return;}if(event.type==='plugin.error')throw new Error(limit(event.message));
@@ -31,9 +31,11 @@ export class PluginHostBridge {
   const withinScope=capability!=='campus.evaluation.write'||(record(payload)&&typeof payload.taskId==='string'&&typeof payload.batchId==='string'&&Array.isArray(payload.courseIds)&&payload.courseIds.every(id=>typeof id==='string')&&(operation==='submitEvaluationTask'||(typeof payload.courseId==='string'&&payload.courseIds.includes(payload.courseId))));
   if(!withinScope){post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:'CAPABILITY_DENIED',message:'评教写入请求超出已选课程批次范围。'}});return;}
   this.onBusyChange?.(true);
-  try{const value=await this.adapter.invokePluginCapability(this.pluginId,capability,operation,payload);post({protocol:1,type:'host.capability.result',requestId,ok:true,value});}
-  catch(error){const message=typeof error==='string'?error:error instanceof Error?error.message:'宿主能力调用失败。';const cancelled=message.startsWith('evaluation-confirm-cancelled:');post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:cancelled?'USER_CANCELLED':'CAPABILITY_FAILED',message:cancelled?message.slice('evaluation-confirm-cancelled:'.length).trim():message}});}
-  finally{this.onBusyChange?.(false);}
+  try{
+   if(!this.active())return;
+   const value=await this.adapter.invokePluginCapability(this.pluginId,capability,operation,payload);if(!this.active())return;post({protocol:1,type:'host.capability.result',requestId,ok:true,value});}
+  catch(error){if(!this.active())return;const message=typeof error==='string'?error:error instanceof Error?error.message:'宿主能力调用失败。';const stopped='evaluation-write-stopped:';if(capability==='campus.evaluation.write'&&message.startsWith(stopped))throw new Error(message.slice(stopped.length).trim());const cancelled=message.startsWith('evaluation-confirm-cancelled:');post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:cancelled?'USER_CANCELLED':'CAPABILITY_FAILED',message:cancelled?message.slice('evaluation-confirm-cancelled:'.length).trim():message}});}
+  finally{if(this.active())this.onBusyChange?.(false);}
  }
  private allowed(capability:unknown,operation:string,payload:unknown){return isCapability(capability)&&this.grants.has(capability)&&typeof operation==='string'&&allowedOperations[capability].has(operation)&&(!this.policy||this.policy(capability,operation,payload));}
 }
@@ -43,15 +45,15 @@ export class WasmPluginRuntime {
  async start(context:PluginRuntimeContext,input?:unknown){
   if(this.worker)throw new Error('插件运行时已启动。');if(context.pluginId.length>128||context.wasmBytes.byteLength===0||context.wasmBytes.byteLength>16*1024*1024)throw new Error('插件包无效或超出大小限制。');if(!context.enabled)throw new Error('插件未启用。');if(!context.grantedCapabilities.includes('ui.render'))throw new Error('插件缺少界面显示权限。');
   const wasmBuffer=new Uint8Array(context.wasmBytes).buffer;validateWasmMemoryLimit(context.wasmBytes);const module=await WebAssembly.compile(wasmBuffer);const imports=WebAssembly.Module.imports(module);const allowedImports=new Set(['emit','read_input','write_output']);if(imports.some(item=>item.module!=='whuda_host'||item.kind!=='function'||!allowedImports.delete(item.name))||allowedImports.size!==0)throw new Error('Wasm 包引用了未允许或不完整的 ABI。');const exports=WebAssembly.Module.exports(module);for(const required of ['memory','alloc','plugin_start','on_host_message'])if(!exports.some(item=>item.name===required))throw new Error('Wasm 包缺少 ABI v1 导出：'+required);
-  this.closed=false;this.worker=new Worker(new URL('./wasm-worker.ts',import.meta.url),{type:'module'});this.bridge=new PluginHostBridge(context.pluginId,new Set(context.grantedCapabilities),this.options.adapter,this.options.capabilityPolicy,this.options.onBusyChange);const worker=this.worker;
-  worker.onmessage=event=>{if(this.closed)return;this.clearWatchdog();void this.bridge?.handle(event.data,message=>{worker.postMessage(message);this.armWatchdog();},this.options.onView,this.options.onReady).catch(error=>this.fail(error));};worker.onerror=event=>this.fail(new Error(event.message||'插件 Worker 发生错误。'));this.armWatchdog();
+  this.closed=false;this.worker=new Worker(new URL('./wasm-worker.ts',import.meta.url),{type:'module'});this.bridge=new PluginHostBridge(context.pluginId,new Set(context.grantedCapabilities),this.options.adapter,this.options.capabilityPolicy,this.options.onBusyChange,()=>!this.closed);const worker=this.worker;
+  worker.onmessage=event=>{if(this.closed)return;this.clearWatchdog();void this.bridge?.handle(event.data,message=>{worker.postMessage({protocol:1,type:'runtime.ui',event:message});this.armWatchdog();},this.options.onView,this.options.onReady).catch(error=>this.fail(error));};worker.onerror=event=>this.fail(new Error(event.message||'插件 Worker 发生错误。'));this.armWatchdog();
   const wasmBytes=context.wasmBytes.slice().buffer;worker.postMessage({protocol:1,type:'runtime.start',pluginId:context.pluginId,grantedCapabilities:context.grantedCapabilities,input,wasmBytes},[wasmBytes]);
  }
  sendUiEvent(controlId:string,action:string,value?:string|boolean){if(!this.worker||this.closed)throw new Error('插件运行时未启动。');const eventId=`ui-${++this.seq}`;const event:PluginHostEvent={protocol:1,type:'host.ui.event',eventId,controlId,action,value};this.worker.postMessage({protocol:1,type:'runtime.ui',event});this.armWatchdog();}
  stop(){this.closed=true;this.clearWatchdog();this.worker?.terminate();this.worker=undefined;this.bridge=undefined;}
  private armWatchdog(){this.clearWatchdog();this.watchdog=globalThis.setTimeout(()=>this.fail(new Error('插件运行超时，已停止该插件。')),35_000);}
  private clearWatchdog(){if(this.watchdog!==undefined){clearTimeout(this.watchdog);this.watchdog=undefined;}}
- private fail(error:unknown){this.options.onError(error instanceof Error?error.message:'插件运行失败。');this.stop();}
+ private fail(error:unknown){this.options.onBusyChange?.(false);this.options.onError(error instanceof Error?error.message:'插件运行失败。');this.stop();}
 }
 const str=(v:unknown):v is string=>typeof v==='string'&&v.length<=512;const limit=(v:string)=>v.slice(0,4000);const record=(v:unknown):v is Record<string,any>=>typeof v==='object'&&v!==null&&!Array.isArray(v);const isCapability=(v:unknown):v is PluginCapability=>v==='ui.render'||v==='campus.evaluation.read'||v==='campus.evaluation.write';
 

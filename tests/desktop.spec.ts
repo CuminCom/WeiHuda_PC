@@ -44,6 +44,8 @@ class Desktop {
   autoRelogin = false; autoReloginRetention = 'until_logout'; startupAuth: {state:string;account:string;message?:string;autoRelogin?:boolean;autoReloginRetention?:string} | null = null;
   resumeAuth: {state:string;account:string;message?:string;autoRelogin?:boolean;autoReloginRetention?:string} | null = null;
   private netHttpAllowed = false;
+  pluginInstalled = false;
+  pluginReadGranted = false;
   seen: {cmd: string; op?: string; args?: Args; owner: string; remember?: boolean}[] = [];
   savedReport='';
   update: {version: string; canInstall: boolean} | null = null;
@@ -80,8 +82,13 @@ class Desktop {
         return null;
       }
       case 'save_diagnostics':this.savedReport=String(data.text);return true;
+      case 'plugin_preview_read_only': return false;
       case 'plugin_catalog': return [];
-      case 'plugin_list_installed': return [];
+      case 'plugin_list_installed': return this.pluginInstalled ? [{id:'hnu-course-evaluation',name:'离线教学评价插件',version:'1.0.0',enabled:true,grantedPermissions:['ui',...(this.pluginReadGranted?['evaluation_read']:[])]}] : [];
+      case 'plugin_runtime_context':
+        if (data.pluginId !== 'hnu-course-evaluation' || !this.pluginInstalled) throw new Error('Unexpected plugin runtime context');
+        return {pluginId:'hnu-course-evaluation',enabled:true,grantedPermissions:['ui',...(this.pluginReadGranted?['evaluation_read']:[])],wasmBase64:''};
+      case 'plugin_capability': throw new Error('Unexpected plugin capability invocation in permission entry regression');
       case 'auth_status':
         if (!this.startupAuth) return this.owner ? auth : {state:'guest',account:'',autoRelogin:this.autoRelogin};
         this.owner = this.startupAuth.state === 'authenticated' ? this.startupAuth.account : '';
@@ -285,6 +292,31 @@ test('guest navigation, shortcuts and keyboard', async ({page:p,desktop:d}, info
   await expect(p.getByText('目录暂时为空')).toBeVisible();
   expect(d.seen.filter(x=>x.cmd==='plugin_catalog'), 'opening the plugin center reads the catalog').toHaveLength(1);
   expect(d.seen.filter(x=>x.cmd==='query'), 'guest startup must not query campus services').toHaveLength(0);
+});
+
+test('installed evaluation plugin entry requires read permission and auto-opens after grant', async ({page:p,desktop:d}) => {
+  d.pluginInstalled = true;
+  await d.open(A);
+  const runtimeCalls = () => d.seen.filter(x => x.cmd === 'plugin_runtime_context');
+  const capabilityCalls = () => d.seen.filter(x => x.cmd === 'plugin_capability');
+
+  await expect(p.getByRole('button',{name:'离线教学评价插件'})).toBeVisible();
+  await p.getByRole('button',{name:'离线教学评价插件'}).click();
+  await expect(p.getByText('缺少教学任务读取权限',{exact:true})).toBeVisible();
+  await expect(p.getByText(/此插件需要“读取当前账号可评价的教学任务与课程信息”权限/)).toBeVisible();
+  await expect(p.getByRole('button',{name:'前往插件中心授权'})).toBeVisible();
+  expect(runtimeCalls()).toHaveLength(1);
+  expect(capabilityCalls()).toHaveLength(0);
+
+  d.pluginReadGranted = true;
+  await p.getByRole('button',{name:'前往插件中心授权'}).click();
+  await expect(p.getByRole('heading',{name:'插件中心'})).toBeVisible();
+  await p.getByRole('button',{name:'离线教学评价插件'}).click();
+  await expect.poll(()=>runtimeCalls().length).toBe(2);
+  await expect(p.getByText('缺少教学任务读取权限',{exact:true})).toHaveCount(0);
+  await expect(p.getByRole('button',{name:'启动插件',exact:true})).toHaveCount(0);
+  await expect(p.getByText('插件尚未运行',{exact:true})).toHaveCount(0);
+  expect(capabilityCalls()).toHaveLength(0);
 });
 
 test('startup update check offers signed in-app installation and the GitHub download', async ({page:p,desktop:d}, info) => {

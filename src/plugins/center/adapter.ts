@@ -22,6 +22,7 @@ export class LocalPreviewPluginCenterAdapter implements PluginCenterAdapter {
   }
   async uninstall(pluginId:string){this.installed.delete(pluginId);}
   async toggle(pluginId:string,enabled:boolean){const item=this.require(pluginId);item.enabled=enabled;return {...item,grantedCapabilities:[...item.grantedCapabilities]};}
+  async getPreviewReadOnly(){return false;}
   async getRuntimeContext(pluginId:string):Promise<PluginRuntimeContext>{const item=this.require(pluginId);if(!item.enabled)throw new Error('插件未启用。');throw new Error(`插件 ${item.id} 没有已验证的 Wasm 包。`);}
   async invokePluginCapability(){throw new Error('本地预览适配器不连接学校服务。');}
   async setCapability(pluginId:string,capability:PluginCapability,granted:boolean){const item=this.require(pluginId);item.grantedCapabilities=granted?[...new Set([...item.grantedCapabilities,capability])]:item.grantedCapabilities.filter(value=>value!==capability);return {...item,grantedCapabilities:[...item.grantedCapabilities]};}

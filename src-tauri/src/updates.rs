@@ -100,6 +100,7 @@ pub async fn check_for_update(
 ) -> Result<Option<UpdateInfo>, String> {
     let mut pending = pending.0.try_lock().map_err(|_| UPDATE_BUSY)?;
     *pending = None;
+    if super::PLUGIN_OFFLINE_PREVIEW { return Ok(None); }
     if signed_updates_enabled(&app) {
         let updater = app
             .updater_builder()

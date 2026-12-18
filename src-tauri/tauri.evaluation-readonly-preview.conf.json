@@ -1,0 +1,14 @@
+{
+  "identifier": "org.weihuda.desktop.evaluation-readonly-preview",
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "微湖大 · 期终教学评价只读预览",
+      "width": 1180,
+      "height": 780,
+      "minWidth": 800,
+      "minHeight": 560,
+      "resizable": true
+    }]
+  }
+}

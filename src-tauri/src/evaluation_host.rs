@@ -45,9 +45,9 @@ fn data_array<'a>(data: &'a EvaluationReadData, context: &str) -> Result<&'a Vec
 }
 
 /// Normalize the task rows returned by the verified task query into the plugin's
-/// `{tasks:[{id,term,title}]}` shape. The captured row fields are `taskid`, `xnxqid`,
-/// and `taskname`; absence of any one rejects the complete result.
-pub fn normalize_tasks(data: &EvaluationReadData) -> Result<Value, NormalizeError> {
+/// `{tasks:[{id,term,title}]}` shape. The task list is scoped by the requested term;
+/// the platform's paginated rows need not repeat that term on each row.
+pub fn normalize_tasks(data: &EvaluationReadData, term: &str) -> Result<Value, NormalizeError> {
     let rows = data_array(data, "评价任务").or_else(|_| {
         data.0.get("items").and_then(Value::as_array)
             .ok_or_else(|| NormalizeError("评价任务: 返回值既不是数组也没有已确认的 items 数组".into()))
@@ -56,7 +56,7 @@ pub fn normalize_tasks(data: &EvaluationReadData) -> Result<Value, NormalizeErro
         let ctx = format!("评价任务第 {} 项", i + 1);
         Ok(json!({
             "id": required_string(row, &ctx, "taskid")?,
-            "term": required_string(row, &ctx, "xnxqid")?,
+            "term": term,
             "title": required_string(row, &ctx, "taskname")?,
         }))
     }).collect::<Result<Vec<_>, NormalizeError>>()?;
@@ -266,8 +266,10 @@ mod tests {
 
     #[test]
     fn normalizes_tasks_and_courses_with_synthetic_fields() {
-        let task_data = EvaluationReadData(json!([synthetic_course()]));
-        assert_eq!(normalize_tasks(&task_data).unwrap()["tasks"][0]["id"], "task-x");
+        let task_data = EvaluationReadData(json!({"rowCount":1,"items":[{"taskid":"task-x","taskname":"测试任务","pjfs":"4"}]}));
+        let tasks = normalize_tasks(&task_data, "2030-2031-1").unwrap();
+        assert_eq!(tasks["tasks"][0]["id"], "task-x");
+        assert_eq!(tasks["tasks"][0]["term"], "2030-2031-1");
         let mut trees = BTreeMap::new(); trees.insert("course-x".into(), synthetic_targets());
         let courses = normalize_courses(&EvaluationReadData(json!([synthetic_course()])), &trees).unwrap();
         assert_eq!(courses["courses"][0]["dimensions"][0]["choices"][0]["label"], "选项甲");

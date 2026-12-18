@@ -129,10 +129,10 @@ class QueryBoundary extends Component<{children: ReactNode}, {failed: boolean}> 
   render() {return this.state.failed ? <div className="wh-panel wh-recover" role="alert"><h2>这个页面暂时无法显示</h2><p>其他入口仍可使用。</p><button className="wh-btn wh-outline" onClick={() => this.setState({failed:false})}>重新加载页面</button></div> : this.props.children;}
 }
 // Keyed by the auth generation: read the new owner's profile on the first render, never in a later effect.
-function PluginEntry({plugin,pluginId,adapter,onManage}:{plugin?:InstalledPlugin;pluginId:string;adapter:NativePluginCenterAdapter;onManage:()=>void}) {
+function PluginEntry({plugin,pluginId,adapter,onManage,s}:{plugin?:InstalledPlugin;pluginId:string;adapter:NativePluginCenterAdapter;onManage:()=>void;s:Session}) {
   if (!plugin) return <section className="wh-plugin-state"><strong>插件未安装</strong><p>此入口对应的插件已卸载或不可用。</p><button className="wh-btn wh-outline" onClick={onManage}>打开插件中心</button></section>;
   if (!plugin.enabled) return <section className="wh-plugin-state"><strong>插件已停用</strong><p>打开插件中心并启用后即可使用。</p><button className="wh-btn wh-outline" onClick={onManage}>管理插件</button></section>;
-  return <PluginRuntimeView key={pluginId} adapter={adapter} pluginId={pluginId} onClose={onManage}/>;
+  return <PluginRuntimeView key={pluginId} adapter={adapter} pluginId={pluginId} sessionVersion={s.version} authenticated={s.auth.state === 'authenticated'} onLogin={s.open} onManage={onManage} onClose={onManage}/>;
 }
 function Workspace({page, s, navigate, updates}: {page: CorePage; s: Session; navigate: (p: Page) => void; updates: ReturnType<typeof useUpdates>}) {
   const signed = s.auth.state === 'authenticated';
@@ -208,7 +208,7 @@ export default function App() {
       <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pageInfo.en}<span>/</span>{pageInfo.no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pageInfo.title}</h1><p>{pageInfo.lead}</p></div>
         {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
         {page !== 'settings' && <UpdateNotice updates={updates} onOpen={() => {openUpdatePanel.current = true; setPage('settings');}}/>}
-        {page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={installedPlugins.find(item => item.id === selectedPluginId)} pluginId={selectedPluginId} adapter={pluginAdapter} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
+        {page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={installedPlugins.find(item => item.id === selectedPluginId)} pluginId={selectedPluginId} adapter={pluginAdapter} s={s} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
       </div>
     </main>
     {s.loginOpen && <AuthDialog challenge={s.auth.state === 'sms'} message={s.auth.message} busy={s.busy} error={s.authError} onClose={s.close} onLogin={s.login} onVerify={s.verify}/>}

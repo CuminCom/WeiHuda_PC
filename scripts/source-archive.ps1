@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputPath)
+param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets)
 # Only whitelisted source files; no logins, captures, .git, tools or build results.
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -44,8 +44,14 @@ function AddVendorRust([string]$file){
  try{$bytes=[Text.Encoding]::UTF8.GetBytes($text);$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
 }
 try {
- $names='.gitignore','.gitattributes','LICENSE','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json','src-tauri/tauri.netflow-preview.conf.json'
+ $names='.gitignore','.gitattributes','LICENSE','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json','src-tauri/tauri.netflow-preview.conf.json','src-tauri/tauri.evaluation-readonly-preview.conf.json'
  foreach($name in $names){AddSource "$root/$name"}
+ if ($IncludeOfflineEvaluationPreviewAssets) {
+  # These are the two signed distribution artifacts, not a directory of local inputs.
+  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
+   AddSource "$root/src-tauri/plugin-offline-preview/$name"
+  }
+ }
  foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs','plugins'){
   if(!(Test-Path -LiteralPath "$root/$dir")){continue}
   Get-ChildItem -LiteralPath "$root/$dir" -Recurse -File | Where-Object {$_.Extension -in '.md','.ts','.tsx','.js','.jsx','.mjs','.json','.rs','.css','.ps1','.patch','.toml','.lock','.ico','.svg','.png','.wat' -and !(TestSourceArchiveExcluded ([IO.Path]::GetRelativePath($root,$_.FullName)))} | ForEach-Object {AddSource $_.FullName}

@@ -8,16 +8,15 @@
 use hnu_query::{cas::login::CasToken, hdjw::login::HdjwToken};
 use reqwest::{
     Client, StatusCode,
-    header::{CONTENT_TYPE, COOKIE, HeaderValue},
+    header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderValue},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{sync::LazyLock, time::Duration};
-use tokio::{sync::watch, time::timeout};
+use tokio::{sync::{OnceCell, watch}, time::timeout};
 
 const HDJW_ORIGIN: &str = "https://hdjw.hnu.edu.cn";
-const TASKS_PATH: &str = "/api/TSysDdJxapController/tSysDdJxap/findJdpStudentTask";
 const COURSES_PATH: &str = "/api/TSysDdJxapController/tSysDdJxap/findJdpXqByTaskid";
 const COURSES_HZ_PATH: &str = "/api/TSysDdJxapController/tSysDdJxap/findJdpXqByTaskidHZ";
 const TARGET_TREE_PATH: &str = "/api/TSysDdEvalTargetController/queryEvalTargetTreeForEval";
@@ -34,8 +33,26 @@ const NETWORK_ERROR: &str = "评教服务暂不可用，请稍后重试。";
 const FORMAT_ERROR: &str = "评教服务返回内容无法识别，未确认本次操作结果。";
 const RESPONSE_REJECTED: &str = "学校评教服务未接受本次操作。";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvaluationProxyRouting {
+    SystemConfigured,
+    Direct,
+}
+
+impl EvaluationProxyRouting {
+    fn for_offline_preview(offline_preview: bool) -> Self {
+        if offline_preview { Self::Direct } else { Self::SystemConfigured }
+    }
+}
+
 static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
-    Client::builder()
+    let routing = EvaluationProxyRouting::for_offline_preview(super::PLUGIN_OFFLINE_PREVIEW);
+    let builder = Client::builder();
+    let builder = match routing {
+        EvaluationProxyRouting::SystemConfigured => builder,
+        EvaluationProxyRouting::Direct => builder.no_proxy(),
+    };
+    builder
         .redirect(Policy::none())
         .referer(false)
         .retry(reqwest::retry::never())
@@ -44,13 +61,12 @@ static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
         .build()
 });
 
-/// Inputs to the fixed task-list query. Values are passed as strings exactly as obtained
-/// from the page route or upstream metadata; the service does not invent numeric codes.
+/// Inputs to the student evaluation task list observed in the page bundle.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationTaskQuery {
+    pub page: EvaluationCourseListPageQuery,
     pub xnxq: String,
-    pub pjfs: String,
 }
 
 /// Selects one of the two known course/definition read routes.
@@ -209,22 +225,27 @@ pub enum EvaluationWriteStatus {
 pub struct EvaluationService<'a> {
     cas: &'a CasToken,
     account_changed: watch::Receiver<()>,
+    read_authorization: OnceCell<HeaderValue>,
 }
 
 impl<'a> EvaluationService<'a> {
     pub fn new(cas: &'a CasToken, account_changed: watch::Receiver<()>) -> Self {
-        Self { cas, account_changed }
+        Self { cas, account_changed, read_authorization: OnceCell::new() }
     }
 
-    /// Read the current account's task list. `data` is intentionally raw until its concrete
-    /// response DTO is established; no response fields are silently discarded.
+    // A details operation may read many courses. Exchange one ticket for the whole
+    // operation, and never persist the bearer or share it across session generations.
+    async fn read_session(&self, client: &Client) -> Result<&HeaderValue, String> {
+        self.read_authorization.get_or_try_init(|| super::evaluation_auth::acquire(client, self.cas)).await
+    }
+
+    /// Read the student evaluation task list using the page's HZ list route and request shape.
     pub async fn list_tasks(
         &self,
         query: &EvaluationTaskQuery,
     ) -> Result<EvaluationReadData, String> {
         validate_nonempty("xnxq", &query.xnxq)?;
-        validate_nonempty("pjfs", &query.pjfs)?;
-        self.post_read(TASKS_PATH, json!({"xnxq": query.xnxq.clone(), "pjfs": query.pjfs.clone()}))
+        self.post_read(COURSES_HZ_PATH, serde_json::to_value(query).map_err(|_| FORMAT_ERROR.to_owned())?)
             .await
     }
 
@@ -273,17 +294,14 @@ impl<'a> EvaluationService<'a> {
         if account_changed.has_changed().unwrap_or(true) {
             return Err(CANCELLED.to_owned());
         }
-        let cas = self.cas;
-        let query = query.clone();
-        let work = async move {
-            let hdjw = HdjwToken::acquire_by_cas_login(cas)
-                .await
-                .map_err(|_| AUTH_ERROR.to_owned())?;
-            let cookie = hdjw.headers().get(COOKIE).cloned().ok_or_else(|| AUTH_ERROR.to_owned())?;
-            let client: &'static Client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+        let work = async {
+            let client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+            let auth = self.read_session(client).await?;
             let response = client.post(format!("{HDJW_ORIGIN}{TARGET_TREE_PATH}"))
-                .header(COOKIE, cookie)
-                .query(&query)
+                .header(AUTHORIZATION, auth.clone())
+                .header("X-Tenant-ID", "default")
+                .header(CONTENT_TYPE, "application/json")
+                .query(query)
                 .send().await
                 .map_err(|error| if error.is_timeout() { TIMEOUT_ERROR.to_owned() } else { NETWORK_ERROR.to_owned() })?;
             checked_response(response, false).await
@@ -292,10 +310,8 @@ impl<'a> EvaluationService<'a> {
             biased;
             changed = account_changed.changed() => { let _ = changed; Err(CANCELLED.to_owned()) },
             result = timeout(REQUEST_TIMEOUT, work) => {
-                let envelope = result.unwrap_or_else(|_| Err(TIMEOUT_ERROR.to_owned()))?;
-                let data = envelope.as_object().and_then(|object| object.get("data"))
-                    .cloned().ok_or_else(|| FORMAT_ERROR.to_owned())?;
-                Ok(EvaluationReadData(data))
+                let envelope = result.unwrap_or_else(|_| Err(TIMEOUT_ERROR.to_owned())).map_err(|error| read_stage(TARGET_TREE_PATH, error))?;
+                read_data(envelope).map_err(|error| read_stage(TARGET_TREE_PATH, error))
             }
         }
     }
@@ -324,16 +340,13 @@ impl<'a> EvaluationService<'a> {
     }
 
     async fn post_read(&self, path: &'static str, body: Value) -> Result<EvaluationReadData, String> {
-        let envelope = self.request(path, body, false).await?;
-        let data = envelope.as_object().and_then(|object| object.get("data"))
-            .cloned().ok_or_else(|| FORMAT_ERROR.to_owned())?;
-        Ok(EvaluationReadData(data))
+        let envelope = self.request(path, body, false).await.map_err(|error| read_stage(path, error))?;
+        read_data(envelope).map_err(|error| read_stage(path, error))
     }
 
     async fn post_read_dynamic(&self, path: String, body: Value) -> Result<EvaluationReadData, String> {
-        let envelope = self.request(&path, body, false).await?;
-        let data = envelope.as_object().and_then(|object| object.get("data")).cloned().ok_or_else(|| FORMAT_ERROR.to_owned())?;
-        Ok(EvaluationReadData(data))
+        let envelope = self.request(&path, body, false).await.map_err(|error| read_stage(&path, error))?;
+        read_data(envelope).map_err(|error| read_stage(&path, error))
     }
 
     async fn post_write(
@@ -342,6 +355,7 @@ impl<'a> EvaluationService<'a> {
         body: Value,
         status: EvaluationWriteStatus,
     ) -> Result<EvaluationWriteStatus, String> {
+        if super::PLUGIN_OFFLINE_PREVIEW { return Err(super::PREVIEW_READ_ONLY.into()); }
         self.request(path, body, true).await?;
         Ok(status)
     }
@@ -351,14 +365,19 @@ impl<'a> EvaluationService<'a> {
         if account_changed.has_changed().unwrap_or(true) {
             return Err(CANCELLED.to_owned());
         }
-        let cas = self.cas;
-        let work = async move {
-            let hdjw = HdjwToken::acquire_by_cas_login(cas)
-                .await
-                .map_err(|_| AUTH_ERROR.to_owned())?;
-            let cookie = hdjw.headers().get(COOKIE).cloned().ok_or_else(|| AUTH_ERROR.to_owned())?;
-            let client: &'static Client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
-            let response = send_json(client, path, &cookie, body).await?;
+        let work = async {
+            let client = CLIENT.as_ref().map_err(|_| NETWORK_ERROR.to_owned())?;
+            // Writes remain unchanged and blocked at the host in the preview. Do not
+            // silently transfer the newly verified read session to an unverified write flow.
+            let (header, credential) = if allow_plain_success {
+                let hdjw = HdjwToken::acquire_by_cas_login(self.cas)
+                    .await
+                    .map_err(|_| AUTH_ERROR.to_owned())?;
+                (COOKIE, hdjw.headers().get(COOKIE).cloned().ok_or_else(|| AUTH_ERROR.to_owned())?)
+            } else {
+                (AUTHORIZATION, self.read_session(client).await?.clone())
+            };
+            let response = send_json(client, path, header, credential, body).await?;
             checked_response(response, allow_plain_success).await
         };
         tokio::select! {
@@ -481,19 +500,40 @@ fn validate_submit_payload(payload: &EvaluationSubmitPayload) -> Result<(), Stri
     Ok(())
 }
 
+fn read_stage(path: &str, error: String) -> String {
+    let stage = match path {
+        COURSES_PATH => "读取课程评价",
+        COURSES_HZ_PATH => "读取评教任务",
+        TARGET_TREE_PATH => "读取评价指标",
+        _ => "读取任务指标库",
+    };
+    format!("{stage}：{error}")
+}
+
+fn response_status_error(status: StatusCode) -> Option<String> {
+    if status.is_success() {
+        None
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || status.is_redirection() {
+        Some(format!("学校未接受当前评教会话（HTTP {}）。这不是插件读取授权。", status.as_u16()))
+    } else {
+        Some(format!("{RESPONSE_REJECTED}（HTTP {}）", status.as_u16()))
+    }
+}
+
 async fn send_json(
     client: &Client,
     path: &str,
-    cookie: &HeaderValue,
+    header: reqwest::header::HeaderName,
+    mut credential: HeaderValue,
     body: Value,
 ) -> Result<reqwest::Response, String> {
     let url = format!("{HDJW_ORIGIN}{path}");
     let encoded = serde_json::to_vec(&body).map_err(|_| FORMAT_ERROR.to_owned())?;
     if encoded.len() > MAX_BODY_BYTES { return Err(FORMAT_ERROR.into()); }
-    let mut cookie = cookie.clone();
-    cookie.set_sensitive(true);
-    client.post(url)
-        .header(COOKIE, cookie)
+    credential.set_sensitive(true);
+    let request = client.post(url);
+    let request = if header == AUTHORIZATION { request.header("X-Tenant-ID", "default") } else { request };
+    request.header(header, credential)
         .header(CONTENT_TYPE, "application/json")
         .body(encoded)
         .send()
@@ -502,11 +542,14 @@ async fn send_json(
 }
 
 async fn checked_response(mut response: reqwest::Response, allow_plain_success: bool) -> Result<Value, String> {
-    let status = response.status();
-    if status == StatusCode::UNAUTHORIZED { return Err(AUTH_ERROR.into()); }
-    if status == StatusCode::INTERNAL_SERVER_ERROR { return Err(RESPONSE_REJECTED.into()); }
-    if status.is_redirection() { return Err(RESPONSE_REJECTED.into()); }
-    if !status.is_success() { return Err(RESPONSE_REJECTED.into()); }
+    if let Some(error) = response_status_error(response.status()) { return Err(error); }
+    if !allow_plain_success && response.headers().get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/html"))
+    {
+        return Err("学校返回的是网页而非评教数据（可能是登录页或访问网关）。".into());
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() { TIMEOUT_ERROR.to_owned() } else { NETWORK_ERROR.to_owned() }
@@ -519,11 +562,27 @@ async fn checked_response(mut response: reqwest::Response, allow_plain_success: 
         return Ok(json!({"code": 200, "message": "success"}));
     }
     let value: Value = serde_json::from_slice(body).map_err(|_| FORMAT_ERROR.to_owned())?;
+    if value.is_array() && !allow_plain_success { return Ok(value); }
     let object = value.as_object().ok_or_else(|| FORMAT_ERROR.to_owned())?;
     let code = wrapper_code(object.get("code"));
-    if code == 401 { return Err(AUTH_ERROR.into()); }
-    if code != 200 { return Err(RESPONSE_REJECTED.into()); }
+    if matches!(code, 401 | 403) { return Err(format!("学校未接受当前评教会话（业务状态 {code}）。这不是插件读取授权。")); }
+    if code != 200 {
+        return Err(if (100..=599).contains(&code) { format!("{RESPONSE_REJECTED}（业务状态 {code}）") } else { RESPONSE_REJECTED.into() });
+    }
     Ok(value)
+}
+
+// The evaluation pages consume raw paginated objects, indicator objects, and library
+// arrays. Also preserve support for explicit data envelopes without interpreting an
+// error envelope without a payload as an empty result; operation DTOs check shape.
+fn read_data(value: Value) -> Result<EvaluationReadData, String> {
+    let data = match value {
+        Value::Object(mut object) if object.contains_key("data") => object.remove("data").unwrap_or(Value::Null),
+        Value::Object(ref object) if object.contains_key("code")
+            && !object.contains_key("items") && !object.contains_key("list") => return Err(FORMAT_ERROR.into()),
+        other => other,
+    };
+    if data.is_object() || data.is_array() { Ok(EvaluationReadData(data)) } else { Err(FORMAT_ERROR.into()) }
 }
 
 /// Match the page wrapper's JavaScript `data.code || 200` defaulting while still requiring
@@ -544,6 +603,41 @@ fn wrapper_code(code: Option<&Value>) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn school_read_diagnostics_are_staged_and_sanitized() {
+        let error = read_stage(COURSES_HZ_PATH, response_status_error(StatusCode::FOUND).unwrap());
+        assert!(error.contains("读取评教任务"));
+        assert!(error.contains("HTTP 302"));
+        assert!(error.contains("不是插件读取授权"));
+        assert!(response_status_error(StatusCode::OK).is_none());
+    }
+
+    #[test]
+    fn task_list_query_matches_the_page_hz_route_body() {
+        let query = EvaluationTaskQuery {
+            page: EvaluationCourseListPageQuery {
+                conditions: String::new(),
+                custom: json!({}),
+                order_by: String::new(),
+                pageIndex: 1,
+                pageSize: 20,
+                paginationEnable: false,
+            },
+            xnxq: "2030-2031-1".into(),
+        };
+        let body = serde_json::to_value(query).unwrap();
+        let keys: std::collections::BTreeSet<_> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["page", "xnxq"].into_iter().collect());
+        let page_keys: std::collections::BTreeSet<_> = body["page"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(page_keys, ["conditions", "custom", "orderBy", "pageIndex", "pageSize", "paginationEnable"].into_iter().collect());
+        assert_eq!(COURSES_HZ_PATH, "/api/TSysDdJxapController/tSysDdJxap/findJdpXqByTaskidHZ");
+    }
+
+    #[test]
+    fn evaluation_proxy_routing_is_direct_only_in_offline_preview() {
+        assert_eq!(EvaluationProxyRouting::for_offline_preview(true), EvaluationProxyRouting::Direct);
+        assert_eq!(EvaluationProxyRouting::for_offline_preview(false), EvaluationProxyRouting::SystemConfigured);
+    }
     #[test]
     fn course_list_query_keeps_the_platform_page_and_filter_fields() {
         let query = EvaluationCourseQuery {
@@ -567,6 +661,19 @@ mod tests {
         assert_eq!(wrapper_code(Some(&json!(401))), 401);
         assert_eq!(wrapper_code(Some(&json!(500))), 500);
         assert_eq!(wrapper_code(Some(&json!("200"))), -1);
+    }
+
+    #[test]
+    fn read_data_supports_raw_page_tree_and_libraries_without_accepting_missing_data() {
+        let page = json!({"rowCount": 1, "items": [{"taskid":"fixture"}]});
+        let tree = json!({"list":[{"zbid":"fixture"}]});
+        let libraries = json!([{"id":"fixture"}]);
+        for response in [page, tree, libraries] {
+            assert_eq!(read_data(response.clone()).unwrap().0, response);
+            assert_eq!(read_data(json!({"code":200, "data":response})).unwrap().0, response);
+        }
+        assert!(read_data(json!({"code":200})).is_err());
+        assert!(read_data(json!({"code":200, "data":null})).is_err());
     }
 
     #[test]

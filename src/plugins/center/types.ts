@@ -38,6 +38,7 @@ export interface PluginCenterAdapter {
   uninstall(pluginId:string,confirmed:true): Promise<void>;
   toggle(pluginId:string,enabled:boolean,confirmed:true): Promise<InstalledPlugin>;
   getRuntimeContext(pluginId:string): Promise<PluginRuntimeContext>;
+  getPreviewReadOnly?(): Promise<boolean>;
   /** Must independently authorize capability+operation; never accept arbitrary URLs or request details. */
   invokePluginCapability(pluginId:string,capability:PluginCapability,operation:string,payload:unknown): Promise<unknown>;
   setCapability?(pluginId:string,capability:PluginCapability,granted:boolean,confirmed:true): Promise<InstalledPlugin>;

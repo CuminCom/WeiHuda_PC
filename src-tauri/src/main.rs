@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
 mod evaluation;
+mod evaluation_auth;
 mod evaluation_host;
 mod plugin_store;
 mod credentials;
@@ -372,15 +373,34 @@ fn encode_base64(bytes: &[u8]) -> String {
 fn plugin_id_ok(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') }
 fn plugin_confirm(value: PluginWriteConfirmation) -> Result<(), String> { if value.confirmed { Ok(()) } else { Err(PLUGIN_CONFIRM.into()) } }
 fn installed_dto(manifest: plugin_store::Manifest, state: plugin_store::PluginState) -> InstalledPluginDto { InstalledPluginDto { id: manifest.id, name: manifest.name, version: manifest.version, enabled: state.enabled, granted_permissions: state.granted_permissions, installed_at: String::new() } }
+const PLUGIN_OFFLINE_PREVIEW: bool = cfg!(feature = "plugin-offline-preview");
+const PREVIEW_READ_ONLY: &str = "只读预览禁止向学校暂存或提交评价。";
+
+fn evaluation_capability_access(capability: &plugin_store::Capability, preview: bool) -> Result<(), &'static str> {
+    use plugin_store::Capability::{EvaluationStage, EvaluationSubmit};
+    if preview && matches!(capability, EvaluationStage | EvaluationSubmit) {
+        return Err(PREVIEW_READ_ONLY);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn plugin_preview_read_only() -> bool { PLUGIN_OFFLINE_PREVIEW }
+
 #[tauri::command]
 async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "系统时间无效。")?.as_secs() as i64;
-    let catalog = st.plugins.as_ref().ok_or("plugin-store-unavailable")?.fetch_catalog(now).await.map_err(|error| error.to_string())?;
+    let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
+    #[cfg(feature = "plugin-offline-preview")]
+    let catalog = store.offline_preview_catalog(now).map_err(|error| error.to_string())?;
+    #[cfg(not(feature = "plugin-offline-preview"))]
+    let catalog = store.fetch_catalog(now).await.map_err(|error| error.to_string())?;
     let mut entries = Vec::with_capacity(catalog.entries.len());
     for entry in catalog.entries {
         let mut permissions = Vec::new();
         let mut has_write = false;
         for capability in &entry.manifest.permissions {
+            if evaluation_capability_access(capability, PLUGIN_OFFLINE_PREVIEW).is_err() { continue; }
             let (name, mode, description) = match capability {
                 plugin_store::Capability::Ui => ("ui", "read", "在微湖大内显示插件页面。"),
                 plugin_store::Capability::EvaluationRead => ("evaluation_read", "read", "读取当前账号可评价任务、课程与评价维度。"),
@@ -395,7 +415,7 @@ async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
         entries.push(serde_json::json!({
             "id":entry.manifest.id,"version":entry.manifest.version,"name":entry.manifest.name,
             "summary":entry.summary,"publisher":entry.publisher,"category":entry.category,
-            "signature":"已通过官方 Ed25519 签名验证","permissions":permissions
+            "signature":if PLUGIN_OFFLINE_PREVIEW { "内置只读预览 · 已通过官方 Ed25519 签名验证" } else { "已通过官方 Ed25519 签名验证" },"permissions":permissions
         }));
     }
     Ok(entries)
@@ -408,8 +428,13 @@ async fn plugin_install(plugin_id: String, confirmation: PluginWriteConfirmation
     if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "系统时间无效。")?.as_secs() as i64;
     let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
-    let catalog = store.fetch_catalog(now).await.map_err(|error| error.to_string())?;
-    store.download_and_install(&catalog, &plugin_id).await.map_err(|error| error.to_string())?;
+    #[cfg(feature = "plugin-offline-preview")]
+    store.install_offline_preview(now, &plugin_id).map_err(|error| error.to_string())?;
+    #[cfg(not(feature = "plugin-offline-preview"))]
+    {
+        let catalog = store.fetch_catalog(now).await.map_err(|error| error.to_string())?;
+        store.download_and_install(&catalog, &plugin_id).await.map_err(|error| error.to_string())?;
+    }
     let (manifest, state) = store.list().map_err(|error| error.to_string())?.into_iter().find(|(manifest, _)| manifest.id == plugin_id).ok_or("插件安装后状态丢失。")?;
     Ok(installed_dto(manifest, state))
 }
@@ -418,7 +443,7 @@ fn plugin_uninstall(plugin_id: String, confirmation: PluginWriteConfirmation, st
 #[tauri::command]
 fn plugin_set_enabled(plugin_id: String, enabled: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> { plugin_confirm(confirmation)?; if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let (_,_,_) = st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e| e.to_string())?; let state=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.set_state(&plugin_id, enabled, st.plugins.as_ref().ok_or("plugin-store-unavailable")?.list().map_err(|e|e.to_string())?.into_iter().find(|(m,_)|m.id==plugin_id).ok_or("插件未安装")?.1.granted_permissions).map_err(|e|e.to_string())?; let (m,_,_)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; Ok(installed_dto(m,state)) }
 #[tauri::command]
-fn plugin_set_permission(plugin_id: String, capability: plugin_store::Capability, granted: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> { plugin_confirm(confirmation)?; if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let state=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.set_permission(&plugin_id, capability, granted).map_err(|e|e.to_string())?; let (m,_,_)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; Ok(installed_dto(m,state)) }
+fn plugin_set_permission(plugin_id: String, capability: plugin_store::Capability, granted: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> { plugin_confirm(confirmation)?; if granted { evaluation_capability_access(&capability, PLUGIN_OFFLINE_PREVIEW)?; } if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let state=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.set_permission(&plugin_id, capability, granted).map_err(|e|e.to_string())?; let (m,_,_)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; Ok(installed_dto(m,state)) }
 #[tauri::command]
 fn plugin_runtime_context(plugin_id: String, st: State<'_, AppState>) -> Result<PluginRuntimeDto, String> { if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let (m,s,wasm)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; if !s.enabled { return Err("plugin-disabled: 插件未启用。".into()); } Ok(PluginRuntimeDto { plugin_id:m.id, enabled:s.enabled, granted_permissions:s.granted_permissions, wasm_base64:encode_base64(&wasm) }) }
 const EVALUATION_CONFIRMATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -481,6 +506,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
         (plugin_store::Capability::EvaluationSubmit, "submitEvaluationTask") => plugin_store::Capability::EvaluationSubmit,
         _ => return Err(PLUGIN_LIMIT.into()),
     };
+    evaluation_capability_access(&required, PLUGIN_OFFLINE_PREVIEW)?;
     st.plugins.as_ref().ok_or("plugin-store-unavailable")?.authorize(&plugin_id, required).map_err(|e| e.to_string())?;
     if operation == "publishView" { return Ok(Value::Null); }
     let epoch = st.generation.load(Ordering::SeqCst);
@@ -523,10 +549,17 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
     }
     match operation.as_str() {
         "listTasks" => {
-            let query: evaluation::EvaluationTaskQuery = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request { xnxq: String, #[serde(rename = "pjfs")] _legacy_pjfs: Option<String> }
+            let request: Request = serde_json::from_value(payload).map_err(|_| PLUGIN_LIMIT.to_owned())?;
+            let query = evaluation::EvaluationTaskQuery {
+                xnxq: request.xnxq,
+                page: evaluation::EvaluationCourseListPageQuery { conditions: String::new(), custom: serde_json::json!({}), order_by: String::new(), pageIndex: 1, pageSize: 100, paginationEnable: true },
+            };
             let data = service.list_tasks(&query).await?;
             if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
-            evaluation_host::normalize_tasks(&data).map_err(|e| e.to_string())
+            evaluation_host::normalize_tasks(&data, &query.xnxq).map_err(|e| e.to_string())
         }
         "getTaskDetails" => {
             #[derive(Deserialize)]
@@ -539,8 +572,20 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 kcmc: String::new(), jgxm: String::new(), taskid: request.task_id.clone(), xnxq: request.xnxq.clone(), pjfs: request.pjfs.clone(),
             };
             let data = service.list_courses(&query, evaluation::CourseDefinitionRoute::Standard).await?;
-            let course_rows = raw_rows(&data.0)?;
-            if course_rows.is_empty() { return Ok(serde_json::json!({"courses":[]})); }
+            let listed_course_rows = raw_rows(&data.0)?;
+            let course_rows = match evaluation_pending_course_rows(&listed_course_rows) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    st.evaluation_cache.lock().await.remove(&(epoch, plugin_id, request.task_id));
+                    return Err(error);
+                }
+            };
+            if course_rows.is_empty() {
+                st.evaluation_cache.lock().await.insert(
+                    (epoch, plugin_id, request.task_id), CachedEvaluationTask::default(),
+                );
+                return Ok(serde_json::json!({"courses":[]}));
+            }
             let library_data = service.task_libraries(&request.task_id).await?;
             let libraries = raw_rows(&library_data.0)?;
             let mut targets = std::collections::BTreeMap::new();
@@ -558,7 +603,14 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 let mut detail = detail_rows.remove(0);
                 let category = row_string(&detail, "kcsxcode")?.or(row_string(course, "kcsxcode")?);
                 let existing_lib = row_string(&detail, "libid")?.or(row_string(course, "libid")?);
-                let library = existing_lib.or_else(|| category.as_deref().and_then(|code| libraries.iter().find(|lib| lib.get("kclbcode").and_then(Value::as_str)==Some(code))).and_then(|lib| lib.get("id").and_then(Value::as_str).map(str::to_owned))).ok_or_else(|| "平台没有返回与此课程类别匹配的评价指标库，已停止加载以避免选错评价规则。".to_owned())?;
+                // As on the school page, prefer the assigned library, then the category,
+                // then the school's first library for this task (not a local guess).
+                let library = existing_lib.or_else(|| {
+                    category.as_deref().and_then(|code| libraries.iter().find(|lib| lib.get("kclbcode").and_then(Value::as_str) == Some(code)))
+                        .or_else(|| libraries.first())
+                        .and_then(|lib| lib.get("id").and_then(Value::as_str))
+                        .filter(|id| !id.is_empty()).map(str::to_owned)
+                }).ok_or_else(|| "读取评价指标：学校未返回可用的任务指标库。".to_owned())?;
                 if let Some(object) = detail.as_object_mut() { object.insert("libid".into(), Value::String(library.clone())); }
                 let target_query = evaluation::EvaluationTargetQuery {
                     libid: Some(library), tkid: row_string(&detail, "tkid")?, taskid: course_id.to_owned(),
@@ -664,6 +716,16 @@ fn selected_course_rows(task: &CachedEvaluationTask, course_ids: &[String]) -> O
     (rows.len() == requested.len()).then_some(rows)
 }
 
+fn evaluation_pending_course_rows(rows: &[Value]) -> Result<Vec<Value>, String> {
+    rows.iter().filter_map(|row| match row.get("issubmit") {
+        Some(Value::String(status)) if status == "1" => Some(Ok(row.clone())),
+        Some(Value::String(status)) if status == "0" => None,
+        Some(Value::String(status)) => Some(Err(format!("课程评价状态无法识别（issubmit={status:?}），已停止加载以保护已完成课程。"))),
+        None => Some(Err("课程评价状态缺失（issubmit），已停止加载以保护已完成课程。".into())),
+        Some(_) => Some(Err("课程评价状态类型无效（issubmit），仅接受字符串 \"1\" 或 \"0\"；已停止加载。".into())),
+    }).collect()
+}
+
 fn raw_rows(value: &Value) -> Result<Vec<Value>, String> {
     value.as_array().or_else(|| value.get("items").and_then(Value::as_array)).cloned()
         .ok_or_else(|| "评教服务返回的课程列表格式无法识别。".into())
@@ -731,6 +793,39 @@ mod evaluation_batch_tests {
     }
 
     #[test]
+    fn pending_course_filter_keeps_only_explicitly_pending_rows() {
+        let rows = vec![
+            serde_json::json!({"xspjid":"pending", "issubmit":"1"}),
+            serde_json::json!({"xspjid":"completed", "issubmit":"0"}),
+        ];
+        let pending = evaluation_pending_course_rows(&rows).unwrap();
+        assert_eq!(pending, vec![serde_json::json!({"xspjid":"pending", "issubmit":"1"})]);
+    }
+
+    #[test]
+    fn pending_course_filter_rejects_missing_unknown_and_wrong_type_status() {
+        for row in [
+            serde_json::json!({"xspjid":"missing"}),
+            serde_json::json!({"xspjid":"unknown", "issubmit":"2"}),
+            serde_json::json!({"xspjid":"number", "issubmit":1}),
+            serde_json::json!({"xspjid":"null", "issubmit":null}),
+        ] {
+            assert!(evaluation_pending_course_rows(&[row]).is_err());
+        }
+    }
+
+    #[test]
+    fn completed_course_cannot_be_selected_for_submission() {
+        let rows = evaluation_pending_course_rows(&[
+            serde_json::json!({"xspjid":"pending", "issubmit":"1"}),
+            serde_json::json!({"xspjid":"completed", "issubmit":"0"}),
+        ]).unwrap();
+        let task = CachedEvaluationTask { course_rows: rows, ..CachedEvaluationTask::default() };
+        assert!(selected_course_rows(&task, &["completed".into()]).is_none());
+        assert_eq!(selected_course_rows(&task, &["pending".into()]).unwrap().len(), 1);
+    }
+
+    #[test]
     fn final_submit_waits_for_every_selected_course_and_retry_skips_successes() {
         let mut task=fixture();
         task.batch_id=Some("batch-a".into());
@@ -747,7 +842,19 @@ mod evaluation_batch_tests {
 
 #[cfg(test)]
 mod plugin_host_tests {
-    use super::encode_base64;
+    use super::{encode_base64, evaluation_capability_access, PREVIEW_READ_ONLY};
+    use crate::plugin_store::Capability;
+
+    #[test]
+    fn read_only_preview_blocks_all_evaluation_write_capabilities() {
+        for write in [Capability::EvaluationStage, Capability::EvaluationSubmit] {
+            assert_eq!(evaluation_capability_access(&write, true), Err(PREVIEW_READ_ONLY));
+            assert_eq!(evaluation_capability_access(&write, false), Ok(()));
+        }
+        for read in [Capability::Ui, Capability::EvaluationRead] {
+            assert_eq!(evaluation_capability_access(&read, true), Ok(()));
+        }
+    }
 
     #[test]
     fn runtime_context_uses_standard_base64() {
@@ -768,7 +875,7 @@ fn main() {
                 generation: AtomicU64::new(0),
                 vault: Vault(app.path().app_local_data_dir()?),
                 credentials: CredentialVault::new(&app.config().identifier),
-                plugins: Some(plugin_store::PluginStore::new(app.path().app_local_data_dir()?.join("plugin-store"), vec![PLUGIN_TRUSTED_KEY]).map_err(std::io::Error::other)?),
+                plugins: Some(plugin_store::PluginStore::new(app.path().app_local_data_dir()?.join(if PLUGIN_OFFLINE_PREVIEW { "plugin-store-offline-preview" } else { "plugin-store" }), vec![PLUGIN_TRUSTED_KEY]).map_err(std::io::Error::other)?),
                 evaluation_cache: Mutex::new(HashMap::new()),
                 evaluation_confirmations: Mutex::new(HashMap::new()),
             });
@@ -779,7 +886,7 @@ fn main() {
             auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::set_auto_relogin_retention, auth::disable_auto_relogin,
             query, open_reference, reports::save_diagnostics,
             updates::check_for_update, updates::install_update,
-            plugin_catalog, plugin_list_installed, plugin_install, plugin_uninstall, plugin_set_enabled, plugin_set_permission, plugin_runtime_context, plugin_capability,
+            plugin_catalog, plugin_list_installed, plugin_install, plugin_uninstall, plugin_set_enabled, plugin_set_permission, plugin_runtime_context, plugin_capability, plugin_preview_read_only,
         ])
         .run(tauri::generate_context!())
         .expect("无法启动校园桌面");
