@@ -1,13 +1,15 @@
 /** Versioned, structured-clone-safe protocol between the host and a plugin Worker. */
 export const PLUGIN_PROTOCOL_VERSION = 1 as const;
 export type PluginCapability = 'ui.render' | 'campus.evaluation.read' | 'campus.evaluation.write';
+// Center-only grant; the Wasm protocol still uses the existing write capability.
+export type PluginCenterCapability = PluginCapability | 'campus.evaluation.stage';
 export type PluginPermissionMode = 'read' | 'write';
-export interface PluginPermission { capability: PluginCapability; mode: PluginPermissionMode; description: string }
+export interface PluginPermission { capability: PluginCenterCapability; mode: PluginPermissionMode; description: string }
 export interface PluginCatalogEntry {
   id: string; version: string; name: string; summary: string; publisher: string; category: string;
   permissions: PluginPermission[]; signature: string; packageUrl?: string; wasmBytes?: Uint8Array;
 }
-export interface InstalledPlugin { id: string; name: string; version: string; enabled: boolean; grantedCapabilities: PluginCapability[]; installedAt: string; lastError?: string }
+export interface InstalledPlugin { id: string; name: string; version: string; enabled: boolean; grantedCapabilities: PluginCenterCapability[]; installedAt: string; lastError?: string }
 export interface PluginCenterSnapshot { catalog: PluginCatalogEntry[]; installed: InstalledPlugin[]; loading: boolean; error?: string; installedError?: string }
 export type PluginViewNode =
   | {type:'text'; text:string}
@@ -44,10 +46,11 @@ export interface PluginCenterAdapter {
   getPreviewReadOnly?(): Promise<boolean>;
   /** Must independently authorize capability+operation; never accept arbitrary URLs or request details. */
   invokePluginCapability(pluginId:string,capability:PluginCapability,operation:string,payload:unknown): Promise<unknown>;
-  setCapability?(pluginId:string,capability:PluginCapability,granted:boolean,confirmed:true): Promise<InstalledPlugin>;
+  setCapability?(pluginId:string,capability:PluginCenterCapability,granted:boolean,confirmed:true): Promise<InstalledPlugin>;
 }
-export const permissionLabel: Record<PluginCapability,string> = {
+export const permissionLabel: Record<PluginCenterCapability,string> = {
   'ui.render':'在微湖大内显示插件页面',
   'campus.evaluation.read':'读取当前账号可评价的教学任务与课程信息',
   'campus.evaluation.write':'按你的确认暂存评价并提交教学任务',
+  'campus.evaluation.stage':'暂存课程评价（测试）',
 };

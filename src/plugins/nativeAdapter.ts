@@ -5,6 +5,7 @@ import type {
   PluginCapability,
   PluginCatalogEntry,
   PluginCenterAdapter,
+  PluginCenterCapability,
   PluginEvaluationPreviewMode,
   PluginPermission,
   PluginRuntimeContext,
@@ -38,10 +39,11 @@ const permissionToCapability: Record<RustPermissionId, PluginCapability> = {
   evaluation_submit: 'campus.evaluation.write',
 };
 
-const capabilityToPermission: Record<PluginCapability, RustPermissionId[]> = {
+const capabilityToPermission: Record<PluginCenterCapability, RustPermissionId[]> = {
   'ui.render': ['ui'],
   'campus.evaluation.read': ['evaluation_read'],
   'campus.evaluation.write': ['evaluation_stage', 'evaluation_submit'],
+  'campus.evaluation.stage': ['evaluation_stage'],
 };
 
 const tauriUnavailableMessage =
@@ -55,24 +57,34 @@ function mapPermission(value: NativePluginPermission): PluginCapability {
   throw new Error(`原生插件服务返回了未知权限：${String(value)}`);
 }
 
-function grantsFor(value: Pick<NativeInstalledPlugin,'grantedCapabilities'|'grantedPermissions'>): PluginCapability[] {
+function centerCapability(value: NativePluginPermission, mode: PluginEvaluationPreviewMode): PluginCenterCapability | undefined {
+  const capability = mapPermission(value);
+  if (mode !== 'stage-only' || capability !== 'campus.evaluation.write') return capability;
+  // Never infer a stage grant from a submit grant or a legacy combined grant.
+  return value === 'evaluation_stage' ? 'campus.evaluation.stage' : undefined;
+}
+
+function grantsFor(value: Pick<NativeInstalledPlugin,'grantedCapabilities'|'grantedPermissions'>, mode: PluginEvaluationPreviewMode): PluginCenterCapability[] {
   const raw = value.grantedPermissions ?? value.grantedCapabilities ?? [];
-  const grants = new Set(raw.map(mapPermission));
+  const grants = new Set(raw.flatMap(permission => {
+    const capability = centerCapability(permission, mode);
+    return capability ? [capability] : [];
+  }));
   if (value.grantedPermissions && (!value.grantedPermissions.includes('evaluation_stage') || !value.grantedPermissions.includes('evaluation_submit'))) {
     grants.delete('campus.evaluation.write');
   }
   return [...grants];
 }
 
-function mapInstalled(value: NativeInstalledPlugin): InstalledPlugin {
-  return { ...value, name: value.name ?? value.id, grantedCapabilities: grantsFor(value) };
+function mapInstalled(value: NativeInstalledPlugin, mode: PluginEvaluationPreviewMode): InstalledPlugin {
+  return { ...value, name: value.name ?? value.id, grantedCapabilities: grantsFor(value, mode) };
 }
 
-function mapCatalogEntry(value: NativeCatalogEntry): PluginCatalogEntry {
-  const permissions = value.permissions.map(permission => ({
-    ...permission,
-    capability: mapPermission(permission.capability),
-  }));
+function mapCatalogEntry(value: NativeCatalogEntry, mode: PluginEvaluationPreviewMode): PluginCatalogEntry {
+  const permissions = value.permissions.flatMap(permission => {
+    const capability = centerCapability(permission.capability, mode);
+    return capability ? [{ ...permission, capability }] : [];
+  });
   return { ...value, permissions };
 }
 
@@ -104,19 +116,25 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
 
   async listCatalog(): Promise<PluginCatalogEntry[]> {
     if (!isTauri()) return this.preview.listCatalog();
+    const mode = await this.getEvaluationPreviewMode();
     const entries = await invoke<NativeCatalogEntry[]>('plugin_catalog');
-    return entries.map(mapCatalogEntry);
+    return entries.map(entry => mapCatalogEntry(entry, mode));
   }
 
   async getInstalled(): Promise<InstalledPlugin[]> {
     if (!isTauri()) return this.preview.getInstalled();
+    return this.listNativeInstalled(await this.getEvaluationPreviewMode());
+  }
+
+  private async listNativeInstalled(mode: PluginEvaluationPreviewMode): Promise<InstalledPlugin[]> {
     const entries = await invoke<NativeInstalledPlugin[]>('plugin_list_installed');
-    return entries.map(mapInstalled);
+    return entries.map(entry => mapInstalled(entry, mode));
   }
 
   async install(pluginId: string, confirmed: true): Promise<InstalledPlugin> {
     if (!isTauri()) throw new Error(writeRequiresDesktopMessage);
-    return mapInstalled(await invoke<NativeInstalledPlugin>('plugin_install', { pluginId, confirmation: { confirmed } }));
+    const mode = await this.getEvaluationPreviewMode();
+    return mapInstalled(await invoke<NativeInstalledPlugin>('plugin_install', { pluginId, confirmation: { confirmed } }), mode);
   }
 
   async uninstall(pluginId: string, confirmed: true): Promise<void> {
@@ -126,23 +144,39 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
 
   async toggle(pluginId: string, enabled: boolean, confirmed: true): Promise<InstalledPlugin> {
     if (!isTauri()) throw new Error(writeRequiresDesktopMessage);
-    return mapInstalled(await invoke<NativeInstalledPlugin>('plugin_set_enabled', { pluginId, enabled, confirmation: { confirmed } }));
+    const mode = await this.getEvaluationPreviewMode();
+    return mapInstalled(await invoke<NativeInstalledPlugin>('plugin_set_enabled', { pluginId, enabled, confirmation: { confirmed } }), mode);
   }
 
-  async setCapability(pluginId: string, capability: PluginCapability, granted: boolean, confirmed: true): Promise<InstalledPlugin> {
+  async setCapability(pluginId: string, capability: PluginCenterCapability, granted: boolean, confirmed: true): Promise<InstalledPlugin> {
     if (!isTauri()) throw new Error(writeRequiresDesktopMessage);
+    const mode = await this.getEvaluationPreviewMode();
+    if (mode === 'stage-only' && capability === 'campus.evaluation.write') {
+      throw new Error('此预览版禁止最终提交教学任务。');
+    }
+    if (mode !== 'stage-only' && capability === 'campus.evaluation.stage') {
+      throw new Error('此权限仅用于评教暂存测试版。');
+    }
     const permissions = capabilityToPermission[capability];
     for (const permission of permissions) {
       await invoke<void>('plugin_set_permission', { pluginId, capability: permission, granted, confirmation: { confirmed } });
     }
-    const installed = (await this.getInstalled()).find(plugin => plugin.id === pluginId);
+    const installed = (await this.listNativeInstalled(mode)).find(plugin => plugin.id === pluginId);
     if (!installed) throw new Error('原生插件服务未返回已安装插件状态。');
     return installed;
   }
 
   async getEvaluationPreviewMode(): Promise<PluginEvaluationPreviewMode> {
     if (!isTauri()) return 'normal';
-    const mode = await invoke<PluginEvaluationPreviewMode>('plugin_evaluation_preview_mode');
+    let mode: PluginEvaluationPreviewMode;
+    try {
+      mode = await invoke<PluginEvaluationPreviewMode>('plugin_evaluation_preview_mode');
+    } catch (error) {
+      // Older desktop simulations only implement the boolean command.
+      const readOnly = await invoke<boolean>('plugin_preview_read_only');
+      if (typeof readOnly !== 'boolean') throw error;
+      return readOnly ? 'read-only' : 'normal';
+    }
     if (mode !== 'read-only' && mode !== 'stage-only' && mode !== 'normal') {
       throw new Error('原生插件服务返回了无效的评教测试模式。');
     }
@@ -154,11 +188,15 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
       const previewContext = await this.preview.getRuntimeContext(pluginId);
       throw new Error(`${tauriUnavailableMessage} ${previewContext.pluginId}`);
     }
+    const mode = await this.getEvaluationPreviewMode();
     const context = await invoke<NativeRuntimeContext>('plugin_runtime_context', { pluginId });
     return {
       pluginId: context.pluginId,
       enabled: context.enabled,
-      grantedCapabilities: grantsFor(context),
+      // The existing Wasm protocol uses this capability for staging; the runtime
+      // and Rust host independently block final submission in stage-only mode.
+      grantedCapabilities: grantsFor(context, mode).map(grant =>
+        grant === 'campus.evaluation.stage' ? 'campus.evaluation.write' : grant),
       wasmBytes: decodeBase64(context.wasmBase64),
     };
   }
