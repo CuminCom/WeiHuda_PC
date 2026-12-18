@@ -26,3 +26,6 @@ playwright-report/
 
 # Prepared signed offline plugin preview assets (never commit)
 /src-tauri/plugin-offline-preview/
+
+# Prepared short-lived signed stage-only preview assets (never commit)
+/src-tauri/plugin-evaluation-stage-preview/
