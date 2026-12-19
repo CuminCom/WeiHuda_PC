@@ -34,6 +34,7 @@ try {
   Invoke-CheckStep '校园网离线浏览器回归' { & node --test src/services/campus-network.test.mjs }
   Invoke-CheckStep '服务浏览器测试' { & node src/services/services.browser.mjs }
   Invoke-CheckStep '发布脚本测试' { & node --test scripts/installer-release.test.mjs }
+  Invoke-CheckStep '生成 Tauri 所需源码归档' { & pwsh -NoProfile -File $PSScriptRoot/source-archive.ps1 }
   Invoke-CheckStep 'Rust 单元测试' {
     & $cargoCommand test --locked --release --manifest-path src-tauri/Cargo.toml
   }
