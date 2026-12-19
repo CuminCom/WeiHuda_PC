@@ -1,7 +1,21 @@
-import type {PluginCapability, PluginCenterAdapter, PluginHostEvent, PluginRuntimeContext, PluginViewDescription, PluginViewNode, PluginWorkerEvent} from '../center/types';
+import type {PluginEvaluationPreviewMode, PluginCapability, PluginCenterAdapter, PluginHostEvent, PluginRuntimeContext, PluginViewDescription, PluginViewNode, PluginWorkerEvent} from '../center/types';
 export interface RuntimeOptions {adapter:PluginCenterAdapter; onView:(view:PluginViewDescription)=>void; onError:(message:string)=>void; onReady?:()=>void; capabilityPolicy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean; onBusyChange?:(busy:boolean)=>void}
 const allowedOperations:Record<PluginCapability,ReadonlySet<string>>={'ui.render':new Set(['publishView']),'campus.evaluation.read':new Set(['listTasks','getTaskDetails']),'campus.evaluation.write':new Set(['stageCourseEvaluation','submitEvaluationTask'])};
-const supportedNodes=new Set(['text','heading','button','field','select','checkbox','list','notice']);
+export function evaluationPreviewAllows(mode:PluginEvaluationPreviewMode, capability:PluginCapability, operation:string){
+ return capability!=='campus.evaluation.write'||mode==='normal'||(mode==='stage-only'&&operation==='stageCourseEvaluation');
+}
+const supportedNodes=new Set(['text','heading','button','field','select','checkbox','list','table','actions','dialog','notice']);
+function validTable(raw:Record<string,any>){
+ if(!Array.isArray(raw.headers)||raw.headers.length===0||raw.headers.length>32||!raw.headers.every((header:unknown)=>typeof header==='string')||!Array.isArray(raw.rows)||raw.rows.length>200)return false;
+ const all=raw.selectAll;
+ if(all!==undefined&&(!record(all)||!str(all.id)||typeof all.checked!=='boolean'||typeof all.indeterminate!=='boolean'||(all.disabled!==undefined&&typeof all.disabled!=='boolean')))return false;
+ return raw.rows.every((row:unknown)=>{
+  if(!record(row)||!str(row.id)||!Array.isArray(row.cells)||row.cells.length>32||!row.cells.every((cell:unknown)=>typeof cell==='string'))return false;
+  if(row.selection!==undefined&&(!record(row.selection)||!str(row.selection.id)||typeof row.selection.checked!=='boolean'||(row.selection.disabled!==undefined&&typeof row.selection.disabled!=='boolean')))return false;
+  if(row.action!==undefined&&(!record(row.action)||!str(row.action.id)||typeof row.action.label!=='string'||(row.action.disabled!==undefined&&typeof row.action.disabled!=='boolean')))return false;
+  return true;
+ });
+}
 export function validatePluginView(value:unknown):PluginViewDescription {
  if(!record(value)||value.protocol!==1||typeof value.title!=='string'||!Array.isArray(value.nodes))throw new Error('插件视图协议无效。');
  const visit=(nodes:unknown[],depth=0):PluginViewNode[]=>{if(depth>8||nodes.length>300)throw new Error('插件视图超出允许范围。');return nodes.map(raw=>{
@@ -11,9 +25,12 @@ export function validatePluginView(value:unknown):PluginViewDescription {
    case'heading':if((raw.level===2||raw.level===3)&&typeof raw.text==='string')return{type:'heading',level:raw.level,text:limit(raw.text)};break;
    case'button':if(str(raw.id)&&str(raw.label)&&str(raw.action))return{type:'button',id:limit(raw.id),label:limit(raw.label),action:limit(raw.action),disabled:raw.disabled===true};break;
    case'field':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string')return{type:'field',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),placeholder:typeof raw.placeholder==='string'?limit(raw.placeholder):undefined,multiline:raw.multiline===true,disabled:raw.disabled===true};break;
-   case'select':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string'&&Array.isArray(raw.options)&&raw.options.length<=100&&raw.options.every(option=>record(option)&&typeof option.label==='string'&&typeof option.value==='string'))return{type:'select',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),options:raw.options.map(option=>({label:limit(option.label),value:limit(option.value)})),disabled:raw.disabled===true};break;
+   case'select':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string'&&Array.isArray(raw.options)&&raw.options.length<=100&&raw.options.every(option=>record(option)&&typeof option.label==='string'&&typeof option.value==='string'))return{type:'select',appearance:raw.appearance==='tiles'?'tiles':undefined,id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),options:raw.options.map(option=>({label:limit(option.label),value:limit(option.value)})),disabled:raw.disabled===true};break;
    case'checkbox':if(str(raw.id)&&str(raw.label)&&typeof raw.checked==='boolean')return{type:'checkbox',id:limit(raw.id),label:limit(raw.label),checked:raw.checked,disabled:raw.disabled===true};break;
    case'list':if(Array.isArray(raw.items))return{type:'list',items:visit(raw.items,depth+1)};break;
+   case'actions':if(Array.isArray(raw.items)&&raw.items.length<=8&&raw.items.every(item=>record(item)&&item.type==='button'))return{type:'actions',items:visit(raw.items,depth+1)};break;
+   case'dialog':if(depth===0&&str(raw.title)&&str(raw.closeId)&&Array.isArray(raw.items)&&raw.items.length<=8&&raw.items.every(item=>record(item)&&item.type==='button'))return{type:'dialog',title:limit(raw.title),closeId:limit(raw.closeId),items:visit(raw.items,depth+1)};break;
+   case'table':if(validTable(raw))return{type:'table',headers:raw.headers.map((header:string)=>limit(header)),selectAll:raw.selectAll?{id:limit(raw.selectAll.id),checked:raw.selectAll.checked,indeterminate:raw.selectAll.indeterminate,disabled:raw.selectAll.disabled===true}:undefined,rows:raw.rows.map((row:any)=>({id:limit(row.id),cells:row.cells.map((cell:string)=>limit(cell)),selection:row.selection?{id:limit(row.selection.id),checked:row.selection.checked,disabled:row.selection.disabled===true}:undefined,action:row.action?{id:limit(row.action.id),label:limit(row.action.label),disabled:row.action.disabled===true}:undefined}))};break;
    case'notice':if(['info','success','warning','error'].includes(String(raw.tone))&&typeof raw.text==='string')return{type:'notice',tone:raw.tone,text:limit(raw.text)};break;
   }
   throw new Error('插件组件字段无效。');

@@ -43,7 +43,7 @@ try {
 }
 ```
 
-其他构建环境从发布密钥保管处提供同一对公私钥。若 Tauri 私钥另有密码，通过当前进程的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 提供。现有脚本临时注入公钥并开启 `createUpdaterArtifacts`，使用 `org.weihuda.desktop` 和 `currentUser` NSIS 构建，验证 EXE 字节、签名和签名内的版本。`npm.cmd run installer` 与免安装预览适用于本地构建和版面验收。
+官方 1.0.4 构建由 `scripts/installer-release.mjs` 显式启用 `plugin-evaluation-submit`；该功能只开放普通评教最终提交的受限宿主路径，并保留逐任务 Windows 原生确认、逐课规则重检与状态回读。其他构建环境从发布密钥保管处提供同一对公私钥。若 Tauri 私钥另有密码，通过当前进程的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 提供。现有脚本临时注入公钥并开启 `createUpdaterArtifacts`，使用 `org.weihuda.desktop` 和 `currentUser` NSIS 构建，验证 EXE 字节、签名和签名内的版本。`npm.cmd run installer` 与免安装预览适用于本地构建和版面验收。
 
 ## GitHub Release 附件
 

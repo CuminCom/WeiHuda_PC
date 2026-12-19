@@ -159,7 +159,7 @@ function buildRelease() {
     const installerPath = join(buildEnv.CARGO_TARGET_DIR, target, 'release/bundle/nsis', `${tauri.productName}_${version}_x64-setup.exe`);
     const started = Date.now();
     run(process.execPath, [join(root, 'node_modules/@tauri-apps/cli/tauri.js'),
-      'build', '--ci', '--target', target, '--bundles', 'nsis', '--config', config, '--', '--locked'], buildEnv);
+      'build', '--ci', '--target', target, '--bundles', 'nsis', '--features', 'plugin-evaluation-submit', '--config', config, '--', '--locked'], buildEnv);
     for (const artifact of [installerPath, `${installerPath}.sig`]) {
       if (!existsSync(artifact) || statSync(artifact).mtimeMs < started) {
         throw new Error(`The current Tauri build did not produce a fresh artifact: ${artifact}`);

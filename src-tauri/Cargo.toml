@@ -1,7 +1,7 @@
 [package]
 name = "weihuda-desktop"
 default-run = "weihuda-desktop"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -9,12 +9,14 @@ license = "AGPL-3.0-only"
 default = []
 plugin-offline-preview = []
 plugin-evaluation-stage-preview = []
+plugin-evaluation-submit = []
+plugin-evaluation-submit-preview = ["plugin-evaluation-submit"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 semver = "1"
 hnu_query = { path = "../vendor/hnu_query", version = "=5.2.2" }

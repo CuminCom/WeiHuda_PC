@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { LocalPreviewPluginCenterAdapter } from './center/adapter';
+import { diagnostics } from '../ui/diagnostics';
 import type {
   InstalledPlugin,
   PluginCapability,
@@ -10,6 +11,23 @@ import type {
   PluginPermission,
   PluginRuntimeContext,
 } from './center/types';
+
+type EvalSubmitReason = 'staging-record' | 'course-not-pending' | 'answers-incomplete' | 'saved-answers-mismatch' | 'saved-score-mismatch' | 'saved-result-id' | 'saved-answer-shape';
+const evalSubmitMessages: Record<EvalSubmitReason, string> = {
+  'staging-record': '客户端找不到本批次的暂存记录，已停止后续提交。请返回评教页重新读取学校状态。',
+  'course-not-pending': '学校不再标记该课程为待评，已停止后续提交。请刷新课程列表核对。',
+  'answers-incomplete': '评价答案尚未填写完整，已停止后续提交。请检查所有选择题和必填项。',
+  'saved-answers-mismatch': '学校返回的已存答案与本批次不一致，已停止后续提交。请先到学校平台核对，不要重复暂存。',
+  'saved-score-mismatch': '学校返回的已存分数与本批次不一致，已停止后续提交。请先到学校平台核对。',
+  'saved-result-id': '学校回读缺少可核对的保存记录标识，已停止后续提交。请先到学校平台核对。',
+  'saved-answer-shape': '学校返回的已存答案格式无法识别，已停止后续提交。请导出脱敏诊断日志。',
+};
+function friendlySubmitError(error: unknown): unknown {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : undefined;
+  if (typeof message !== 'string') return error;
+  const match = /^eval-submit:(staging-record|course-not-pending|answers-incomplete|saved-answers-mismatch|saved-score-mismatch|saved-result-id|saved-answer-shape)$/.exec(message);
+  return match && match[0] === message ? new Error(`evaluation-write-stopped: ${evalSubmitMessages[match[1] as EvalSubmitReason]}`) : error;
+}
 
 type RustPermissionId = 'ui' | 'evaluation_read' | 'evaluation_stage' | 'evaluation_submit';
 type NativePluginPermission = RustPermissionId | PluginCapability;
@@ -137,6 +155,12 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     return mapInstalled(await invoke<NativeInstalledPlugin>('plugin_install', { pluginId, confirmation: { confirmed } }), mode);
   }
 
+  async reinstall(pluginId: string, confirmed: true): Promise<InstalledPlugin> {
+    if (!isTauri()) throw new Error(writeRequiresDesktopMessage);
+    const mode = await this.getEvaluationPreviewMode();
+    return mapInstalled(await invoke<NativeInstalledPlugin>('plugin_install', { pluginId, preserveState: true, confirmation: { confirmed } }), mode);
+  }
+
   async uninstall(pluginId: string, confirmed: true): Promise<void> {
     if (!isTauri()) throw new Error(writeRequiresDesktopMessage);
     await invoke<void>('plugin_uninstall', { pluginId, confirmation: { confirmed } });
@@ -212,17 +236,39 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     if (capability !== 'campus.evaluation.write' || !isRecord(payload) || typeof payload.taskId !== 'string' || typeof payload.batchId !== 'string' || !Array.isArray(payload.courseIds) || !payload.courseIds.every(id => typeof id === 'string')) {
       return invoke<unknown>('plugin_capability', { pluginId, capability: nativeCapability, operation, payload });
     }
+    if (operation === 'stageCourseEvaluation' && isRecord(payload.evaluation) && isRecord(payload.evaluation.dimensions) &&
+        Object.values(payload.evaluation.dimensions).every(answer => typeof answer === 'string' && !answer.trim())) {
+      // Don't ask for native confirmation for an untouched course. Rust enforces this too.
+      return diagnostics.run('eval_stage_course', () => { throw new Error('eval-stage:payload-empty'); });
+    }
     const courseIds = [...payload.courseIds] as string[];
     const key = `${pluginId}\u0000${payload.taskId}\u0000${payload.batchId}\u0000${[...courseIds].sort().join('\u0001')}`;
     let token = this.evaluationTokens.get(key);
     if (!token) {
       if (operation !== 'stageCourseEvaluation') throw new Error('本评价批次尚未通过 Windows 原生确认。');
-      const authorization = await invoke<{confirmationToken:string}>('plugin_capability', { pluginId, capability:'evaluation_stage', operation:'authorizeEvaluationBatch', payload:{taskId:payload.taskId,batchId:payload.batchId,courseIds} });
+      const authorization = await diagnostics.run('eval_authorize_stage', () =>
+        invoke<{confirmationToken:string}>('plugin_capability', { pluginId, capability:'evaluation_stage', operation:'authorizeEvaluationBatch', payload:{taskId:payload.taskId,batchId:payload.batchId,courseIds} }),
+      );
       token = authorization.confirmationToken;
       if (typeof token !== 'string' || token.length < 20) throw new Error('原生服务没有返回有效的批次确认凭据。');
       this.evaluationTokens.set(key, token);
     }
-    const result = await invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} });
+    const result = operation === 'stageCourseEvaluation'
+      ? await diagnostics.run('eval_stage_course', () =>
+        invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} }),
+      )
+      : operation === 'submitEvaluationTask'
+      ? await (async () => {
+        try {
+          return await diagnostics.run('eval_submit_task', () =>
+            invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} }),
+          );
+        } catch (error) {
+          // diagnostics.run records the original wire error before this user-facing translation.
+          throw friendlySubmitError(error);
+        }
+      })()
+      : await invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} });
     if (operation === 'submitEvaluationTask' && isRecord(result) && result.status === 'submitted') this.evaluationTokens.delete(key);
     return result;
   }

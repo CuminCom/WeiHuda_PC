@@ -68,6 +68,75 @@ test('native error envelopes: exact diagnostics only, no getters, stacks or nest
   assertNoBait();
 });
 
+test('native evaluation stage diagnostics are scoped, allowlisted, and privacy safe', async () => {
+  const cases = [
+    ...['payload-empty', 'payload-dto', 'payload-detail', 'payload-rules', 'payload-answer', 'payload-fields', 'payload-validation', 'payload-encoding',
+      'rules-mode', 'rules-average', 'rules-dimensions', 'rules-flag', 'rules-weighted', 'rules-choice-score', 'rules-weight', 'rules-points', 'rules-saved-answer']
+      .map(reason => [`eval-stage:${reason}`, ['失败', reason, 'eval-stage']]),
+    ['eval-stage:permission', ['失败', 'permission', 'eval-stage']],
+    ['eval-stage:payload', ['失败', 'payload', 'eval-stage']],
+    ['eval-stage:body-too-large', ['失败', 'body-too-large', 'eval-stage']],
+    ['eval-stage:http-599', ['失败', 'http-599', 'eval-stage']],
+    ['evaluation-write-result-unknown: eval-stage:timeout', ['失败', 'timeout', 'eval-stage-uncertain']],
+    ['evaluation-write-result-unknown: eval-stage:http-503', ['失败', 'http-503', 'eval-stage-uncertain']],
+    ['evaluation-confirm-cancelled: eval-stage:cancelled', ['失败', 'cancelled', 'eval-stage']],
+    [`evaluation-confirm-cancelled: ${bait.join('|')}`, ['失败', 'cancelled', 'eval-stage']],
+  ];
+  for (const [wire, expected] of cases) {
+    await fail('eval_stage_course', wire);
+    assert.deepEqual(last(), expected);
+  }
+  for (const wire of [
+    'eval-stage:http-299', 'eval-stage:http-600', 'eval-stage:http-503\n',
+    'eval-stage:payload-empty-extra', 'eval-stage:payload-empty:extra', 'eval-stage:payload-empty\n',
+    'eval-stage:rules-mode-extra', 'eval-stage:rules-mode:extra', 'eval-stage:rules-mode\n',
+    'eval-stage:PAYLOAD-EMPTY', 'eval-stage:RULES-MODE', `eval-stage:${bait.join('|')}`,
+    'eval-stage:timeout:extra', `evaluation-write-result-unknown: eval-stage:payload-empty: ${bait.join('|')}`,
+    `evaluation-write-result-unknown: eval-stage:timeout: ${bait.join('|')}`,
+  ]) {
+    await fail('eval_authorize_stage', wire);
+    assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  }
+  await fail('login', 'eval-stage:payload-empty');
+  assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  await fail('eval_stage_course', `eval-stage:rules-saved-answer: ${bait.join('|')}`);
+  assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  assertNoBait();
+});
+
+test('native evaluation submit diagnostics are allowlisted, uncertain writes are marked, and payloads stay hidden', async () => {
+  const reasons = ['permission','batch','confirmation','cancelled','auth','gateway','timeout','network','html','body-too-large','response-format','scope','rules','not-staged','readback','staging-record','course-not-pending','answers-incomplete','saved-answers-mismatch','saved-score-mismatch','saved-result-id','saved-answer-shape'];
+  for (const reason of reasons) {
+    await fail('eval_submit_task', `eval-submit:${reason}`);
+    assert.deepEqual(last(), ['失败', reason, 'eval-submit']);
+    await fail('eval_submit_task', `evaluation-write-result-unknown: eval-submit:${reason}`);
+    assert.deepEqual(last(), ['失败', reason, 'eval-submit-uncertain']);
+  }
+  for (const status of [300, 403, 599]) {
+    await fail('eval_submit_task', `eval-submit:http-${status}`);
+    assert.deepEqual(last(), ['失败', `http-${status}`, 'eval-submit']);
+    await fail('eval_submit_task', `evaluation-write-result-unknown: eval-submit:http-${status}`);
+    assert.deepEqual(last(), ['失败', `http-${status}`, 'eval-submit-uncertain']);
+  }
+  await fail('eval_submit_task', `evaluation-confirm-cancelled: ${bait.join('|')}`);
+  assert.deepEqual(last(), ['失败', 'cancelled', 'eval-submit']);
+  for (const wire of [
+    'eval-submit:http-299', 'eval-submit:http-600', 'eval-submit:scope-extra', 'eval-submit:scope:extra',
+    'eval-submit:timeout\n', 'eval-submit:staging-record-extra', 'eval-submit:saved-result-id:extra',
+    `eval-submit:${bait.join('|')}`, `eval-submit:answers-incomplete ${bait.join('|')}`,
+    `evaluation-write-result-unknown: eval-submit:saved-answer-shape: ${bait.join('|')}`,
+    `evaluation-write-result-unknown: eval-submit:timeout: ${bait.join('|')}`,
+  ]) {
+    await fail('eval_submit_task', wire);
+    assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  }
+  await fail('eval_stage_course', 'eval-submit:permission');
+  assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  await fail('login', 'eval-submit:permission');
+  assert.deepEqual(last(), ['失败', 'unknown', '-']);
+  assertNoBait();
+});
+
 test('life codes enforce stage, cause, HTTP boundaries and the end of the wire string', async () => {
   for (const value of ['life:summary-mail:http-400', 'life:summary-mail:http-599', 'life:dorm-power:decode', 'life:net-validate:connect', 'life:net-sso:interactive',
     'life:net-orders:pagination', 'life:net-month:flow-expired', 'life:net-lock:too-large']) {

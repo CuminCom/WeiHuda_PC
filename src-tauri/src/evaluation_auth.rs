@@ -24,12 +24,6 @@ fn is_allowed_session_cookie(header: &HeaderValue) -> bool {
     true
 }
 
-impl HdwjCookieStore {
-    pub(super) fn has_session_cookie(&self) -> bool {
-        Url::parse(BOOTSTRAP).ok().and_then(|url| self.cookies(&url)).is_some()
-    }
-}
-
 impl CookieStore for HdwjCookieStore {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
         if !is_hdwj_https(url) { return; }
@@ -81,6 +75,33 @@ fn bootstrap_request(client: &Client) -> RequestBuilder {
     client.get(BOOTSTRAP)
 }
 
+// Expose only a fixed label and the numeric status, never the raw Location.
+fn bootstrap_status_error(status: StatusCode, location: Option<&str>) -> String {
+    let category = if status.is_redirection() {
+        match location.filter(|value| !value.is_empty() && value.len() <= MAX_LOCATION_BYTES) {
+            None => "缺少可用跳转目标",
+            Some(value) => match Url::parse(BOOTSTRAP).ok().and_then(|base| base.join(value).ok()) {
+                Some(url) if url.scheme() == "https" && url.port().is_none()
+                    && url.username().is_empty() && url.password().is_none() => match url.host_str() {
+                    Some("webvpn2.hnu.edu.cn") => "学校访问网关",
+                    Some("cas.hnu.edu.cn") => "学校统一认证",
+                    Some("hdjw.hnu.edu.cn") => "评教平台站内跳转",
+                    _ => "其他站点跳转",
+                },
+                _ => "不受支持的跳转目标",
+            },
+        }
+    } else if status == StatusCode::FORBIDDEN {
+        "评教首页拒绝访问"
+    } else {
+        "评教首页返回非预期状态"
+    };
+    if category == "学校访问网关" {
+        return format!("学校评教会话初始化未成功（HTTP {}：{category}）；已停止。请在校园网或通过学校提供的接入方式连接后重试。", status.as_u16());
+    }
+    format!("学校评教会话初始化未成功（HTTP {}：{category}）；已停止。", status.as_u16())
+}
+
 fn validate_bootstrap_response(status: StatusCode, final_url: &Url, content_type: Option<&str>) -> Result<(), &'static str> {
     if status != StatusCode::OK {
         return Err("学校评教会话初始化未成功；已停止。");
@@ -96,16 +117,17 @@ fn validate_bootstrap_response(status: StatusCode, final_url: &Url, content_type
     Ok(())
 }
 
-async fn initialize_session(client: &Client, cookies: &HdwjCookieStore) -> Result<(), String> {
+async fn initialize_session(client: &Client) -> Result<(), String> {
     let response = bootstrap_request(client).send().await
         .map_err(|_| "连接学校评教会话初始化接口失败。")?;
-    let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
-    validate_bootstrap_response(response.status(), response.url(), content_type)
-        .map_err(str::to_owned)?;
-    if !cookies.has_session_cookie() {
-        return Err("学校评教会话初始化未建立有效会话；已停止。".into());
+    if response.status() != StatusCode::OK {
+        let location = response.headers().get(LOCATION).and_then(|header| header.to_str().ok());
+        return Err(bootstrap_status_error(response.status(), location));
     }
-    Ok(())
+    let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
+    // A reachable homepage is not an authenticated session. Some routes issue
+    // no cookie here; the fixed CAS ticket exchange below still must succeed.
+    validate_bootstrap_response(response.status(), response.url(), content_type).map_err(str::to_owned)
 }
 
 /// Build only the observed fixed verification request. The CAS ticket is a
@@ -214,10 +236,10 @@ fn read_verification_redirect(location: Option<&str>) -> Result<HeaderValue, &'s
     }
 }
 
-pub(super) async fn acquire(client: &Client, cookies: &HdwjCookieStore, cas: &CasToken) -> Result<HeaderValue, String> {
-    // Establish the HDJW session before requesting and redeeming the CAS ticket.
+pub(super) async fn acquire(client: &Client, cas: &CasToken) -> Result<HeaderValue, String> {
+    // Check the HDJW entry and retain any school-issued cookies before CAS login.
     // Redirects and retries are disabled on this client; unexpected responses stop here.
-    initialize_session(client, cookies).await?;
+    initialize_session(client).await?;
 
     let mut cookie = HeaderValue::from_str(cas.cookie()).map_err(|_| "无法使用当前统一认证会话。")?;
     cookie.set_sensitive(true);
@@ -275,6 +297,16 @@ mod tests {
         assert_eq!(request.url().as_str(), BOOTSTRAP);
         assert!(request.headers().get(COOKIE).is_none());
         assert!(request.url().query().is_none());
+    }
+
+    #[test]
+    fn bootstrap_diagnostic_reports_status_and_never_echoes_location() {
+        let gateway = bootstrap_status_error(StatusCode::FOUND, Some("https://webvpn2.hnu.edu.cn/controller/v1/public/verify?ticket=synthetic-secret"));
+        assert!(gateway.contains("HTTP 302：学校访问网关"));
+        assert!(!gateway.contains("synthetic-secret"));
+        assert!(!gateway.contains("webvpn2.hnu.edu.cn"));
+        assert!(bootstrap_status_error(StatusCode::TEMPORARY_REDIRECT, Some("/pjxt/login?token=fixture")).contains("HTTP 307：评教平台站内跳转"));
+        assert!(bootstrap_status_error(StatusCode::FORBIDDEN, None).contains("HTTP 403：评教首页拒绝访问"));
     }
 
     #[test]

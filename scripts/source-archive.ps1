@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets)
+param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets,[switch]$IncludeEvaluationSubmitPreviewAssets)
 # Only whitelisted source files; no logins, captures, .git, tools or build results.
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -58,7 +58,13 @@ try {
    AddSource "$root/src-tauri/plugin-evaluation-stage-preview/$name"
   }
  }
- foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs','plugins'){
+ if ($IncludeEvaluationSubmitPreviewAssets) {
+  AddSource "$root/src-tauri/tauri.evaluation-submit-preview.conf.json"
+  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
+   AddSource "$root/src-tauri/plugin-evaluation-submit-preview/$name"
+  }
+ }
+ foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs'){
   if(!(Test-Path -LiteralPath "$root/$dir")){continue}
   Get-ChildItem -LiteralPath "$root/$dir" -Recurse -File | Where-Object {$_.Extension -in '.md','.ts','.tsx','.js','.jsx','.mjs','.json','.rs','.css','.ps1','.patch','.toml','.lock','.ico','.svg','.png','.wat' -and !(TestSourceArchiveExcluded ([IO.Path]::GetRelativePath($root,$_.FullName)))} | ForEach-Object {AddSource $_.FullName}
  }

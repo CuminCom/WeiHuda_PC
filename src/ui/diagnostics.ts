@@ -10,7 +10,8 @@ const operations = words(`
   gym_grade gym_grade_compatible gym_appointments gym_appointments_compatible calendar_source fitness_standards
   lab_schedule lab_semesters lab_courses lab_grades lab_virtual_grades
   card_balance card_history electricity electricity_compatible email_portal_unread
-  net_http_status net_http_enable net_http_disable net_portal_usage net_usage net_orders net_month_detail net_day_detail net_overdue net_lock`);
+  net_http_status net_http_enable net_http_disable net_portal_usage net_usage net_orders net_month_detail net_day_detail net_overdue net_lock
+  eval_authorize_stage eval_stage_course eval_submit_task`);
 const codes = words('auth-expired not-logged-in service-expired network upstream-unavailable invalid-args restricted no-record unknown-op consent-required gym-http-required');
 const stages = words(`gym-sso gym-login gym-score gym-appointments hdjw-login hdjw-read summary-login summary-network summary-mail card-record-login card-record-account
   card-record-page card-iportal-login card-iportal-balance portal-login card-balance card-history
@@ -35,8 +36,38 @@ function specificCause(stage: string, cause: string): string | undefined {
 
 type Issue = Readonly<{code: string; stage: string}>;
 const unknown: Issue = {code: 'unknown', stage: '-'};
-function wireIssue(value: unknown): Issue | undefined {
+const evalStageReasons = new Set(['permission','batch','payload','payload-dto','payload-empty','payload-detail','payload-rules','payload-answer','payload-fields','payload-validation','payload-encoding','rules-mode','rules-average','rules-dimensions','rules-flag','rules-weighted','rules-choice-score','rules-weight','rules-points','rules-saved-answer','confirmation','cancelled','auth','gateway','timeout','network','html','body-too-large','response-format']);
+const evalSubmitReasons = new Set(['permission','batch','confirmation','cancelled','auth','gateway','timeout','network','html','body-too-large','response-format','scope','rules','not-staged','readback','staging-record','course-not-pending','answers-incomplete','saved-answers-mismatch','saved-score-mismatch','saved-result-id','saved-answer-shape']);
+function evalReason(value: string, reasons: Set<string>): string | undefined {
+  if (reasons.has(value)) return value;
+  const match = /^http-(\d{3})$/.exec(value);
+  if (!match || match[0] !== value) return;
+  const status = Number(match[1]);
+  return status >= 300 && status <= 599 ? value : undefined;
+}
+function evaluationIssue(value: unknown, stage: 'eval-stage' | 'eval-submit', reasons: Set<string>): Issue | undefined {
   if (typeof value !== 'string' || value.length > 512) return;
+  // Cancellation is fixed even when the native message has an arbitrary suffix.
+  // Do not inspect or copy that suffix into the report.
+  if (value.startsWith('evaluation-confirm-cancelled:')) return {code: 'cancelled', stage};
+  const before = new RegExp(`^${stage}:([^:]+)$`).exec(value);
+  if (before && before[0] === value) {
+    const code = evalReason(before[1], reasons);
+    return code ? {code, stage} : undefined;
+  }
+  const after = new RegExp(`^evaluation-write-result-unknown: ${stage}:([^:]+)$`).exec(value);
+  if (after && after[0] === value) {
+    const code = evalReason(after[1], reasons);
+    return code ? {code, stage: `${stage}-uncertain`} : undefined;
+  }
+  return;
+}
+function wireIssue(value: unknown, evaluationStage?: 'eval-stage' | 'eval-submit'): Issue | undefined {
+  if (typeof value !== 'string' || value.length > 512) return;
+  const evaluation = evaluationStage
+    ? evaluationIssue(value, evaluationStage, evaluationStage === 'eval-submit' ? evalSubmitReasons : evalStageReasons)
+    : undefined;
+  if (evaluation) return evaluation;
   if (value.startsWith('life:')) {
     const parts = value.split(':', 4);
     if (parts.length !== 3) return;
@@ -51,14 +82,14 @@ function wireIssue(value: unknown): Issue | undefined {
   const code = codes.get(token) ?? (value === 'not logged in' ? 'not-logged-in' : undefined);
   return code ? {code, stage: '-'} : undefined;
 }
-function classify(error: unknown): Issue {
-  if (typeof error === 'string') return wireIssue(error) ?? unknown;
+function classify(error: unknown, evaluationStage?: 'eval-stage' | 'eval-submit'): Issue {
+  if (typeof error === 'string') return wireIssue(error, evaluationStage) ?? unknown;
   if (!error || typeof error !== 'object') return unknown;
   // No stringification, getters, inherited properties, stacks or nested data.
   // Even an exception thrown by a proxy must not change the business error.
   try {
     for (const key of ['code', 'message']) {
-      const issue = wireIssue(Object.getOwnPropertyDescriptor(error, key)?.value);
+      const issue = wireIssue(Object.getOwnPropertyDescriptor(error, key)?.value, evaluationStage);
       if (issue) return issue;
     }
   } catch { /* unrecognised error envelope */ }
@@ -131,7 +162,7 @@ class Diagnostics {
     let value: T;
     try { value = await fn(); }
     catch (error) {
-      if (this.epoch === epoch) this.record(epoch, start, safeOp, '失败', classify(error));
+      if (this.epoch === epoch) this.record(epoch, start, safeOp, '失败', classify(error, safeOp === 'eval_authorize_stage' || safeOp === 'eval_stage_course' ? 'eval-stage' : safeOp === 'eval_submit_task' ? 'eval-submit' : undefined));
       throw error;
     }
     this.record(epoch, start, safeOp, '成功', {code: '-', stage: '-'});

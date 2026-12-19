@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
  [Parameter(Mandatory)] [ValidateRange(1, 9999)] [int]$Revision,
- [ValidateRange(1, 30)] [int]$CatalogValidityDays = 7
+ [ValidateRange(1, 30)] [int]$CatalogValidityDays = 7,
+ [string]$PluginSource
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -26,7 +27,7 @@ foreach ($path in @($catalogSource, (Join-Path $readonlyAssets $packageName))) {
 New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 try {
  $packagePath = Join-Path $workDir $packageName
- & (Join-Path $PSScriptRoot 'plugin-package.ps1') -OutputPath $packagePath
+ & (Join-Path $PSScriptRoot 'plugin-package.ps1') -OutputPath $packagePath -PluginSource $PluginSource
  if ($LASTEXITCODE -ne 0) { throw 'Plugin package generation failed.' }
 
  # Read the signed manifest embedded in the newly built package. The signer

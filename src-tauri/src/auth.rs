@@ -7,7 +7,7 @@ use hnu_query::cas::{
 };
 use serde::Serialize;
 use std::{future::Future, pin::Pin, sync::atomic::Ordering, time::{Duration, Instant}};
-use tauri::State;
+use tauri::{Manager, State};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -324,24 +324,37 @@ async fn resume(
     recover(st, &mut session, recovery, start).await
 }
 
+fn close_evaluation(session: &Session, window: &tauri::Window, app: &tauri::AppHandle) -> Result<(), String> {
+    crate::evaluation_page::close(window, app, session.evaluation_profile)
+}
+
 #[tauri::command]
 pub async fn auth_status(st: State<'_, AppState>) -> Result<Auth, String> {
     startup(&st, check_ticket, school_login).await
 }
 
 #[tauri::command]
-pub async fn resume_login(st: State<'_, AppState>) -> Result<Auth, String> {
+pub async fn resume_login(st: State<'_, AppState>, window: tauri::Window) -> Result<Auth, String> {
+    {
+        let mut session = st.session.lock().await;
+        if session.active.is_none() {
+            close_evaluation(&session, &window, &window.app_handle())?;
+            session.evaluation_profile = None;
+        }
+    }
     Ok(resume(&st, school_login).await)
 }
 
 #[tauri::command]
-pub async fn login(account: String, password: String, remember: bool, st: State<'_, AppState>) -> Result<Auth, String> {
+pub async fn login(account: String, password: String, remember: bool, st: State<'_, AppState>, window: tauri::Window) -> Result<Auth, String> {
     let password = Zeroizing::new(password);
     let account = account.trim().to_owned();
     if !valid_account(&account) || !valid_password(&password) {
         return Err("请输入有效的学校账号与密码。".into());
     }
     let mut session = st.session.lock().await;
+    close_evaluation(&session, &window, &window.app_handle())?;
+    session.evaluation_profile = None;
     session.startup_checked = true;
     session.clear(&st.generation).await;
     session.last_auto_attempt = None;
@@ -377,12 +390,19 @@ async fn submit_code(st: &AppState, code: Zeroizing<String>) -> Result<Auth, Str
 }
 
 #[tauri::command]
-pub async fn verify(code: String, st: State<'_, AppState>) -> Result<Auth, String> {
+pub async fn verify(code: String, st: State<'_, AppState>, window: tauri::Window) -> Result<Auth, String> {
+    {
+        let mut session = st.session.lock().await;
+        close_evaluation(&session, &window, &window.app_handle())?;
+        session.evaluation_profile = None;
+    }
     submit_code(&st, Zeroizing::new(code)).await
 }
 
-async fn clear_login(st: &AppState, forget_password: bool) -> Result<Auth, String> {
+async fn clear_login(st: &AppState, forget_password: bool, close_evaluation: impl FnOnce(Option<[u8; 16]>) -> Result<(), String>) -> Result<Auth, String> {
     let mut session = st.session.lock().await;
+    close_evaluation(session.evaluation_profile)?;
+    session.evaluation_profile = None;
     session.startup_checked = true;
     session.clear(&st.generation).await;
     let cleared_session = if forget_password { st.vault.clear() } else { st.vault.clear_session() };
@@ -395,13 +415,13 @@ async fn clear_login(st: &AppState, forget_password: bool) -> Result<Auth, Strin
 }
 
 #[tauri::command]
-pub async fn clear_session(st: State<'_, AppState>) -> Result<Auth, String> {
-    clear_login(&st, false).await
+pub async fn clear_session(st: State<'_, AppState>, window: tauri::Window) -> Result<Auth, String> {
+    clear_login(&st, false, |profile| crate::evaluation_page::close(&window, &window.app_handle(), profile)).await
 }
 
 #[tauri::command]
-pub async fn logout(st: State<'_, AppState>) -> Result<(), String> {
-    clear_login(&st, true).await.map(|_| ())
+pub async fn logout(st: State<'_, AppState>, window: tauri::Window) -> Result<(), String> {
+    clear_login(&st, true, |profile| crate::evaluation_page::close(&window, &window.app_handle(), profile)).await.map(|_| ())
 }
 
 async fn save_password_with_policy(st: &AppState, password: Zeroizing<String>, retention: AutoReloginRetention, privacy_policy_version: String) -> Result<Auth, String> {

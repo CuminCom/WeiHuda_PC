@@ -24,16 +24,21 @@ const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = MAX_MODULE_BYTES as usize + MAX_MANIFEST_BYTES as usize + 16;
 const MAX_REDIRECTS: usize = 5;
 const CATALOG_URL: &str = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/latest/download/plugin-catalog.json";
-
+// The asset selection is intentionally ordered. If callers pass multiple build
+// features, read-only wins, then stage-only, then submit-preview.
 #[cfg(feature = "plugin-offline-preview")]
 const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-offline-preview/plugin-catalog.json");
-#[cfg(feature = "plugin-evaluation-stage-preview")]
+#[cfg(all(not(feature = "plugin-offline-preview"), feature = "plugin-evaluation-stage-preview"))]
 const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/plugin-catalog.json");
+#[cfg(all(not(feature = "plugin-offline-preview"), not(feature = "plugin-evaluation-stage-preview"), feature = "plugin-evaluation-submit-preview"))]
+const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-evaluation-submit-preview/plugin-catalog.json");
 #[cfg(feature = "plugin-offline-preview")]
 const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-offline-preview/hnu-course-evaluation-1.0.0.whpkg");
-#[cfg(feature = "plugin-evaluation-stage-preview")]
+#[cfg(all(not(feature = "plugin-offline-preview"), feature = "plugin-evaluation-stage-preview"))]
 const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/hnu-course-evaluation-1.0.0.whpkg");
-#[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
+#[cfg(all(not(feature = "plugin-offline-preview"), not(feature = "plugin-evaluation-stage-preview"), feature = "plugin-evaluation-submit-preview"))]
+const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-submit-preview/hnu-course-evaluation-1.0.0.whpkg");
+#[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
 const OFFLINE_PREVIEW_PLUGIN_ID: &str = "hnu-course-evaluation";
 const PACKAGE_MAGIC: &[u8; 8] = b"WHPKG1\0\0";
 const ABI_V1: u32 = 1;
@@ -105,6 +110,8 @@ struct CatalogSignaturePayload<'a> {
 pub struct PluginState {
     pub id: String,
     pub enabled: bool,
+    #[serde(default)]
+    initial_grants_applied: bool,
     pub granted_permissions: BTreeSet<Capability>,
 }
 
@@ -237,15 +244,15 @@ impl PluginStore {
     ///
     /// The asset is compiled into the preview binary; this method accepts no
     /// filesystem path and never performs network I/O.
-    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
     pub fn offline_preview_catalog(&self, now_unix: i64) -> Result<SignedCatalog, StoreError> {
         self.verify_catalog(OFFLINE_PREVIEW_CATALOG, now_unix)
     }
 
     /// Install the fixed preview package through the same catalog and package
     /// verification path used by the normal catalog flow.
-    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
-    pub fn install_offline_preview(&self, now_unix: i64, id: &str) -> Result<(), StoreError> {
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
+    pub fn install_offline_preview(&self, now_unix: i64, id: &str, preserve_state: bool) -> Result<(), StoreError> {
         validate_id(id)?;
         if id != OFFLINE_PREVIEW_PLUGIN_ID {
             return Err(StoreError::UnknownPlugin);
@@ -263,11 +270,11 @@ impl PluginStore {
             return Err(StoreError::InvalidPackage("catalog manifest mismatch"));
         }
         let package = self.verify_bytes(&manifest_json, module)?;
-        self.install(&package)
+        self.install_with_state(&package, preserve_state)
     }
 
     /// Download a signed catalog entry and install its verified package atomically.
-    pub async fn download_and_install(&self, catalog: &SignedCatalog, id: &str) -> Result<(), StoreError> {
+    pub async fn download_and_install(&self, catalog: &SignedCatalog, id: &str, preserve_state: bool) -> Result<(), StoreError> {
         validate_id(id)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| StoreError::InvalidPackage("system clock"))?.as_secs() as i64;
@@ -280,7 +287,7 @@ impl PluginStore {
         let signed: SignedManifest = serde_json::from_slice(&manifest_json).map_err(|_| StoreError::InvalidPackage("manifest JSON"))?;
         if signed.manifest != entry.manifest { return Err(StoreError::InvalidPackage("catalog manifest mismatch")); }
         let package = self.verify_bytes(&manifest_json, module)?;
-        self.install(&package)
+        self.install_with_state(&package, preserve_state)
     }
 
     /// Validate a directory package containing plugin.json and plugin.wasm.
@@ -334,7 +341,12 @@ impl PluginStore {
 
     /// Installs a verified package into a complete staging directory, then
     /// swaps it into place while preserving the old installation on failure.
+    #[cfg(test)]
     pub fn install(&self, package: &VerifiedPackage) -> Result<(), StoreError> {
+        self.install_with_state(package, false)
+    }
+
+    fn install_with_state(&self, package: &VerifiedPackage, preserve_state: bool) -> Result<(), StoreError> {
         validate_manifest(&package.manifest)?;
         if package.module.len() < 8 || package.module.len() as u64 > MAX_MODULE_BYTES
             || !package.module.starts_with(b"\0asm\x01\0\0\0")
@@ -354,9 +366,20 @@ impl PluginStore {
             write_new(&staging.join(MANIFEST_FILE), &serde_json::to_vec(&package.signed_manifest)
                 .map_err(|_| StoreError::InvalidPackage("manifest serialization"))?)?;
             write_new(&staging.join(MODULE_FILE), &package.module)?;
-            let mut granted_permissions = BTreeSet::new();
-            if package.manifest.permissions.contains(&Capability::Ui) { granted_permissions.insert(Capability::Ui); }
-            let state = PluginState { id: package.manifest.id.clone(), enabled: false, granted_permissions };
+            let state = if preserve_state {
+                if !target.exists() { return Err(StoreError::UnknownPlugin); }
+                let (old_manifest, mut state, _) = self.read_verified_module(&package.manifest.id)?;
+                state.granted_permissions.retain(|capability| {
+                    old_manifest.permissions.contains(capability) && package.manifest.permissions.contains(capability)
+                });
+                // Reinstall is not a first enable: new capabilities require explicit grants.
+                state.initial_grants_applied = true;
+                state
+            } else {
+                let granted_permissions = package.manifest.permissions.iter()
+                    .filter(|capability| **capability == Capability::Ui).cloned().collect();
+                PluginState { id: package.manifest.id.clone(), enabled: false, initial_grants_applied: false, granted_permissions }
+            };
             write_new(&staging.join(STATE_FILE), &serde_json::to_vec(&state)
                 .map_err(|_| StoreError::InvalidPackage("state serialization"))?)?;
             let had_target = target.exists();
@@ -397,27 +420,37 @@ impl PluginStore {
         Ok(result)
     }
 
-    /// Set enabled status and the exact user-approved subset of signed grants.
-    pub fn set_state(&self, id: &str, enabled: bool, granted_permissions: BTreeSet<Capability>) -> Result<PluginState, StoreError> {
-        validate_id(id)?;
-        let dir = self.root.join("plugins").join(id);
-        let signed: SignedManifest = read_json_limited(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
-        validate_manifest(&signed.manifest)?;
-        if signed.manifest.id != id { return Err(StoreError::InvalidPackage("identity mismatch")); }
-        self.verify_installed_signature(&signed)?;
-        if !granted_permissions.is_subset(&signed.manifest.permissions) { return Err(StoreError::UnauthorizedCapability); }
-        let state = PluginState { id: id.into(), enabled, granted_permissions };
-        atomic_write(&dir.join(STATE_FILE), &serde_json::to_vec(&state)
-            .map_err(|_| StoreError::InvalidPackage("state serialization"))?)?;
-        Ok(state)
+    /// On first activation, grant only signed capabilities supported by this host.
+    pub fn set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        supports: impl Fn(&Capability) -> bool,
+    ) -> Result<(Manifest, PluginState), StoreError> {
+        let (manifest, mut state, _) = self.read_verified_module(id)?;
+        if enabled && !state.enabled && !state.initial_grants_applied {
+            state.granted_permissions = manifest.permissions.iter()
+                .filter(|capability| supports(capability)).cloned().collect();
+        }
+        // Preserve choices for plugins that were already enabled before this field existed.
+        state.initial_grants_applied |= enabled || state.enabled;
+        state.enabled = enabled;
+        self.write_state(&state)?;
+        Ok((manifest, state))
+    }
+
+    fn write_state(&self, state: &PluginState) -> Result<(), StoreError> {
+        let path = self.root.join("plugins").join(&state.id).join(STATE_FILE);
+        atomic_write(&path, &serde_json::to_vec(state)
+            .map_err(|_| StoreError::InvalidPackage("state serialization"))?)
     }
 
     pub fn set_permission(&self, id: &str, capability: Capability, granted: bool) -> Result<PluginState, StoreError> {
-        let (manifest, state, _) = self.read_verified_module(id)?;
+        let (manifest, mut state, _) = self.read_verified_module(id)?;
         if !manifest.permissions.contains(&capability) { return Err(StoreError::UnauthorizedCapability); }
-        let mut permissions = state.granted_permissions;
-        if granted { permissions.insert(capability); } else { permissions.remove(&capability); }
-        self.set_state(id, state.enabled, permissions)
+        if granted { state.granted_permissions.insert(capability); } else { state.granted_permissions.remove(&capability); }
+        self.write_state(&state)?;
+        Ok(state)
     }
 
     /// Must be called immediately before every future host capability dispatch.
@@ -636,7 +669,7 @@ mod tests {
 
     // Public verification key already pinned by the host application. This is
     // public material; no signing key is included or accessed by the test.
-    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
     const PLUGIN_TRUSTED_KEY_FOR_TESTS: [u8; 32] = [
         0xbe, 0x38, 0x9f, 0x53, 0x80, 0x23, 0x42, 0x8d,
         0xf9, 0x78, 0xb8, 0x82, 0x6e, 0xe8, 0x8f, 0x0b,
@@ -677,10 +710,66 @@ mod tests {
         let json = signed_fixture(&key, &module, &[Capability::Ui, Capability::EvaluationRead, Capability::EvaluationStage]);
         let package = store.verify_bytes(&json, module.clone()).unwrap();
         store.install(&package).unwrap();
-        let excessive: BTreeSet<_> = [Capability::EvaluationSubmit].into_iter().collect();
-        assert!(matches!(store.set_state("sample-plugin", true, excessive), Err(StoreError::UnauthorizedCapability)));
+        assert!(matches!(store.set_permission("sample-plugin", Capability::EvaluationSubmit, true), Err(StoreError::UnauthorizedCapability)));
         let (manifest, state, loaded) = store.read_verified_module("sample-plugin").unwrap();
         assert_eq!(manifest.id, "sample-plugin"); assert!(!state.enabled); assert!(state.granted_permissions.contains(&Capability::Ui)); assert_eq!(loaded, module);
+    }
+
+    #[test]
+    fn reinstall_replaces_module_but_preserves_enablement_and_existing_grants() {
+        use Capability::{EvaluationRead, EvaluationStage, Ui};
+        let key = fixture_key(&[4; 32]);
+        let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let package = |wasm: &[u8], permissions: &[Capability]| {
+            store.verify_bytes(&signed_fixture(&key, wasm, permissions), wasm.to_vec()).unwrap()
+        };
+        let old = package(b"\0asm\x01\0\0\0old", &[Ui, EvaluationRead]);
+        let new = package(b"\0asm\x01\0\0\0new", &[Ui, EvaluationRead, EvaluationStage]);
+        let id = "sample-plugin";
+        assert!(matches!(store.install_with_state(&new, true), Err(StoreError::UnknownPlugin)));
+        for enabled in [false, true] {
+            store.install(&old).unwrap();
+            store.set_enabled(id, true, |_| true).unwrap();
+            store.set_permission(id, EvaluationRead, false).unwrap();
+            store.set_enabled(id, enabled, |_| true).unwrap();
+            let mut invalid = new.clone();
+            invalid.module.push(0);
+            assert!(store.install_with_state(&invalid, true).is_err());
+            assert_eq!(store.read_verified_module(id).unwrap().2, old.module);
+            store.install_with_state(&new, true).unwrap();
+            let (_, state, bytes) = store.read_verified_module(id).unwrap();
+            assert_eq!(bytes, new.module);
+            assert_eq!(state.enabled, enabled);
+            assert_eq!(state.granted_permissions, [Ui].into_iter().collect());
+            assert_eq!(store.set_enabled(id, true, |_| true).unwrap().1.granted_permissions, [Ui].into_iter().collect());
+        }
+    }
+
+    #[test]
+    fn first_enable_grants_supported_permissions_and_preserves_revocations() {
+        let key = fixture_key(&[4; 32]);
+        let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let module = b"\0asm\x01\0\0\0sample-module".to_vec();
+        let permissions = [Capability::Ui, Capability::EvaluationRead, Capability::EvaluationStage];
+        let json = signed_fixture(&key, &module, &permissions);
+        store.install(&store.verify_bytes(&json, module).unwrap()).unwrap();
+
+        let (_, state) = store.set_enabled("sample-plugin", true, |capability| *capability != Capability::EvaluationStage).unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.granted_permissions, [Capability::Ui, Capability::EvaluationRead].into_iter().collect());
+        assert!(store.authorize("sample-plugin", Capability::EvaluationRead).is_ok());
+        assert!(store.authorize("sample-plugin", Capability::EvaluationStage).is_err());
+
+        store.set_permission("sample-plugin", Capability::EvaluationRead, false).unwrap();
+        store.set_enabled("sample-plugin", false, |_| true).unwrap();
+        let (_, state) = store.set_enabled("sample-plugin", true, |_| true).unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.granted_permissions, [Capability::Ui].into_iter().collect());
+        assert!(store.authorize("sample-plugin", Capability::EvaluationRead).is_err());
+        store.set_permission("sample-plugin", Capability::EvaluationRead, true).unwrap();
+        assert!(store.authorize("sample-plugin", Capability::EvaluationRead).is_ok());
     }
 
     #[test]
@@ -746,7 +835,7 @@ mod tests {
         assert!(!is_redirect_url(&url::Url::parse("http://release-assets.githubusercontent.com/asset").unwrap()));
     }
 
-    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
     #[test]
     fn embedded_offline_preview_uses_signed_catalog_and_package() {
         let catalog: SignedCatalog = serde_json::from_slice(OFFLINE_PREVIEW_CATALOG).unwrap();
@@ -756,14 +845,14 @@ mod tests {
 
         let verified_catalog = store.offline_preview_catalog(now).unwrap();
         assert_eq!(verified_catalog.entries.len(), 1);
-        assert!(matches!(store.install_offline_preview(now, "other-plugin"), Err(StoreError::UnknownPlugin)));
-        store.install_offline_preview(now, OFFLINE_PREVIEW_PLUGIN_ID).unwrap();
+        assert!(matches!(store.install_offline_preview(now, "other-plugin", false), Err(StoreError::UnknownPlugin)));
+        store.install_offline_preview(now, OFFLINE_PREVIEW_PLUGIN_ID, false).unwrap();
         let (manifest, _, module) = store.read_verified_module(OFFLINE_PREVIEW_PLUGIN_ID).unwrap();
         assert_eq!(manifest.id, OFFLINE_PREVIEW_PLUGIN_ID);
         assert_eq!(hex_lower(digest(&SHA256, &module).as_ref()), manifest.module_sha256);
     }
 
-    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview"))]
+    #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
     #[test]
     fn embedded_offline_preview_rejects_expired_catalog() {
         let catalog: SignedCatalog = serde_json::from_slice(OFFLINE_PREVIEW_CATALOG).unwrap();

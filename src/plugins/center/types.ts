@@ -16,9 +16,12 @@ export type PluginViewNode =
   | {type:'heading'; level:2|3; text:string}
   | {type:'button'; id:string; label:string; action:string; disabled?:boolean}
   | {type:'field'; id:string; label:string; value:string; placeholder?:string; multiline?:boolean; disabled?:boolean}
-  | {type:'select'; id:string; label:string; value:string; options:Array<{label:string;value:string}>; disabled?:boolean}
+  | {type:'select'; appearance?:'tiles'; id:string; label:string; value:string; options:Array<{label:string;value:string}>; disabled?:boolean}
   | {type:'checkbox'; id:string; label:string; checked:boolean; disabled?:boolean}
   | {type:'list'; items:PluginViewNode[]}
+  | {type:'actions'; items:PluginViewNode[]}
+  | {type:'dialog'; title:string; closeId:string; items:PluginViewNode[]}
+  | {type:'table'; headers:string[]; selectAll?:{id:string;checked:boolean;indeterminate:boolean;disabled?:boolean}; rows:Array<{id:string;cells:string[];selection?:{id:string;checked:boolean;disabled?:boolean};action?:{id:string;label:string;disabled?:boolean}}> }
   | {type:'notice'; tone:'info'|'success'|'warning'|'error'; text:string};
 export interface PluginViewDescription {protocol:typeof PLUGIN_PROTOCOL_VERSION; title:string; nodes:PluginViewNode[]}
 export type PluginEvaluationPreviewMode = 'read-only' | 'stage-only' | 'normal';
@@ -38,6 +41,7 @@ export interface PluginCenterAdapter {
   listCatalog(): Promise<PluginCatalogEntry[]>;
   getInstalled(): Promise<InstalledPlugin[]>;
   install(pluginId:string,confirmed:true): Promise<InstalledPlugin>;
+  reinstall?(pluginId:string,confirmed:true): Promise<InstalledPlugin>;
   uninstall(pluginId:string,confirmed:true): Promise<void>;
   toggle(pluginId:string,enabled:boolean,confirmed:true): Promise<InstalledPlugin>;
   getRuntimeContext(pluginId:string): Promise<PluginRuntimeContext>;

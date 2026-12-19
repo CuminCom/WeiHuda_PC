@@ -83,6 +83,7 @@ class Desktop {
       }
       case 'save_diagnostics':this.savedReport=String(data.text);return true;
       case 'plugin_preview_read_only': return false;
+      case 'plugin_evaluation_preview_mode': return 'normal';
       case 'plugin_catalog': return [];
       case 'plugin_list_installed': return this.pluginInstalled ? [{id:'hnu-course-evaluation',name:'离线教学评价插件',version:'1.0.0',enabled:true,grantedPermissions:['ui',...(this.pluginReadGranted?['evaluation_read']:[])]}] : [];
       case 'plugin_runtime_context':

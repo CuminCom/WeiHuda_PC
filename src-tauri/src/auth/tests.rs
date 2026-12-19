@@ -159,7 +159,7 @@ async fn cancelling_sms_keeps_opt_in_but_explicit_logout_clears_both_stores() {
     let app = fixture.enabled(false).await;
     mark_expired(&app).await;
     assert_eq!(resume(&app, async |_, _| Ok(LoginStart::NeedsCode(verify_fixture(), "验证码已发送。"))).await.state, "sms");
-    assert!(clear_login(&app, false).await.unwrap().auto_relogin);
+    assert!(clear_login(&app, false, |_| Ok(())).await.unwrap().auto_relogin);
     assert!(submit_code(&app, Zeroizing::new(CODE.into())).await.is_err());
     assert_eq!(resume(&app, unexpected_login).await.state, "guest");
     assert_eq!(app.credentials.account().unwrap().as_deref(), Some(ACCOUNT));
@@ -167,7 +167,7 @@ async fn cancelling_sms_keeps_opt_in_but_explicit_logout_clears_both_stores() {
     let restarted = fixture.app();
     assert_eq!(startup(&restarted, unexpected_check, async |_, _| Ok(LoginStart::SignedIn(ticket("fixture=new")))).await.unwrap().state, "authenticated");
     assert!(restarted.vault.read().unwrap().is_some());
-    assert!(!clear_login(&restarted, true).await.unwrap().auto_relogin);
+    assert!(!clear_login(&restarted, true, |_| Ok(())).await.unwrap().auto_relogin);
     assert!(restarted.credentials.load().unwrap().is_none());
     assert!(restarted.vault.read().unwrap().is_none());
     let after_logout = fixture.app();

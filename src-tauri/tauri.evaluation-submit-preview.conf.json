@@ -1,0 +1,16 @@
+{
+  "identifier": "org.weihuda.desktop.evaluation-submit-preview",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "微湖大 · 期终教学评价提交预览",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 800,
+        "minHeight": 560,
+        "resizable": true
+      }
+    ]
+  }
+}
