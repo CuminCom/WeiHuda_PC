@@ -13,13 +13,14 @@ $workDir = Join-Path $root "release/evaluation-stage-work-r$Revision"
 $readonlyAssets = Join-Path $root 'src-tauri/plugin-offline-preview'
 $catalogSource = Join-Path $readonlyAssets 'plugin-catalog.json'
 $packageName = 'hnu-course-evaluation-1.0.1.whpkg'
+$baselinePackageName = 'hnu-course-evaluation-1.0.0.whpkg'
 $catalogName = 'plugin-catalog.json'
 
 # Refuse collisions before invoking Cargo or the signer. Never overwrite prior output/assets.
 if (Test-Path -LiteralPath $output) { throw "Preview output already exists: $output" }
 if (Test-Path -LiteralPath $assetDir) { throw "Stage asset directory already exists: $assetDir" }
 if ((Test-Path -LiteralPath $workDir) -and (Get-ChildItem -LiteralPath $workDir -Force | Select-Object -First 1)) { throw "Stage work directory is not empty: $workDir" }
-foreach ($path in @($catalogSource, (Join-Path $readonlyAssets $packageName))) {
+foreach ($path in @($catalogSource, (Join-Path $readonlyAssets $baselinePackageName))) {
  if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing signed baseline asset: $path" }
 }
 
