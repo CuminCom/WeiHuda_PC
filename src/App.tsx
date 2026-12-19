@@ -4,7 +4,8 @@ import {Services} from './services/Services';
 import {Icon} from './ui/Icon';
 import {Landscape} from './ui/Landscape';
 import {DiagnosticsPanel} from './ui/DiagnosticsPanel';
-import {UpdateNotice, UpdatesPanel, useUpdates} from './ui/Updates';
+import {UpdatesPanel, useUpdates} from './ui/Updates';
+import {UpdateNotifications} from './ui/UpdateNotifications';
 import {diagnostics} from './ui/diagnostics';
 import {clearQueryMemory} from './queryMemory';
 import {saveReport} from './bridge';
@@ -17,6 +18,8 @@ import {NativePluginCenterAdapter} from './plugins/nativeAdapter';
 import {PluginCenter} from './plugins/center';
 import {PluginRuntimeView} from './plugins/runtime';
 import type {InstalledPlugin} from './plugins/center/types';
+import {isNewerVersion} from './plugins/center/version';
+type UpdateToast = {id:string;title:string;description:string};
 
 type CorePage = 'today' | 'week' | 'academic' | 'life' | 'settings';
 type Page = CorePage | 'plugins' | 'plugin';
@@ -174,32 +177,56 @@ export default function App() {
   const updates = useUpdates();
   const pluginAdapter = useMemo(() => new NativePluginCenterAdapter(), []);
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPlugin[]>([]);
+  const [updateToasts, setUpdateToasts] = useState<UpdateToast[]>([]);
+  const dismissUpdateToasts = useCallback((ids:string[]) => setUpdateToasts(previous => previous.filter(item => !ids.includes(item.id))), []);
   const [page, setPage] = useState<Page>('today');
   const [selectedPluginId, setSelectedPluginId] = useState('');
   const main = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const firstRender = useRef(true);
-  const openUpdatePanel = useRef(false);
   const signed = s.auth.state === 'authenticated';
   useEffect(() => {
     let current = true;
-    void pluginAdapter.getInstalled().then(items => {if (current) setInstalledPlugins(items);}).catch(() => {if (current) setInstalledPlugins([]);});
+    const installedPromise = pluginAdapter.getInstalled();
+    const catalogPromise = pluginAdapter.listCatalog();
+    void installedPromise.then(items => {if (current) setInstalledPlugins(items);}).catch(() => {if (current) setInstalledPlugins([]);});
+    void Promise.allSettled([updates.check(), Promise.all([installedPromise, catalogPromise])]).then(([appResult, pluginsResult]) => {
+      if (!current) return;
+      const found: UpdateToast[] = [];
+      if (appResult.status === 'fulfilled' && appResult.value) {
+        const update = appResult.value;
+        found.push({
+          id: `app:${update.version}`,
+          title: '微湖大程序更新',
+          description: update.canInstall ? `发现新版本 v${update.version}，可在设置中下载并安装。` : `发现新版本 v${update.version}，请在设置中查看下载方式。`,
+        });
+      }
+      if (pluginsResult.status === 'fulfilled') {
+        const [installed, catalog] = pluginsResult.value;
+        const installedById = new Map(installed.map(item => [item.id, item]));
+        for (const entry of catalog) {
+          const item = installedById.get(entry.id);
+          if (item && isNewerVersion(entry.version, item.version)) {
+            found.push({
+              id: `plugin:${entry.id}:${entry.version}`,
+              title: `插件更新：${entry.name}`,
+              description: `已安装 v${item.version}，可更新到 v${entry.version}`,
+            });
+          }
+        }
+      }
+      if (found.length) setUpdateToasts(previous => {
+        const existing = new Set(previous.map(item => item.id));
+        return [...previous, ...found.filter(item => !existing.has(item.id))];
+      });
+    });
     return () => {current = false;};
-  }, [pluginAdapter]);
+  }, [pluginAdapter, updates.check]);
   const pageInfo = page === 'plugin' ? {...pages.plugin, title: installedPlugins.find(item => item.id === selectedPluginId)?.name ?? pages.plugin.title, lead: installedPlugins.find(item => item.id === selectedPluginId)?.enabled ? '由微湖大宿主渲染界面；插件仅能使用已授权的业务能力。' : pages.plugin.lead} : pages[page];
   function selectPlugin(id:string) {setSelectedPluginId(id);setPage('plugin');}
   const onInstalledChange = useCallback((items:InstalledPlugin[]) => {setInstalledPlugins(items);if(page === 'plugin' && selectedPluginId && !items.some(item => item.id === selectedPluginId)){setSelectedPluginId('');setPage('plugins');}},[page,selectedPluginId]);
   useEffect(() => {
     if (firstRender.current) {firstRender.current = false; return;}
-    if (page === 'settings' && openUpdatePanel.current) {
-      openUpdatePanel.current = false;
-      const updateHeading = document.getElementById('wh-update-title');
-      if (updateHeading) {
-        updateHeading.scrollIntoView({block: 'center'});
-        updateHeading.focus({preventScroll: true});
-        return;
-      }
-    }
     main.current?.scrollTo(0, 0);
     heading.current?.focus({preventScroll: true});
   }, [page, signed]);
@@ -207,10 +234,10 @@ export default function App() {
     <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i>/</i><b>{pageInfo.title}</b></div><ClockDate/></header>
       <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pageInfo.en}<span>/</span>{pageInfo.no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pageInfo.title}</h1><p>{pageInfo.lead}</p></div>
         {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
-        {page !== 'settings' && <UpdateNotice updates={updates} onOpen={() => {openUpdatePanel.current = true; setPage('settings');}}/>}
         {page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={installedPlugins.find(item => item.id === selectedPluginId)} pluginId={selectedPluginId} adapter={pluginAdapter} s={s} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
       </div>
     </main>
+    <UpdateNotifications items={updateToasts} onDismiss={dismissUpdateToasts}/>
     {s.loginOpen && <AuthDialog challenge={s.auth.state === 'sms'} message={s.auth.message} busy={s.busy} error={s.authError} onClose={s.close} onLogin={s.login} onVerify={s.verify}/>}
   </div>;
 }
