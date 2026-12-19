@@ -1,0 +1,69 @@
+.update-notifications {
+  position: fixed;
+  z-index: 10000;
+  top: max(16px, env(safe-area-inset-top));
+  right: max(16px, env(safe-area-inset-right));
+  display: grid;
+  gap: 10px;
+  width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.update-toast {
+  position: relative;
+  overflow: hidden;
+  min-height: 82px;
+  padding: 17px 48px 20px 18px;
+  color: #203d32;
+  background: #f8f9f5;
+  border: 1px solid #dce1d7;
+  border-left: 4px solid #245c45;
+  border-radius: 11px;
+  box-shadow: 0 8px 26px #183c3126;
+  pointer-events: auto;
+  animation: update-toast-enter 240ms cubic-bezier(.2,.75,.25,1) both;
+}
+
+.update-toast__copy { position: relative; z-index: 1; }
+.update-toast__copy strong { display: block; color: #245c45; font-size: 14px; line-height: 1.4; }
+.update-toast__copy p { margin: 4px 0 0; color: #59695f; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+
+.update-toast__close {
+  position: absolute;
+  z-index: 2;
+  top: 9px;
+  right: 9px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  padding: 0;
+  color: #59695f;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 23px;
+  line-height: 1;
+}
+
+.update-toast__close:hover { color: #203d32; background: #e9eee2; }
+.update-toast__close:focus-visible { outline: 2px solid #aa752e; outline-offset: 2px; }
+.update-toast__progress { position: absolute; z-index: 2; right: 0; bottom: 0; left: 0; height: 3px; background: #245c45; transform: scaleX(0); transform-origin: left center; animation: update-toast-progress 5s linear forwards; }
+
+.update-toast--stack { min-height: 62px; padding-top: 19px; overflow: visible; isolation: isolate; }
+.update-toast--stack::before,
+.update-toast--stack::after { content: ''; position: absolute; z-index: 0; right: 8px; left: 8px; height: 8px; border: 1px solid #dce1d7; border-radius: 0 0 10px 10px; pointer-events: none; }
+.update-toast--stack::before { top: calc(100% - 2px); background: #edf0e8; }
+.update-toast--stack::after { top: calc(100% + 2px); right: 16px; left: 16px; background: #e5e9df; }
+
+@keyframes update-toast-progress { to { transform: scaleX(1); } }
+@keyframes update-toast-enter { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes update-toast-exit { to { opacity: 0; transform: translateX(110%); } }
+.update-toast.is-exiting { animation: update-toast-exit 200ms ease-in both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .update-toast, .update-toast.is-exiting { animation: none; }
+  .update-toast__progress { animation-duration: 5s; }
+}

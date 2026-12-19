@@ -1,5 +1,5 @@
 import {Channel, isTauri} from '@tauri-apps/api/core';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useRef, useState} from 'react';
 import {checkForUpdate, installUpdate, type UpdateInfo, type UpdateProgress} from '../bridge';
 import manifest from '../../package.json' with {type: 'json'};
 import {Icon} from './Icon';
@@ -14,22 +14,29 @@ type UpdateState =
 
 export function useUpdates() {
   const [state, setState] = useState<UpdateState>({phase: 'idle'});
-  const [dismissedVersion, setDismissedVersion] = useState('');
   const busy = useRef(false);
-  const check = useCallback(async () => {
-    if (!isTauri() || busy.current) return;
+  const checkTask = useRef<Promise<UpdateInfo | null> | undefined>(undefined);
+  const check = useCallback((): Promise<UpdateInfo | null> => {
+    if (!isTauri()) return Promise.resolve(null);
+    if (checkTask.current) return checkTask.current;
+    if (busy.current) return Promise.resolve(null);
     busy.current = true;
     setState({phase: 'checking'});
-    try {
-      const update = await checkForUpdate();
-      setState(update ? {phase: 'available', update} : {phase: 'current'});
-    } catch (error) {
-      setState({phase: 'checkError', error: error instanceof Error ? error.message : '暂时无法检查更新。'});
-    } finally {
-      busy.current = false;
-    }
+    const task = (async () => {
+      try {
+        const update = await checkForUpdate();
+        setState(update ? {phase: 'available', update} : {phase: 'current'});
+        return update;
+      } catch (error) {
+        setState({phase: 'checkError', error: error instanceof Error ? error.message : '暂时无法检查更新。'});
+        return null;
+      } finally {
+        busy.current = false;
+      }
+    })();
+    checkTask.current = task.finally(() => {checkTask.current = undefined;});
+    return checkTask.current;
   }, []);
-  useEffect(() => {void check();}, [check]);
 
   async function install() {
     if (busy.current || (state.phase !== 'available' && state.phase !== 'installError') || !state.update.canInstall) return;
@@ -49,17 +56,7 @@ export function useUpdates() {
     }
   }
 
-  return {state, check, install, dismissedVersion, dismiss: setDismissedVersion};
-}
-
-export function UpdateNotice({updates, onOpen}: {updates: ReturnType<typeof useUpdates>; onOpen: () => void}) {
-  const {state, dismissedVersion, dismiss} = updates;
-  if (state.phase !== 'available' || dismissedVersion === state.update.version) return null;
-  return <div className="wh-notice">
-    <Icon name="info" size={17}/><span role="status">微湖大 v{state.update.version} 已发布。</span>
-    <button type="button" className="wh-text-btn" onClick={onOpen}>查看更新</button>
-    <button type="button" className="wh-icon-btn" aria-label="关闭更新提示" onClick={() => dismiss(state.update.version)}><Icon name="close" size={15}/></button>
-  </div>;
+  return {state, check, install};
 }
 
 function updateMessage(state: UpdateState) {

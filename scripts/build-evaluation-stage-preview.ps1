@@ -12,7 +12,7 @@ $assetDir = Join-Path $root 'src-tauri/plugin-evaluation-stage-preview'
 $workDir = Join-Path $root "release/evaluation-stage-work-r$Revision"
 $readonlyAssets = Join-Path $root 'src-tauri/plugin-offline-preview'
 $catalogSource = Join-Path $readonlyAssets 'plugin-catalog.json'
-$packageName = 'hnu-course-evaluation-1.0.0.whpkg'
+$packageName = 'hnu-course-evaluation-1.0.1.whpkg'
 $catalogName = 'plugin-catalog.json'
 
 # Refuse collisions before invoking Cargo or the signer. Never overwrite prior output/assets.

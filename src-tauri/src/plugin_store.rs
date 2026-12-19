@@ -35,7 +35,7 @@ const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-evaluation-subm
 #[cfg(feature = "plugin-offline-preview")]
 const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-offline-preview/hnu-course-evaluation-1.0.0.whpkg");
 #[cfg(all(not(feature = "plugin-offline-preview"), feature = "plugin-evaluation-stage-preview"))]
-const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/hnu-course-evaluation-1.0.0.whpkg");
+const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/hnu-course-evaluation-1.0.1.whpkg");
 #[cfg(all(not(feature = "plugin-offline-preview"), not(feature = "plugin-evaluation-stage-preview"), feature = "plugin-evaluation-submit-preview"))]
 const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-submit-preview/hnu-course-evaluation-1.0.0.whpkg");
 #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
