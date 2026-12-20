@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import type {Call} from './model';
 import {diagnostics} from '../ui/diagnostics';
 import {problem} from '../services/errors';
-import {cacheKey, previous, fetchOnce, requestDisposition} from '../queryMemory';
+import {cacheKey, hydrate, previous, fetchOnce, requestDisposition} from '../queryMemory.ts';
 export const ops = {term:'get_term_info',courses:'get_class_table',extra:'get_class_table_extra',exams:'get_exam_schedule',labs:'get_lab_schedule'} as const;
 export type Result<T> = {state:'idle'|'loading'|'error'|'ready'; value?:T; time?:number; error?:string; retry?:()=>void};
 function errorCode(error: unknown) {
@@ -28,11 +28,17 @@ export function errorText(error: unknown, op:string) {
 // Requests live only in this account-scoped component. A mismatching result is hidden
 // synchronously during render, not merely cleared after an effect (important on term switches).
 export function useQuery<T>(call:Call, op:string, args:Record<string,unknown>|undefined, enabled:boolean, read:(v:unknown)=>T): Result<T> {
-  const [attempt,setAttempt]=useState(0);
-  const key=enabled ? JSON.stringify([op,args,attempt]) : '';
-  const ck=cacheKey('planner',op,args); const saved=enabled?previous<T>(call,ck):undefined;
+  const [attempt,setAttempt]=useState(0),[hydratedCall,setHydratedCall]=useState<Call>();
+  const hydrated=hydratedCall===call;
+  const key=enabled && hydrated ? JSON.stringify([op,args,attempt]) : '';
+  const ck=cacheKey('planner',op,args); const saved=enabled && hydrated?previous<T>(call,ck):undefined;
   const latest=useRef({args,read,call});
   useEffect(()=>{latest.current={args,read,call};});
+  useEffect(()=>{
+    let live=true;
+    void hydrate(call).then(()=>{if(live)setHydratedCall(()=>call);});
+    return ()=>{live=false;};
+  },[call]);
   const [settled,setSettled]=useState<{key:string; value?:T; time?:number; error?:string; permanent?:boolean}>();
   useEffect(()=>{
     if(!key){setSettled(undefined); return;}

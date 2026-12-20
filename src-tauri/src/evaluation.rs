@@ -44,8 +44,8 @@ enum EvaluationProxyRouting {
 }
 
 impl EvaluationProxyRouting {
-    fn for_evaluation_mode(read_only: bool, stage_only: bool) -> Self {
-        if read_only || stage_only { Self::Direct } else { Self::SystemConfigured }
+    fn for_evaluation_mode(_read_only: bool, _stage_only: bool) -> Self {
+        Self::SystemConfigured
     }
 }
 
@@ -749,8 +749,8 @@ mod tests {
 
     #[test]
     fn both_local_evaluation_previews_use_the_same_campus_route() {
-        assert_eq!(EvaluationProxyRouting::for_evaluation_mode(true, false), EvaluationProxyRouting::Direct);
-        assert_eq!(EvaluationProxyRouting::for_evaluation_mode(false, true), EvaluationProxyRouting::Direct);
+        assert_eq!(EvaluationProxyRouting::for_evaluation_mode(true, false), EvaluationProxyRouting::SystemConfigured);
+        assert_eq!(EvaluationProxyRouting::for_evaluation_mode(false, true), EvaluationProxyRouting::SystemConfigured);
         assert_eq!(EvaluationProxyRouting::for_evaluation_mode(false, false), EvaluationProxyRouting::SystemConfigured);
     }
 

@@ -19,6 +19,10 @@ export const resumeLogin=()=>native<Auth>('resume_login');
 export const clearSession=()=>native<Auth>('clear_session');
 export const logout=()=>native<void>('logout');
 export const call=(op:string,args:Record<string,unknown>={})=>native<unknown>('query',{op,args});
+export type QuerySnapshot = {key:string; time:number; value:unknown};
+export const readQuerySnapshots = () => native<QuerySnapshot[]>('query_snapshot_read');
+export const writeQuerySnapshot = (key:string, time:number, value:unknown) => native<void>('query_snapshot_write', {key, time, value});
+export const clearQuerySnapshots = (expectedAccount?:string) => native<void>('clear_query_snapshots', {expectedAccount:expectedAccount ?? null});
 
 export const saveReport=(text:string)=>native<boolean>('save_diagnostics',{text});
 

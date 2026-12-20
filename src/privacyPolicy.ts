@@ -1,4 +1,4 @@
-export const privacyPolicyVersion = '2026-12-11';
+export const privacyPolicyVersion = '2026-12-20';
 
 export type AutoReloginRetention = 'until_logout' | 'days_30' | 'days_90';
 

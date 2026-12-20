@@ -167,7 +167,61 @@ fn query(
     Box::pin(async move { query_with_session(&op, args, st.inner()).await })
 }
 
-async fn query_with_session(op: &str, args: Value, st: &AppState) -> Result<Value, String> {
+const SNAPSHOT_CANCELLED:&str="账号已切换，本次快照已取消。";
+
+#[tauri::command]
+async fn query_snapshot_read(session_generation:Option<u64>,st:State<'_,AppState>)->Result<Vec<vault::QuerySnapshot>,String>{
+    let (account,epoch,vault)={
+        let session=st.session.lock().await;
+        let epoch=st.generation.load(Ordering::SeqCst);
+        if session_generation.is_some_and(|expected|expected!=epoch){return Err(SNAPSHOT_CANCELLED.into());}
+        let account=session.active_token().map_err(str::to_string)?.stu_id().to_owned();
+        (account,epoch,st.vault.clone())
+    };
+    let snapshots=tokio::task::spawn_blocking(move||vault.read_query_snapshots(&account)).await.map_err(|_|"无法读取本地查询快照。".to_string())??;
+    if st.generation.load(Ordering::SeqCst)!=epoch{return Err(SNAPSHOT_CANCELLED.into());}
+    Ok(snapshots)
+}
+
+#[tauri::command]
+async fn query_snapshot_write(key:String,time:u64,value:Value,session_generation:Option<u64>,st:State<'_,AppState>)->Result<(),String>{
+    let (account,epoch,vault)={
+        let session=st.session.lock().await;
+        let epoch=st.generation.load(Ordering::SeqCst);
+        if session_generation.is_some_and(|expected|expected!=epoch){return Err(SNAPSHOT_CANCELLED.into());}
+        let account=session.active_token().map_err(str::to_string)?.stu_id().to_owned();
+        (account,epoch,st.vault.clone())
+    };
+    tokio::task::spawn_blocking(move||vault.write_query_snapshot(&account,vault::QuerySnapshot{key,time,value})).await.map_err(|_|"无法保存本地查询快照。".to_string())??;
+    if st.generation.load(Ordering::SeqCst)!=epoch{return Err(SNAPSHOT_CANCELLED.into());}
+    Ok(())
+}
+#[tauri::command]
+async fn clear_query_snapshots(expected_account:Option<String>,st:State<'_,AppState>)->Result<(),String>{
+    let (account,vault,plugins)={
+        let session=st.session.lock().await;
+        let account=match session.active.as_ref() {
+            Some(token) => {
+                let account=token.stu_id().to_owned();
+                if expected_account.as_deref()!=Some(account.as_str()){return Err("账号已切换，本次清除已取消。".into());}
+                Some(account)
+            }
+            None => {
+                if expected_account.is_some(){return Err("账号已切换，本次清除已取消。".into());}
+                None
+            }
+        };
+        (account,st.vault.clone(),st.plugins.clone())
+    };
+    tokio::task::spawn_blocking(move||{
+        vault.clear_query_snapshots(account.as_deref())?;
+        if let Some(plugins)=plugins {
+            if let Some(account)=account.as_deref() { plugins.clear_account_query_snapshots(account).map_err(|_|"无法清除插件查询快照。".to_string())?; }
+            else { plugins.clear_all_query_snapshots().map_err(|_|"无法清除插件查询快照。".to_string())?; }
+        }
+        Ok(())
+    }).await.map_err(|_|"无法清除本机查询快照。".to_string())?
+}async fn query_with_session(op: &str, args: Value, st: &AppState) -> Result<Value, String> {
     // Keep queued requests bound to the login that was current when they arrived.
     let epoch = st.generation.load(Ordering::SeqCst);
     if matches!(op, "net_http_status" | "net_http_enable" | "net_http_disable") {
@@ -400,10 +454,8 @@ const STAGE_DUPLICATE: &str = "本课程已成功暂存，不能重复暂存；�
 const STAGE_IN_FLIGHT: &str = "本任务已有课程暂存请求正在处理中，已拒绝并发请求。";
 
 const EVALUATION_STAGE_ONLY: bool = cfg!(feature = "plugin-evaluation-stage-preview");
-const EVALUATION_FINAL_SUBMIT_ENABLED: bool = cfg!(any(
-    feature = "plugin-evaluation-submit",
-    feature = "plugin-evaluation-submit-preview"
-)) && !PLUGIN_OFFLINE_PREVIEW && !EVALUATION_STAGE_ONLY;
+const EVALUATION_FINAL_SUBMIT_ENABLED: bool = cfg!(feature = "plugin-evaluation-submit")
+    && !PLUGIN_OFFLINE_PREVIEW && !EVALUATION_STAGE_ONLY;
 fn evaluation_mode() -> &'static str {
     if PLUGIN_OFFLINE_PREVIEW { "read-only" } else if EVALUATION_FINAL_SUBMIT_ENABLED { "normal" } else { "stage-only" }
 }
@@ -680,6 +732,8 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
         let cancel = session.evaluation_lifetime.get_or_insert_with(|| watch::channel(()).0).subscribe();
         (cas, cancel)
     };
+    let snapshot_account = cas.stu_id().to_owned();
+    let snapshot_store = st.plugins.as_ref().ok_or_else(|| stage_code(StageIssue::Permission, "plugin-store-unavailable".into()))?;
     let service = evaluation::EvaluationService::new(&cas, cancel).map_err(|error| stage_code(StageIssue::Network, error))?;
     if operation == "authorizeEvaluationBatch" {
         #[derive(Deserialize)]
@@ -741,6 +795,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
         drop(confirmations);
         return Ok(serde_json::json!({"confirmationToken":token}));
     }
+    let snapshot_payload = payload.clone();
     match operation.as_str() {
         "listTasks" => {
             #[derive(Deserialize)]
@@ -767,7 +822,9 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 data.0 = Value::Array(rows);
             }
             if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
-            evaluation_host::normalize_tasks(&data, &query.xnxq).map_err(|e| e.to_string())
+            let result = evaluation_host::normalize_tasks(&data, &query.xnxq).map_err(|e| e.to_string())?;
+            let _ = snapshot_store.write_query_snapshot(&plugin_id, &snapshot_account, "listTasks", snapshot_payload.clone(), crate::vault::now_epoch(), result.clone());
+            Ok(result)
         }
         "getTaskDetails" => {
             #[derive(Deserialize)]
@@ -854,7 +911,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 }
             }
             if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
-            let cache_key = (epoch, plugin_id, request.task_id);
+            let cache_key = (epoch, plugin_id.clone(), request.task_id);
             let mut cache = CachedEvaluationTask { course_rows: pending_course_rows, course_details: details, target_trees: targets.into_iter().collect(), final_reads, ..CachedEvaluationTask::default() };
             let mut evaluation_cache = st.evaluation_cache.lock().await;
             if let Some(previous) = evaluation_cache.get(&cache_key) {
@@ -868,7 +925,9 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 cache.finalized_courses = previous.finalized_courses.clone();
             }
             evaluation_cache.insert(cache_key, cache);
-            Ok(serde_json::json!({"courses":normalized_courses}))
+            let result = serde_json::json!({"courses":normalized_courses});
+            let _ = snapshot_store.write_query_snapshot(&plugin_id, &snapshot_account, "getTaskDetails", snapshot_payload.clone(), crate::vault::now_epoch(), result.clone());
+            Ok(result)
         }
         "stageCourseEvaluation" => {
             #[derive(Deserialize)]
@@ -1505,7 +1564,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             auth::auth_status, auth::login, auth::verify, auth::logout,
             auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::set_auto_relogin_retention, auth::disable_auto_relogin,
-            query, open_reference, reports::save_diagnostics, evaluation_page::evaluation_page,
+            query, query_snapshot_read, query_snapshot_write, clear_query_snapshots, open_reference, reports::save_diagnostics, evaluation_page::evaluation_page,
             updates::check_for_update, updates::install_update,
             plugin_catalog, plugin_list_installed, plugin_install, plugin_uninstall, plugin_set_enabled, plugin_set_permission, plugin_runtime_context, plugin_capability, plugin_preview_read_only, plugin_evaluation_preview_mode,
         ])

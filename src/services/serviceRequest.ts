@@ -1,4 +1,4 @@
-import {cacheKey, fetchOnce, requestDisposition, type RequestDisposition} from '../queryMemory';
+import {cacheKey, fetchOnce, requestDisposition, type RequestDisposition} from '../queryMemory.ts';
 import {diagnostics} from '../ui/diagnostics';
 import {isGymQuery, query, type Args, type Call, type Op} from './catalog';
 import {present} from './presentation';

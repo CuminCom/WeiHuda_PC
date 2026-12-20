@@ -8,7 +8,7 @@ import {UpdatesPanel, useUpdates} from './ui/Updates';
 import {UpdateNotifications} from './ui/UpdateNotifications';
 import {diagnostics} from './ui/diagnostics';
 import {clearQueryMemory} from './queryMemory';
-import {saveReport} from './bridge';
+import {clearQuerySnapshots, saveReport} from './bridge';
 import {AuthDialog, AutoReloginDialog, Dialog} from './ui/Dialog';
 import {clearAllProfiles, clearProfile, emptyProfile, readProfile, writeProfile, type Prefs, type Profile} from './ui/profile';
 import {useSession, type Session} from './ui/useSession';
@@ -75,12 +75,13 @@ const options: {key: Exclude<keyof Prefs, 'allowHttpQueries'>; title: string; ca
   {key:'exams', title:'近期考试', caption:'在首页单独显示考试摘要。'},
   {key:'labs', title:'大物实验', caption:'在首页单独显示实验安排。'},
 ];
-function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
+function Settings({s, profile, onPrefs, http, onClear, blocked, updates, clearing}: {
   s: Session;
   profile: Profile;
   onPrefs: (p: Prefs) => void;
   http: ReturnType<typeof useHttpQueries>;
   onClear: () => void;
+  clearing: boolean;
   blocked: boolean;
   updates: ReturnType<typeof useUpdates>;
 }) {
@@ -119,11 +120,11 @@ function Settings({s, profile, onPrefs, http, onClear, blocked, updates}: {
       {http.pending && <div className="wh-setting-row" role="status">正在应用 HTTP 查询设置…</div>}
       {http.failed && <div className="wh-setting-row" role="alert"><p>未能确认 HTTP 查询设置已生效。</p><button type="button" className="wh-btn wh-outline" onClick={http.retry}>重试应用设置</button></div>}
     </section>
-    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程与偏好，同时清空诊断日志和本次查询内存；不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending} onClick={onClear}>清除本机记录</button></div><details className="wh-privacy"><summary>应用内隐私说明 · 版本 {privacyPolicyVersion}</summary><div className="wh-privacy-body"><p>微湖大不建立自有账号服务器。常规个人查询为只读；插件只能通过客户端明确提供并由你授权的业务能力访问数据。涉及学校写入时，必须先显示本次操作摘要并由你确认；插件不能使用通用网络请求、Cookie、文件或系统接口。</p><ul><li><strong>自动登录：</strong>只有你在登录后单独开启并确认，应用才会把学校密码保存到当前 Windows 用户的凭据管理器；可选直到自行退出、30 天或 90 天。期限从开启、修改期限或更新密码时重新计算。</li><li><strong>学校会话：</strong>可选保留有效会话，使用 Windows 用户加密保护；退出登录、关闭自动登录、会话失效或到期后会清除相应本机数据。</li><li><strong>本机记录：</strong>自定义日程和账号偏好按账号写入浏览器的 localStorage，仅限本应用自己的命名空间，按账号隔离，但这部分没有加密；不要把它当作凭据安全存储。查询结果和查询参数只在本次运行的内存中保存，退出或换号后清除。</li><li><strong>清除与导出：</strong>“清除本机记录”会删除本应用的日程和偏好，并清空诊断日志与查询内存；不会删除学校会话或自动登录密码。诊断日志不自动上传，可在下方预览、复制、另存为文本或清空；导出的文件由你在 Windows 中自行删除。</li><li><strong>卸载：</strong>卸载前请先退出登录、关闭并删除自动登录密码、清除本机记录并删除已导出的诊断文本；卸载程序不会替你检查或清理所有用户文件。</li><li><strong>隐私说明更新：</strong>应用会记录你已确认的说明版本；内容涉及数据类别、保存期限、自动登录或删除方式变化时，下一次使用自动登录前需要重新确认。</li></ul></div></details></section>
+    <section className="wh-panel"><div className="wh-panel-title"><Icon name="shield"/><h2>本机记录与隐私</h2></div><div className="wh-setting-row"><div><strong>{signed ? '清除当前账号记录' : '清除本机所有账号记录'}</strong><p>移除{signed ? '此账号' : '所有账号'}的自定义日程、偏好、主应用及已安装插件的加密查询快照，同时清空诊断日志与查询内存；不更改学校系统。</p></div><button className="wh-btn wh-caution" disabled={s.busy || s.retryExit || http.pending || clearing} onClick={onClear}>清除本机记录</button></div><details className="wh-privacy"><summary>应用内隐私说明 · 版本 {privacyPolicyVersion}</summary><div className="wh-privacy-body"><p>微湖大不建立自有账号服务器。常规个人查询为只读；插件只能通过客户端明确提供并由你授权的业务能力访问数据。涉及学校写入时，必须先显示本次操作摘要并由你确认；插件不能使用通用网络请求、Cookie、文件或系统接口。</p><ul><li><strong>自动登录：</strong>只有你在登录后单独开启并确认，应用才会把学校密码保存到当前 Windows 用户的凭据管理器；可选直到自行退出、30 天或 90 天。期限从开启、修改期限或更新密码时重新计算。</li><li><strong>学校会话：</strong>可选保留有效会话，使用 Windows 用户加密保护；退出登录、关闭自动登录、会话失效或到期后会清除相应本机数据。</li><li><strong>本机记录：</strong>自定义日程和账号偏好按账号写入浏览器的 localStorage，仅限本应用自己的命名空间，按账号隔离，但这部分没有加密；不要把它当作凭据安全存储。成功的查询结果和查询参数会按账号以当前 Windows 用户 DPAPI 加密保存在本机，重新打开页面时先显示对应快照并发起实时刷新；退出或换号会清除内存结果，但保留各账号独立的磁盘快照供下次登录使用。评教插件读取结果另按插件和账号保存在插件存储目录中，卸载插件会删除该插件的快照。</li><li><strong>清除与导出：</strong>“清除本机记录”会删除本应用的日程、偏好、主应用快照及已安装插件的对应账号快照（未登录时删除所有账号快照），并清空诊断日志与查询内存；不会删除学校会话或自动登录密码。诊断日志不自动上传，可在下方预览、复制、另存为文本或清空；导出的文件由你在 Windows 中自行删除。</li><li><strong>卸载：</strong>卸载前请先退出登录、关闭并删除自动登录密码、清除本机记录并删除已导出的诊断文本；卸载程序不会替你检查或清理所有用户文件。</li><li><strong>隐私说明更新：</strong>应用会记录你已确认的说明版本；内容涉及数据类别、保存期限、自动登录或删除方式变化时，下一次使用自动登录前需要重新确认。</li></ul></div></details></section>
     <UpdatesPanel updates={updates}/>
     <DiagnosticsPanel saveReport={saveReport}/>
     <details className="wh-about"><summary><Icon name="book" size={17}/>关于微湖大 · 来源与许可</summary><p>学校服务查询基于开源项目 <code>qnxg/hnu_query</code>（5.2.2，AGPL-3.0-only）。校历与体测标准以对应页面标明的来源和适用版本为准。</p></details>
-    <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。成绩和账单不写入本机记录。验证码不保存。</p></div>
+    <div className="wh-footnote"><Icon name="info" size={16}/><p>微湖大 · 非官方本科生桌面工具。查询快照由 Windows DPAPI 加密保存，可在设置中清除。验证码不保存。</p></div>
   </div>;
 }
 class QueryBoundary extends Component<{children: ReactNode}, {failed: boolean}> {
@@ -148,7 +149,7 @@ function Workspace({page, s, navigate, updates}: {page: CorePage; s: Session; na
   const latest = useRef(profile);
   const [blocked, setBlocked] = useState(initial.blocked);
   const [feedback, setFeedback] = useState(initial.blocked ? '本机记录无法读取。为避免覆盖，已暂停保存；可在设置中清除后重新开始。' : '');
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState(false), [clearing, setClearing] = useState(false);
   const httpQueries = useHttpQueries(signed, profile.prefs.allowHttpQueries && !blocked, s.call);
   function update(patch: Partial<Profile>) {
     if (!s.active() || blocked) return;
@@ -156,20 +157,24 @@ function Workspace({page, s, navigate, updates}: {page: CorePage; s: Session; na
     try {writeProfile(owner, next); latest.current = next; setProfile(next); setFeedback('');}
     catch {setFeedback('本次更改未保存。请检查本机存储空间或访问权限后重试。');}
   }
-  function clear() {
-    if (httpQueries.pending) return;
-    diagnostics.clear();clearQueryMemory(s.call);
-    setConfirm(false);
+  async function clear() {
+    if (httpQueries.pending || clearing) return;
     if (signed && !s.active()) return;
+    setClearing(true);
     try {
+      await clearQuerySnapshots(signed ? owner : undefined);
+      if (signed && !s.active()) return;
+      diagnostics.clear();clearQueryMemory(s.call);
       if (signed) clearProfile(owner); else clearAllProfiles();
       latest.current = emptyProfile(); setProfile(latest.current); setBlocked(false);
-      setFeedback(signed ? '此账号的本机日程已清除，偏好已恢复默认。' : '本机所有账号的日程与偏好已清除。');
-    } catch {setFeedback('未能完成清除，请检查本机存储权限并重试。');}
+      setConfirm(false);
+      setFeedback(signed ? '此账号的本机日程、偏好和查询快照已清除。' : '本机所有账号的日程、偏好和查询快照已清除。');
+    } catch {setFeedback('未能完整清除本机记录。请检查本机存储权限后重试。');}
+    finally {setClearing(false);}
   }
   return <>{feedback && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{feedback}</span></div>}
-    {page === 'settings' ? <Settings s={s} updates={updates} profile={profile} blocked={blocked} http={httpQueries} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call} http={httpQueries.queries} httpPending={profile.prefs.allowHttpQueries && httpQueries.pending} httpFailed={profile.prefs.allowHttpQueries && httpQueries.failed} openSettings={() => navigate('settings')}/>}</QueryBoundary>}
-    {confirm && <Dialog title={signed ? '清除当前账号的本机记录？' : '清除本机所有账号的记录？'} onClose={() => setConfirm(false)}><p className="wh-dialog-intro">{signed ? `账号 ${owner} 的自定义日程将被删除，偏好将恢复默认。其他账号不会受到影响。` : '这台电脑上所有账号的自定义日程和偏好将被移除。'}此操作不可撤销，不影响学校记录。</p><div className="wh-dialog-actions"><button className="wh-btn wh-outline" autoFocus onClick={() => setConfirm(false)}>取消</button><button className="wh-btn wh-danger" onClick={clear}>确认清除</button></div></Dialog>}
+    {page === 'settings' ? <Settings s={s} updates={updates} profile={profile} blocked={blocked} clearing={clearing} http={httpQueries} onPrefs={prefs => update({prefs})} onClear={() => setConfirm(true)}/> : !signed ? (page === 'today' ? <GuestHome s={s} navigate={navigate}/> : <LockedPage page={page} s={s}/>) : <QueryBoundary key={page}>{page === 'today' || page === 'week' ? <Planner page={page} account={owner} call={s.call} prefs={profile.prefs} localEvents={profile.events} onEvents={(events: LocalEvent[]) => update({events})}/> : <Services page={page} call={s.call} http={httpQueries.queries} httpPending={profile.prefs.allowHttpQueries && httpQueries.pending} httpFailed={profile.prefs.allowHttpQueries && httpQueries.failed} openSettings={() => navigate('settings')}/>}</QueryBoundary>}
+    {confirm && <Dialog title={signed ? '清除当前账号的本机记录？' : '清除本机所有账号的记录？'} onClose={() => setConfirm(false)}><p className="wh-dialog-intro">{signed ? `账号 ${owner} 的自定义日程、偏好、主应用查询快照及已安装插件的对应账号快照将被删除。其他账号不会受到影响。` : '这台电脑上所有账号的自定义日程、偏好、主应用查询快照及已安装插件快照将被移除。'}此操作不可撤销，不影响学校记录。</p><div className="wh-dialog-actions"><button className="wh-btn wh-outline" autoFocus onClick={() => setConfirm(false)}>取消</button><button className="wh-btn wh-danger" disabled={clearing} onClick={()=>void clear()}>{clearing?'正在清除…':'确认清除'}</button></div></Dialog>}
   </>;
 }
 export default function App() {

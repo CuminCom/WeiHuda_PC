@@ -3,7 +3,7 @@ import {catalog, groups, isGymQuery, viewTitle, type Args, type Call, type Page,
 import type {Result, Row} from './presentation';
 import {queryProblem} from './errors';
 import manifest from '../../package.json' with {type:'json'};
-import {previous,storedParams,rememberParams,timeLabel,RequestCancelledError,type Snapshot} from '../queryMemory';
+import {hydrate,previous,storedParams,rememberParams,timeLabel,RequestCancelledError,type Snapshot} from '../queryMemory';
 import {requestService, serviceKey} from './serviceRequest';
 import type {HttpQueries} from './httpQueries';
 import {termLoader, type LoadTerm} from './termDefaults';
@@ -27,15 +27,23 @@ function pageContext(op:Op){return op==='net_usage' || groups.life.some(g=>g.vie
 function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings}:{
   root:Op;call:Call;paramsCall?:Call;loadTerm:LoadTerm;show:(v:View)=>void;http?:HttpQueries;openSettings?:()=>void;
 }) {
-  const [frames,setFrames] = useState<Frame[]>([]), seq=useRef(0);
+  const [frames,setFrames] = useState<Frame[]>([]), seq=useRef(0), [hydrated,setHydrated]=useState(false);
   const current=frames.at(-1), op=current?.op ?? root, meta=catalog[op];
+  useEffect(()=>{
+    let live=true;
+    void hydrate(call).then(()=>{if(live)setHydrated(true);});
+    return ()=>{live=false;};
+  },[call]);
   const titleRef=useRef<HTMLHeadingElement>(null);
   useEffect(()=>()=>{seq.current++;},[]);
   const depth=frames.length;
   useEffect(()=>{if(depth>1) titleRef.current?.focus();},[depth]);
   function clear(){seq.current++;setFrames([]);}
   async function run(step:Step, parents:Frame[], options?:{allowGymHttp?:boolean}) {
-    const id=++seq.current,snapshot=previous<Result>(call,serviceKey(step.op,step.args));
+    const id=++seq.current;
+    await hydrate(call);
+    if(id!==seq.current)return;
+    const snapshot=previous<Result>(call,serviceKey(step.op,step.args));
     setFrames([...parents,{...step,state:'busy',snapshot}]);
     try {
       const fresh = await requestService(call, step.op, step.args, options);
@@ -43,6 +51,7 @@ function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings
       setFrames([...parents,{...step,state:'done',snapshot:fresh}]);
     } catch(e) {if(id===seq.current && !(e instanceof RequestCancelledError))setFrames([...parents,{...step,state:'error',snapshot,issue:queryProblem(step.op,step.args.source,e)}]);}
   }
+  if(!hydrated) return <article className="sv-panel"><div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2>{meta.title}</h2><p>正在读取上次查询结果…</p></div><div className="sv-state" role="status">正在读取本机快照。</div></article>;
   function actionFor(row:Row): Action|undefined {
     const id=(k:string)=>typeof row[k]==='string' && (row[k] as string).trim() ? row[k] as string : undefined;
     const drill=(label:string, child:Op, args:Args, context:string)=>({label,run:()=>void run({op:child,args,context},frames)});
@@ -104,4 +113,3 @@ export function Services(props:ServicesProps) {
   }
   return <ServicePage key={props.page+':'+session.revision} {...props}/>;
 }
-

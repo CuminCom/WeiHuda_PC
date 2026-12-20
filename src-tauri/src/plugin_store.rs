@@ -6,7 +6,9 @@
 
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ring::digest::{digest, SHA256};
+use crate::vault;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -18,6 +20,10 @@ use std::{
 const MANIFEST_FILE: &str = "plugin.json";
 const MODULE_FILE: &str = "plugin.wasm";
 const STATE_FILE: &str = "state.json";
+const SNAPSHOT_DIR: &str = "snapshots";
+const SNAPSHOT_MAX_ENTRIES: usize = 128;
+const SNAPSHOT_MAX_BYTES: usize = 512 * 1024;
+const SNAPSHOT_MAX_FILE_BYTES: u64 = (SNAPSHOT_MAX_BYTES + 4096) as u64;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
@@ -137,6 +143,7 @@ pub enum StoreError {
     UnauthorizedCapability,
     Network,
     CatalogUnavailable,
+    Snapshot,
 }
 
 impl std::fmt::Display for StoreError {
@@ -149,6 +156,7 @@ impl std::fmt::Display for StoreError {
             Self::UnauthorizedCapability => f.write_str("plugin capability is not authorized"),
             Self::Network => f.write_str("plugin download failed"),
             Self::CatalogUnavailable => f.write_str("plugin-catalog-unavailable: 官方插件目录尚未发布。"),
+            Self::Snapshot => f.write_str("plugin snapshot I/O failed"),
         }
     }
 }
@@ -163,8 +171,25 @@ impl From<io::Error> for StoreError {
     fn from(value: io::Error) -> Self { Self::Io(value) }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PluginQuerySnapshot {
+    operation: String,
+    payload: Value,
+    time: u64,
+    value: Value,
+}
+
+fn validate_snapshot_operation(operation: &str) -> Result<(), StoreError> {
+    if operation.is_empty() || operation.len() > 64 || operation.chars().any(|character| character.is_control()) {
+        return Err(StoreError::Snapshot);
+    }
+    Ok(())
+}
+
 /// Filesystem-backed package store. Construct it with an application-owned,
 /// per-user data directory. Trust roots are supplied by the host application.
+#[derive(Clone)]
 pub struct PluginStore {
     root: PathBuf,
     trusted_keys: Vec<[u8; 32]>,
@@ -399,8 +424,103 @@ impl PluginStore {
         validate_id(id)?;
         let target = self.root.join("plugins").join(id);
         if !target.exists() { return Err(StoreError::UnknownPlugin); }
+        // Remove the plugin-owned snapshots before deleting the install directory.
+        // If cleanup fails, abort so sensitive data is never left behind by a
+        // reported successful uninstall.
+        self.clear_query_snapshots(id)?;
         fs::remove_dir_all(target)?;
         Ok(())
+    }
+
+    pub fn read_query_snapshot(&self, plugin_id: &str, account: &str, operation: &str, payload: &Value) -> Result<Option<(u64, Value)>, StoreError> {
+        validate_id(plugin_id)?;
+        validate_snapshot_operation(operation)?;
+        let path = self.snapshot_file(plugin_id, account)?;
+        let bytes = match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() <= SNAPSHOT_MAX_FILE_BYTES => fs::read(path)?,
+            Ok(_) => return Err(StoreError::Snapshot),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let plaintext = vault::crypt(&bytes, false).map_err(|_| StoreError::Snapshot)?;
+        let snapshots: Vec<PluginQuerySnapshot> = serde_json::from_slice(&plaintext).map_err(|_| StoreError::Snapshot)?;
+        if snapshots.len() > SNAPSHOT_MAX_ENTRIES || plaintext.len() > SNAPSHOT_MAX_BYTES { return Err(StoreError::Snapshot); }
+        Ok(snapshots.into_iter().find(|snapshot| snapshot.operation == operation && snapshot.payload == *payload)
+            .map(|snapshot| (snapshot.time, snapshot.value)))
+    }
+
+    pub fn write_query_snapshot(&self, plugin_id: &str, account: &str, operation: &str, payload: Value, time: u64, value: Value) -> Result<(), StoreError> {
+        validate_id(plugin_id)?;
+        validate_snapshot_operation(operation)?;
+        let path = self.snapshot_file(plugin_id, account)?;
+        let mut snapshots = match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() <= SNAPSHOT_MAX_FILE_BYTES => {
+                let bytes = fs::read(&path)?;
+                let plaintext = vault::crypt(&bytes, false).map_err(|_| StoreError::Snapshot)?;
+                serde_json::from_slice::<Vec<PluginQuerySnapshot>>(&plaintext).map_err(|_| StoreError::Snapshot)?
+            }
+            Ok(_) => return Err(StoreError::Snapshot),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        snapshots.retain(|snapshot| !(snapshot.operation == operation && snapshot.payload == payload));
+        snapshots.push(PluginQuerySnapshot { operation: operation.to_owned(), payload, time, value });
+        if snapshots.len() > SNAPSHOT_MAX_ENTRIES { return Err(StoreError::Snapshot); }
+        let plaintext = serde_json::to_vec(&snapshots).map_err(|_| StoreError::Snapshot)?;
+        if plaintext.len() > SNAPSHOT_MAX_BYTES { return Err(StoreError::Snapshot); }
+        let encrypted = vault::crypt(&plaintext, true).map_err(|_| StoreError::Snapshot)?;
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        atomic_write(&path, &encrypted)
+    }
+
+    /// Clear one authenticated account across every installed plugin namespace.
+    pub fn clear_account_query_snapshots(&self, account: &str) -> Result<(), StoreError> {
+        if account.is_empty() || account.len() > 256 { return Err(StoreError::Snapshot); }
+        let account_hash = digest(&SHA256, account.as_bytes());
+        let file_name = format!("{}.dpapi", hex_lower(account_hash.as_ref()));
+        let root = self.root.join(SNAPSHOT_DIR);
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let Some(plugin_id) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+            if validate_id(&plugin_id).is_err() { continue; }
+            match fs::remove_file(entry.path().join(&file_name)) {
+                Ok(()) => {},
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Err(error) => return Err(StoreError::Io(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear all account snapshots while retaining installed plugins.
+    pub fn clear_all_query_snapshots(&self) -> Result<(), StoreError> {
+        match fs::remove_dir_all(self.root.join(SNAPSHOT_DIR)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+    pub fn clear_query_snapshots(&self, plugin_id: &str) -> Result<(), StoreError> {
+        validate_id(plugin_id)?;
+        let path = self.root.join(SNAPSHOT_DIR).join(plugin_id);
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
+    fn snapshot_file(&self, plugin_id: &str, account: &str) -> Result<PathBuf, StoreError> {
+        validate_id(plugin_id)?;
+        if account.is_empty() || account.len() > 256 { return Err(StoreError::Snapshot); }
+        let account_hash = digest(&SHA256, account.as_bytes());
+        Ok(self.root.join(SNAPSHOT_DIR).join(plugin_id).join(format!("{}.dpapi", hex_lower(account_hash.as_ref()))))
     }
 
     pub fn list(&self) -> Result<Vec<(Manifest, PluginState)>, StoreError> {
