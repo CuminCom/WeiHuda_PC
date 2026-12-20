@@ -21,7 +21,7 @@ for(const [mode,expected] of [['read-only',[]],['stage-only',['stageCourseEvalua
   for(const [capability,operation] of [[read,'listTasks'],[write,'stageCourseEvaluation'],[write,'submitEvaluationTask']]){
    await handle({type:'plugin.capability.request',requestId:operation,capability,operation,payload});
   }
-  assert.deepEqual(views,[view]);
+  assert.deepEqual(views,[{...view,showTitle:true}]);
   assert.deepEqual(called,['listTasks',...expected]);
   assert.deepEqual(results.map(r=>r.ok),[true,expected.includes('stageCourseEvaluation'),expected.includes('submitEvaluationTask')]);
  });

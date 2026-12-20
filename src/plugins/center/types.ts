@@ -23,7 +23,7 @@ export type PluginViewNode =
   | {type:'dialog'; title:string; closeId:string; items:PluginViewNode[]}
   | {type:'table'; headers:string[]; selectAll?:{id:string;checked:boolean;indeterminate:boolean;disabled?:boolean}; rows:Array<{id:string;cells:string[];selection?:{id:string;checked:boolean;disabled?:boolean};action?:{id:string;label:string;disabled?:boolean}}> }
   | {type:'notice'; tone:'info'|'success'|'warning'|'error'; text:string};
-export interface PluginViewDescription {protocol:typeof PLUGIN_PROTOCOL_VERSION; title:string; nodes:PluginViewNode[]}
+export interface PluginViewDescription {protocol:typeof PLUGIN_PROTOCOL_VERSION; title:string; showTitle?:boolean; nodes:PluginViewNode[]}
 export type PluginEvaluationPreviewMode = 'read-only' | 'stage-only' | 'normal';
 export type PluginHostEvent =
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.init'; pluginId:string; grantedCapabilities:PluginCapability[]; input?:unknown}

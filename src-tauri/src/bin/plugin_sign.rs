@@ -330,7 +330,7 @@ fn main(){
     let mut encrypted=encrypted; let mut clear=match unprotect(&encrypted){Ok(v)=>{encrypted.zeroize();v},Err(_)=>{encrypted.zeroize();fail("DPAPI 解密失败")}};
     let pair=match trusted_pair(&mut clear){Ok(p)=>p,Err(KeyError::Format)=>fail("密钥编码或格式不受支持"),Err(KeyError::Parse)=>fail("Ed25519 密钥解析失败"),Err(KeyError::Mismatch)=>fail("派生公钥与客户端固定信任公钥不匹配")};
     eprintln!("密钥验证通过；编码类型已识别，派生公钥与固定信任公钥匹配。私钥材料未输出。");
-    let h=digest(&SHA256,&module); let m=Manifest{format:1,id:"hnu-course-evaluation".into(),name:"期终教学评价".into(),version:"1.0.2".into(),abi:1,module_sha256:h.as_ref().iter().map(|x|format!("{x:02x}")).collect(),permissions:vec!["ui","evaluation_read","evaluation_stage","evaluation_submit"]};
+    let h=digest(&SHA256,&module); let m=Manifest{format:1,id:"hnu-course-evaluation".into(),name:"期终教学评价".into(),version:"1.0.3".into(),abi:1,module_sha256:h.as_ref().iter().map(|x|format!("{x:02x}")).collect(),permissions:vec!["ui","evaluation_read","evaluation_stage","evaluation_submit"]};
     let p=serde_json::to_vec(&Payload{domain:"weihuda-plugin-manifest-v1",manifest:&m}).unwrap_or_else(|_|fail("清单序列化失败")); let sig=encode(pair.sign(&p).as_ref()); let j=serde_json::to_vec(&Signed{manifest:m,signature:sig}).unwrap_or_else(|_|fail("签名清单序列化失败"));
     if a.len()==1 {println!("检查通过；未写入插件包。正式模式唯一输出：调用时指定的 .whpkg 文件。构建脚本另会生成 Cargo target 下的 Wasm。")} else {let out=PathBuf::from(&a[1]);if out.exists(){eprintln!("拒绝覆盖已有文件。");process::exit(2)}let mut pkg=b"WHPKG1\0\0".to_vec();pkg.extend_from_slice(&(j.len()as u32).to_be_bytes());pkg.extend(j);pkg.extend(module);if fs::write(&out,pkg).is_err(){fail("写入插件包失败")}println!("已生成插件包：{}",out.display())}
 }

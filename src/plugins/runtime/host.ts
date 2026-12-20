@@ -17,7 +17,7 @@ function validTable(raw:Record<string,any>){
  });
 }
 export function validatePluginView(value:unknown):PluginViewDescription {
- if(!record(value)||value.protocol!==1||typeof value.title!=='string'||!Array.isArray(value.nodes))throw new Error('插件视图协议无效。');
+ if(!record(value)||value.protocol!==1||typeof value.title!=='string'||(value.showTitle!==undefined&&typeof value.showTitle!=='boolean')||!Array.isArray(value.nodes))throw new Error('插件视图协议无效。');
  const visit=(nodes:unknown[],depth=0):PluginViewNode[]=>{if(depth>8||nodes.length>300)throw new Error('插件视图超出允许范围。');return nodes.map(raw=>{
   if(!record(raw)||typeof raw.type!=='string'||!supportedNodes.has(raw.type))throw new Error('插件请求了不支持的界面组件。');
   switch(raw.type){
@@ -34,7 +34,7 @@ export function validatePluginView(value:unknown):PluginViewDescription {
    case'notice':if(['info','success','warning','error'].includes(String(raw.tone))&&typeof raw.text==='string')return{type:'notice',tone:raw.tone,text:limit(raw.text)};break;
   }
   throw new Error('插件组件字段无效。');
- });};return{protocol:1,title:limit(value.title),nodes:visit(value.nodes)};
+ });};return{protocol:1,title:limit(value.title),showTitle:value.showTitle??true,nodes:visit(value.nodes)};
 }
 export class PluginHostBridge {
  constructor(private pluginId:string,private grants:ReadonlySet<PluginCapability>,private adapter:PluginCenterAdapter,private policy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean,private onBusyChange?:(busy:boolean)=>void,private active:()=>boolean=()=>true){ }

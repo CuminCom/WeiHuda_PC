@@ -30,3 +30,14 @@ test('overview controls preserve mixed selection and only accept buttons in dial
  assert.equal(view({type:'dialog',title:'批量改为',closeId:'close-ratings',items:[button]}).items[0].id,'rating:100');
  assert.throws(()=>view({type:'dialog',title:'批量改为',closeId:'close-ratings',items:[{type:'text',text:'100%'}]}),/组件字段无效/);
 });
+
+test('view title visibility defaults to true and accepts explicit boolean values',()=>{
+ const base={protocol:1,title:'Courses',nodes:[]};
+ assert.equal(validatePluginView(base).showTitle,true);
+ assert.equal(validatePluginView({...base,showTitle:true}).showTitle,true);
+ assert.equal(validatePluginView({...base,showTitle:false}).showTitle,false);
+});
+
+test('view title visibility rejects non-boolean values',()=>{
+ assert.throws(()=>validatePluginView({protocol:1,title:'Courses',showTitle:'false',nodes:[]}),/插件视图协议无效/);
+});

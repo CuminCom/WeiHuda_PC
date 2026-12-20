@@ -12,7 +12,7 @@ $assetDir = Join-Path $root 'src-tauri/plugin-evaluation-stage-preview'
 $workDir = Join-Path $root "release/evaluation-stage-work-r$Revision"
 $readonlyAssets = Join-Path $root 'src-tauri/plugin-offline-preview'
 $catalogSource = Join-Path $readonlyAssets 'plugin-catalog.json'
-$packageName = 'hnu-course-evaluation-1.0.2.whpkg'
+$packageName = 'hnu-course-evaluation-1.0.3.whpkg'
 $baselinePackageName = 'hnu-course-evaluation-1.0.0.whpkg'
 $catalogName = 'plugin-catalog.json'
 

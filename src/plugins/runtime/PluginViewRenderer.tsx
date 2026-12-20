@@ -39,5 +39,5 @@ export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites
       case 'notice': return <div key={index} className={`wh-plugin-view-notice is-${node.tone}`} role={node.tone==='error'?'alert':'status'}>{node.text}</div>;
     }
   };
-  return <section className={view.nodes.some(node=>node.type==='table')?'wh-plugin-view wh-plugin-view-wide':'wh-plugin-view'} aria-label={view.title}><h1>{view.title}</h1>{view.nodes.map((node,index)=>render(node,index))}</section>;
+  return <section className={view.nodes.some(node=>node.type==='table')?'wh-plugin-view wh-plugin-view-wide':'wh-plugin-view'} aria-label={view.title}>{view.showTitle&&<h1>{view.title}</h1>}{view.nodes.map((node,index)=>render(node,index))}</section>;
 }
