@@ -54,7 +54,7 @@ try {
  }
  if ($IncludeEvaluationStagePreviewAssets) {
   # Include only the stage preview's signed, freshly generated package and catalog.
-  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.1.whpkg') {
+  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.2.whpkg') {
    AddSource "$root/src-tauri/plugin-evaluation-stage-preview/$name"
   }
  }

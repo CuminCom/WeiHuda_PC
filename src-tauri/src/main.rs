@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::Value;
 use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tauri::{Manager,State};
-use tokio::{sync::{Mutex, watch},time::timeout};
+use tokio::{sync::{Mutex, watch},time::{sleep, timeout}};
 use vault::Vault;
 
 const NET:&str="network: 连接学校失败。请检查校园网或学校 VPN；客户端要求目标服务支持有效的 HTTPS。";
@@ -1017,7 +1017,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 if st.generation.load(Ordering::SeqCst) != epoch { return Err("eval-submit:cancelled".into()); }
                 let names: Vec<_> = prepared.iter().map(|(_, _, name, _)| name.clone()).collect();
                 if !confirm_evaluation_final_native(&names)? { return Err("eval-submit:cancelled".into()); }
-                for (id, read, _, final_payload) in prepared {
+                for (course_index, (id, read, _, final_payload)) in prepared.into_iter().enumerate() {
                     if st.generation.load(Ordering::SeqCst) != epoch { return Err("eval-submit:cancelled".into()); }
                     // Re-check the exact pending row immediately before each irreversible request.
                     let before = service.course_detail(&read.detail, evaluation::CourseDefinitionRoute::Standard).await.map_err(submit_read_issue)?;
@@ -1035,12 +1035,25 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                         let wire = submit_stage_issue(err.issue);
                         if err.possibly_sent { format!("evaluation-write-result-unknown: {wire}") } else { wire }
                     })?;
-                    let after = service.course_detail(&read.detail, evaluation::CourseDefinitionRoute::Standard).await
-                        .map_err(|_| "evaluation-write-result-unknown: eval-submit:readback")?;
-                    if !final_course_readback(&after.0, id, &request.task_id, term) {
+                    let mut readback_confirmed = false;
+                    for retry in 0..=FINAL_READBACK_RETRY_DELAYS_MS.len() {
+                        if let Some(delay) = final_readback_retry_delay(retry) {
+                            sleep(delay).await;
+                        }
+                        let after = service.course_detail(&read.detail, evaluation::CourseDefinitionRoute::Standard).await
+                            .map_err(|_| "evaluation-write-result-unknown: eval-submit:readback")?;
+                        if final_course_readback(&after.0, id, &request.task_id, term) {
+                            readback_confirmed = true;
+                            break;
+                        }
+                    }
+                    if !readback_confirmed {
                         return Err("evaluation-write-result-unknown: eval-submit:readback".into());
                     }
                     verified.push(id.clone());
+                    if course_index + 1 < courses.len() {
+                        sleep(final_course_gap()).await;
+                    }
                 }
                 Ok::<_, String>(())
             }.await;
@@ -1101,6 +1114,17 @@ fn exact_final_course_row(value: &Value, id: &str, task: &str, term: &str) -> Op
     (row.get("xspjid").and_then(Value::as_str) == Some(id)
         && row.get("taskid").and_then(Value::as_str) == Some(task)
         && row.get("xnxqid").and_then(Value::as_str) == Some(term)).then_some(row)
+}
+
+const FINAL_READBACK_RETRY_DELAYS_MS: [u64; 3] = [250, 500, 1000];
+const FINAL_COURSE_GAP_MS: u64 = 300;
+
+fn final_course_gap() -> Duration {
+    Duration::from_millis(FINAL_COURSE_GAP_MS)
+}
+
+fn final_readback_retry_delay(retry: usize) -> Option<Duration> {
+    FINAL_READBACK_RETRY_DELAYS_MS.get(retry).copied().map(Duration::from_millis)
 }
 
 fn final_course_readback(value: &Value, id: &str, task: &str, term: &str) -> bool {
@@ -1378,6 +1402,15 @@ mod evaluation_batch_tests {
         assert_eq!(unit.jxapid.as_deref(), Some(""));
         assert_eq!(unit.jg0101id.as_deref(), Some(""));
         assert!(use_official_evaluation_tree_scope(&mut unit, &fixture("unknown")).is_err());
+    }
+
+    #[test]
+    fn final_readback_retries_use_bounded_backoff_after_the_initial_read() {
+        assert_eq!(final_readback_retry_delay(0), Some(Duration::from_millis(250)));
+        assert_eq!(final_readback_retry_delay(1), Some(Duration::from_millis(500)));
+        assert_eq!(final_readback_retry_delay(2), Some(Duration::from_millis(1000)));
+        assert_eq!(final_readback_retry_delay(3), None);
+        assert_eq!(final_course_gap(), Duration::from_millis(300));
     }
 
     #[test]
