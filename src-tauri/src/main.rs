@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
 mod evaluation;
+mod enrollment_live;
 mod evaluation_auth;
 mod evaluation_host;
 mod evaluation_ordinary_submit;
@@ -1565,6 +1566,7 @@ fn main() {
             auth::auth_status, auth::login, auth::verify, auth::logout,
             auth::resume_login, auth::clear_session, auth::enable_auto_relogin, auth::set_auto_relogin_retention, auth::disable_auto_relogin,
             query, query_snapshot_read, query_snapshot_write, clear_query_snapshots, open_reference, reports::save_diagnostics, evaluation_page::evaluation_page,
+            enrollment_live::enrollment_live_start, enrollment_live::enrollment_live_cancel,
             updates::check_for_update, updates::install_update,
             plugin_catalog, plugin_list_installed, plugin_install, plugin_uninstall, plugin_set_enabled, plugin_set_permission, plugin_runtime_context, plugin_capability, plugin_preview_read_only, plugin_evaluation_preview_mode,
         ])

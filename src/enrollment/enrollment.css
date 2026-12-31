@@ -1,0 +1,52 @@
+.enroll { color:#1e3730; }
+.enroll h2,.enroll h3,.enroll p { margin:0; }
+.enroll [hidden] { display:none !important; }
+.enroll-status { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:19px 24px; border-radius:14px; background:#153d34; color:#f7fbf8; margin-bottom:16px; }
+.enroll-status p { color:#c6e0d6; margin-top:4px; }
+.enroll-status .enroll-kicker { font-size:12px; color:#bbdace; margin:0 0 4px; }
+.enroll-status h2 { font-size:21px; }
+.enroll-grid { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(260px,1fr); align-items:start; gap:14px; }
+.enroll-card { border:1px solid #dfe8e1; border-radius:14px; padding:18px; background:#fff; }
+.enroll-card h3 { font-size:17px; margin-bottom:12px; }
+.enroll-card h3 span { color:#476659; font-size:13px; font-weight:normal; padding-left:6px; }
+.enroll label { display:grid; gap:4px; color:#36574b; font-size:13px; }
+.enroll textarea,.enroll input { padding:8px 10px; border:1px solid #c9d8cd; border-radius:7px; color:#163830; background:#fcfdfc; width:100%; min-width:0; font:inherit; }
+.enroll textarea { resize:vertical; }
+.enroll-button { border:1px solid #cbd9cf; background:#f6faf7; color:#244638; padding:6px 10px; border-radius:7px; font:inherit; white-space:nowrap; cursor:pointer; }
+.enroll-primary { background:#12694e; border-color:#12694e; color:white; }
+.enroll button:focus-visible,.enroll textarea:focus-visible,.enroll input:focus-visible { outline:2px solid #589880; outline-offset:2px; }
+.enroll button:disabled { opacity:.5; cursor:default; }
+.enroll-add { display:grid; gap:8px; }
+.enroll-add button { justify-self:start; }
+.enroll output { display:block; min-height:1em; margin-top:6px; color:#745519; }
+.enroll-targets { list-style:none; padding:0; margin:10px 0; }
+.enroll-targets li { display:grid; grid-template-columns:59px minmax(0,1fr) auto; gap:8px; align-items:center; padding:10px 0; border-top:1px solid #e3ebe5; }
+.enroll-row-start { display:flex; gap:5px; align-items:center; align-self:start; }
+.enroll-grip { display:inline-grid; place-items:center; width:30px; min-height:32px; border:1px solid #bfd4c6; border-radius:6px; background:#edf6f0; color:#204d3d; cursor:grab; font:20px/1 system-ui,sans-serif; touch-action:none; user-select:none; }
+.enroll-grip:active { cursor:grabbing; }
+.enroll-targets li.enroll-moving { background:#f2f7f3; }
+.enroll-targets li.enroll-drop { background:#e2f2e7; box-shadow:inset 0 2px #478966; }
+.enroll .enroll-sort-help { margin-top:5px; }
+.enroll-targets small { display:block; color:#44665b; margin-top:2px; overflow-wrap:anywhere; }
+.enroll-course-id { overflow-wrap:anywhere; }
+.enroll-note { display:flex; align-items:center; gap:6px; margin-top:3px; }
+.enroll-note-button { display:grid; place-items:center; flex:0 0 26px; height:26px; padding:0; border:1px solid transparent; border-radius:6px; background:transparent; color:#4d6d5d; cursor:pointer; }
+.enroll-note-button:hover,.enroll-note-button[aria-expanded=true],.enroll-note-button[data-has-note=true] { background:#edf6f0; border-color:#c4d7cb; color:#245443; }
+.enroll-note input { width:min(100%, 24em); min-width:0; padding:3px 7px; font-size:13px; }
+.enroll-rank { color:#567567; font-variant-numeric:tabular-nums; }
+.enroll-actions { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }
+.enroll-actions label { display:block; margin-right:4px; }
+.enroll-actions input { width:60px; padding:3px 4px; display:block; }
+.enroll-targets .enroll-ok { color:#166b44; }
+.enroll-targets .enroll-skip { color:#816016; }
+.enroll-muted,.enroll-settings p { color:#567065; font-size:13px; }
+.enroll-settings fieldset { display:grid; gap:10px; padding:0; margin:12px 0 10px; border:0; min-width:0; }
+.enroll-credits { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+.enroll-review { color:#1e3730; border:1px solid #c9d8cd; padding:24px; border-radius:14px; width:min(540px,90vw); }
+.enroll-review::backdrop { background:#0b241dcc; }
+.enroll-review h3 { margin-bottom:8px; }
+.enroll-review p { margin-bottom:5px; }
+.enroll-review ol { overflow:auto; max-height:40vh; margin:12px 0; padding-left:20px; }
+.enroll-review .enroll-actions { justify-content:flex-end; gap:8px; }
+@media(max-width:1050px) { .enroll-grid { grid-template-columns:1fr; } }
+@media(max-width:680px) { .enroll-targets li { grid-template-columns:59px 1fr; } .enroll-targets .enroll-actions { grid-column:2; } }

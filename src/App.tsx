@@ -19,16 +19,18 @@ import {PluginCenter} from './plugins/center';
 import {PluginRuntimeView} from './plugins/runtime';
 import type {InstalledPlugin} from './plugins/center/types';
 import {isNewerVersion} from './plugins/center/version';
+import {EnrollmentPage, enrollmentPreview} from './enrollment/EnrollmentPage';
 type UpdateToast = {id:string;title:string;description:string};
 
 type CorePage = 'today' | 'week' | 'academic' | 'life' | 'settings';
-type Page = CorePage | 'plugins' | 'plugin';
+type Page = CorePage | 'plugins' | 'plugin' | 'enrollment';
 const pages = {
   today: {title: '今日总览', en: 'DAILY OVERVIEW', no: '01', lead: '从这里开始，安排你的校园一天。'},
   week: {title: '周课表', en: 'WEEKLY PLANNER', no: '02', lead: '按学期与周次查看课程，整理自己的安排。'},
   academic: {title: '学业中心', en: 'ACADEMIC DESK', no: '03', lead: '课程成绩、考试与实验，集中查询。'},
   life: {title: '校园生活', en: 'CAMPUS LIFE', no: '04', lead: '校园卡、电量与网络服务，一处查看。'},
   settings: {title: '设置', en: 'PREFERENCES', no: '05', lead: '管理学校账号、查询偏好与本机记录。'},
+  enrollment: {title: '选课助手', en: 'COURSE ENROLLMENT', no: '08', lead: '添加教学班、调整优先级及查看定时执行状态。'},
   plugins: {title: '插件中心', en: 'PLUGIN DIRECTORY', no: '06', lead: '按需安装校园工具，查看每个插件需要的权限。'},
   plugin: {title: '插件', en: 'PLUGIN WORKSPACE', no: '07', lead: '插件运行在受限环境中，通过微湖大提供的能力工作。'},
 } as const;
@@ -49,10 +51,10 @@ function ClockDate() {
 }
 function Sidebar({page, navigate, s, installedPlugins, selectedPluginId, onSelectPlugin}: {page: Page; navigate: (p: Page) => void; s: Session; installedPlugins: InstalledPlugin[]; selectedPluginId: string; onSelectPlugin:(id:string)=>void}) {
   const signed = s.auth.state === 'authenticated';
-  const tab = (p: CorePage | 'plugins') => <button key={p} type="button" className={p === page ? 'wh-nav-btn is-active' : 'wh-nav-btn'} aria-current={p === page ? 'page' : undefined} onClick={() => navigate(p)}><Icon name={p === 'plugins' ? 'puzzle' : p}/><span>{pages[p].title}</span></button>;
+  const tab = (p: CorePage | 'plugins' | 'enrollment') => <button key={p} type="button" className={p === page ? 'wh-nav-btn is-active' : 'wh-nav-btn'} aria-current={p === page ? 'page' : undefined} onClick={() => navigate(p)}><Icon name={p === 'plugins' || p === 'enrollment' ? 'puzzle' : p}/><span>{pages[p].title}</span></button>;
   return <aside className="wh-sidebar">
     <div className="wh-brand"><span className="wh-mark"><Icon name="gate" size={32}/></span><div><strong>微湖大</strong><small>HNU CAMPUS DESK</small></div></div>
-    <nav aria-label="主导航"><div className="wh-nav-label">工作台</div><div className="wh-nav-group">{workPages.map(tab)}</div><div className="wh-nav-label wh-nav-second">插件</div><div className="wh-nav-group">{tab('plugins')}{installedPlugins.map(plugin => <button key={plugin.id} type="button" className={page === 'plugin' && selectedPluginId === plugin.id ? 'wh-nav-btn is-active' : 'wh-nav-btn'} aria-current={page === 'plugin' && selectedPluginId === plugin.id ? 'page' : undefined} onClick={() => onSelectPlugin(plugin.id)}><Icon name="puzzle"/><span>{plugin.name}</span></button>)}</div></nav>
+    <nav aria-label="主导航"><div className="wh-nav-label">工作台</div><div className="wh-nav-group">{workPages.map(tab)}</div><div className="wh-nav-label wh-nav-second">插件</div><div className="wh-nav-group">{tab('plugins')}{enrollmentPreview && tab('enrollment')}{installedPlugins.map(plugin => <button key={plugin.id} type="button" className={page === 'plugin' && selectedPluginId === plugin.id ? 'wh-nav-btn is-active' : 'wh-nav-btn'} aria-current={page === 'plugin' && selectedPluginId === plugin.id ? 'page' : undefined} onClick={() => onSelectPlugin(plugin.id)}><Icon name="puzzle"/><span>{plugin.name}</span></button>)}</div></nav>
     <div className="wh-side-bottom"><div className="wh-edition"><span/>本科生桌面版<span/></div><button className="wh-account" aria-label={signed ? '管理账号 ' + s.auth.account : '设置'} onClick={() => navigate('settings')}><span className="wh-avatar"><Icon name="person" size={19}/></span><span className="wh-account-copy"><strong>{signed ? s.auth.account : '访客模式'}</strong><small>设置</small></span><Icon name="next" size={15}/></button></div>
   </aside>;
 }
@@ -239,7 +241,8 @@ export default function App() {
     <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i>/</i><b>{pageInfo.title}</b></div><ClockDate/></header>
       <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow"><i/>{pageInfo.en}<span>/</span>{pageInfo.no}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pageInfo.title}</h1><p>{pageInfo.lead}</p></div>
         {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
-        {page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={installedPlugins.find(item => item.id === selectedPluginId)} pluginId={selectedPluginId} adapter={pluginAdapter} s={s} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
+        {enrollmentPreview && <EnrollmentPage key={s.version} visible={page === 'enrollment'}/>}
+        {page === 'enrollment' ? null : page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={installedPlugins.find(item => item.id === selectedPluginId)} pluginId={selectedPluginId} adapter={pluginAdapter} s={s} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
       </div>
     </main>
     <UpdateNotifications items={updateToasts} onDismiss={dismissUpdateToasts}/>

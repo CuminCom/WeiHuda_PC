@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets,[switch]$IncludeEvaluationSubmitPreviewAssets)
+param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets,[switch]$IncludeEvaluationSubmitPreviewAssets,[switch]$IncludeEnrollmentPreviewAssets)
 # Only whitelisted source files; no logins, captures, .git, tools or build results.
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -8,6 +8,7 @@ $zipPath=if([string]::IsNullOrWhiteSpace($OutputPath)){"$root/docs/corresponding
 $fs=[IO.File]::Open($zipPath,[IO.FileMode]::Create); $zip=[IO.Compression.ZipArchive]::new($fs,[IO.Compression.ZipArchiveMode]::Create)
 $excludedRelativeRoots=@(
  'artifacts/evaluation-sample',
+ 'artifacts/course-enrollment-observer',
  'artifacts/captures',
  'artifacts/personal-captures',
  'captures',
@@ -24,6 +25,7 @@ $excludedFilePattern='(?i)(^|/)(?:[^/]*?(?:evaluation-sample|personal-capture|ca
 function TestSourceArchiveExcluded([string]$relativePath){
  $path=$relativePath.Replace('\','/').TrimStart('/')
  if($excludedRelativeRoots | Where-Object {$path -eq $_.TrimEnd('/') -or $path.StartsWith($_.TrimEnd('/')+'/',[StringComparison]::OrdinalIgnoreCase)}){return $true}
+ if($IncludeEnrollmentPreviewAssets -and $path -eq 'docs/ENROLLMENT-REDACTION.md'){return $true}
  $segments=$path.Split('/')
  if($segments | Where-Object {($excludedDirectoryNames -contains $_) -and !($_ -eq 'bin' -and $path -match '(?i)(^|/)src-tauri/src/bin(/|$)')}){return $true}
  return $path -match $excludedFilePattern
@@ -62,6 +64,11 @@ try {
   AddSource "$root/src-tauri/tauri.evaluation-submit-preview.conf.json"
   foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
    AddSource "$root/src-tauri/plugin-evaluation-submit-preview/$name"
+  }
+ }
+ if($IncludeEnrollmentPreviewAssets){
+  foreach($name in 'courses.json','prepare-catalog.mjs','smoke.mjs','live-school.cjs','live-school.test.cjs','live-navigation.cjs','live-navigation.test.cjs','package-r101.ps1','README.md'){
+   AddSource "$root/enrollment-preview/$name"
   }
  }
  foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs'){
