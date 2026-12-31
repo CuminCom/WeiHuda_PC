@@ -12,6 +12,7 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
   const [launching,setLaunching]=useState(false);
   const [previewMode,setPreviewMode]=useState<PluginEvaluationPreviewMode>('read-only');
   const [readGranted,setReadGranted]=useState(false);
+  const [enrollmentReadGranted,setEnrollmentReadGranted]=useState(false);
   const [contextLoaded,setContextLoaded]=useState(false);
   const [writeGranted,setWriteGranted]=useState(false);
   const [terminal,setTerminal]=useState(false);
@@ -19,11 +20,11 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
   const viewRef=useRef<WasmPluginRuntime | undefined>(undefined);
   const launchId=useRef(0);
   const evaluation=pluginId==='hnu-course-evaluation';
-  useEffect(()=>()=>{launchId.current++;viewRef.current?.stop();viewRef.current=undefined;},[sessionVersion]);
   const launch=useCallback(async()=>{
     if(!authenticated)return;
     const id=++launchId.current;
-    setError(undefined);setTerminal(false);setLaunching(true);
+    setView(undefined);setError(undefined);setTerminal(false);setBusy(false);setLaunching(true);
+    setContextLoaded(false);setEnrollmentReadGranted(false);
     try{
       const modePromise=adapter.getEvaluationPreviewMode?.() ?? adapter.getPreviewReadOnly?.().then(readOnly=>readOnly?'read-only':'normal') ?? Promise.resolve('read-only' as const);
       const [context,mode]=await Promise.all([adapter.getRuntimeContext(pluginId),modePromise]);
@@ -32,6 +33,7 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
       if(!context.enabled)throw new Error('此插件当前已停用，请前往插件中心启用。');
       if(!context.grantedCapabilities.includes('ui.render'))throw new Error('此插件缺少“界面显示”权限，请前往插件中心核对权限。');
       const hasRead=context.grantedCapabilities.includes('campus.evaluation.read');
+      setEnrollmentReadGranted(context.grantedCapabilities.includes('campus.enrollment.read'));
       setReadGranted(hasRead);
       setWriteGranted(context.grantedCapabilities.includes('campus.evaluation.write'));
       if(evaluation&&!hasRead)return;
@@ -39,18 +41,26 @@ export function PluginRuntimeView({adapter,pluginId,input,onClose,onReady,onMana
       const instance=new WasmPluginRuntime({adapter,onView:next=>{if(id===launchId.current)setView(next);},onError:message=>{if(id===launchId.current){setError(message);setTerminal(true);setBusy(false);}},onReady:()=>{if(id===launchId.current)onReady?.();},onBusyChange:next=>{if(id===launchId.current)setBusy(next);},capabilityPolicy:(cap,operation)=>evaluationPreviewAllows(mode,cap,operation)});
       const params=input&&typeof input==='object'?input as Record<string,unknown>:{};
       const runtimeInput=evaluation?{...params,currentTerm:params.currentTerm||currentAcademicTerm(),pjfs:params.pjfs||'4',batchNonce:crypto.randomUUID(),...(mode==='stage-only'?{stageOnly:true}:{})}:input;
+      viewRef.current=instance;
       await instance.start(context,runtimeInput);
       if(id!==launchId.current){instance.stop();return;}
-      viewRef.current=instance;
     }catch(reason){if(id===launchId.current){setError(typeof reason==='string'?reason:reason instanceof Error?reason.message:'插件启动失败。');setTerminal(true);}}
     finally{if(id===launchId.current)setLaunching(false);}
   },[adapter,authenticated,evaluation,input,onReady,pluginId]);
-  useEffect(()=>{if(authenticated)void launch();return()=>{launchId.current++;viewRef.current?.stop();viewRef.current=undefined;};},[authenticated,launch]);
+  useEffect(()=>{if(authenticated)void launch();return()=>{launchId.current++;viewRef.current?.stop();viewRef.current=undefined;};},[authenticated,launch,sessionVersion]);
+  const shouldRefresh=authenticated&&enrollmentReadGranted&&!terminal&&!launching;
+  useEffect(()=>{
+    if(!shouldRefresh)return;
+    const timer=window.setInterval(()=>{
+      if(document.visibilityState==='visible')viewRef.current?.notifyCapabilityChanged('campus.enrollment.read');
+    },1_000);
+    return ()=>window.clearInterval(timer);
+  },[shouldRefresh]);
   function close(){launchId.current++;viewRef.current?.stop();viewRef.current=undefined;onClose?.();}
   const needsReadGrant=evaluation&&contextLoaded&&!readGranted&&!error;
   return <section className="wh-plugin-runtime">
     {error&&<div className="wh-plugin-alert" role="alert">{error}<button className="wh-btn wh-outline" onClick={close}>返回插件中心</button></div>}
-    {!authenticated?<div className="wh-plugin-state"><strong>登录后使用此插件</strong><p>此插件需要读取当前账号的教学任务。访客模式下不会启动查询。</p><button className="wh-btn wh-primary" onClick={onLogin}>登录学校账号</button><button className="wh-btn wh-outline" onClick={onManage}>打开插件中心</button></div>
+    {!authenticated?<div className="wh-plugin-state"><strong>登录后使用此插件</strong><p>{evaluation?'此插件需要读取当前账号的教学任务。访客模式下不会启动查询。':'请先登录微湖大，再使用此插件。'}</p><button className="wh-btn wh-primary" onClick={onLogin}>登录学校账号</button><button className="wh-btn wh-outline" onClick={onManage}>打开插件中心</button></div>
     :!contextLoaded&&evaluation&&!error?<div className="wh-plugin-state" role="status"><strong>正在检查插件权限…</strong><p>检查完成前不会启动学校数据查询。</p></div>
     :needsReadGrant?<div className="wh-plugin-state"><strong>缺少教学任务读取权限</strong><p>此插件需要“读取当前账号可评价的教学任务与课程信息”权限。尚未启动插件，也没有发起查询。</p><button className="wh-btn wh-primary" onClick={onManage}>前往插件中心授权</button></div>
     :view?<>

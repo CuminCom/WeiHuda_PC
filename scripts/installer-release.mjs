@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { prepareEnrollmentRuntime } from './enrollment-runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const repo = 'https://github.com/CuminCom/WeiHuda_PC';
@@ -144,6 +145,9 @@ function buildRelease() {
   const names = releaseNames(version);
   let complete = false;
   try {
+    const runtimeStage = mkdtempSync(join(root, 'release', '.enrollment-runtime-'));
+    const runtime = join(runtimeStage, 'enrollment-runtime');
+    prepareEnrollmentRuntime(root, runtime);
     const sourcePath = join(root, 'docs/corresponding-source.zip');
     const buildEnv = { ...process.env, CARGO_TARGET_DIR: join(root, 'src-tauri/target') };
     const sourceEnv = { ...buildEnv };
@@ -153,13 +157,13 @@ function buildRelease() {
     run('pwsh', ['-NoProfile', '-File', join(root, 'scripts/source-archive.ps1')], sourceEnv);
     // Keep the official override out of the checkout, source archive and release assets.
     const config = JSON.stringify({
-      bundle: { createUpdaterArtifacts: true },
+      bundle: { createUpdaterArtifacts: true, resources: { [runtime]: 'enrollment-runtime/' } },
       plugins: { updater: { pubkey: publicKey } },
     });
     const installerPath = join(buildEnv.CARGO_TARGET_DIR, target, 'release/bundle/nsis', `${tauri.productName}_${version}_x64-setup.exe`);
     const started = Date.now();
     run(process.execPath, [join(root, 'node_modules/@tauri-apps/cli/tauri.js'),
-      'build', '--ci', '--target', target, '--bundles', 'nsis', '--features', 'plugin-evaluation-submit', '--config', config, '--', '--locked'], buildEnv);
+      'build', '--ci', '--target', target, '--bundles', 'nsis', '--features', 'plugin-evaluation-submit,enrollment-plugin-host', '--config', config, '--', '--locked'], buildEnv);
     for (const artifact of [installerPath, `${installerPath}.sig`]) {
       if (!existsSync(artifact) || statSync(artifact).mtimeMs < started) {
         throw new Error(`The current Tauri build did not produce a fresh artifact: ${artifact}`);

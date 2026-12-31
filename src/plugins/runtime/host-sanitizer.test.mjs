@@ -41,3 +41,27 @@ test('view title visibility defaults to true and accepts explicit boolean values
 test('view title visibility rejects non-boolean values',()=>{
  assert.throws(()=>validatePluginView({protocol:1,title:'Courses',showTitle:'false',nodes:[]}),/插件视图协议无效/);
 });
+
+test('sortable lists retain identity and bound Unicode note length',()=>{
+ const item={id:'section',label:'Section',note:'😀'.repeat(25)};
+ const list={type:'sortable-list',id:'sections',items:[item],noteLimit:25};
+ assert.deepEqual(view(list),{...list,disabled:false});
+ assert.throws(()=>view({...list,items:[item,item]}),/无效条目/);
+ assert.throws(()=>view({...list,items:[{...item,note:item.note+'加'}]}),/无效条目/);
+ assert.throws(()=>view({...list,noteLimit:121}),/组件字段无效/);
+});
+
+test('datetime fields accept only the supported input type',()=>{
+ const field={type:'field',id:'start',label:'Start',value:'2026-12-31T12:00',inputType:'datetime-local'};
+ assert.equal(view(field).inputType,'datetime-local');
+ assert.throws(()=>view({...field,inputType:'file'}),/组件字段无效/);
+ assert.throws(()=>view({...field,multiline:true}),/组件字段无效/);
+});
+
+test('datetime display accepts only a representable epoch timestamp',()=>{
+ const timestamp={type:'datetime',label:'Ends',epochMs:0};
+ assert.deepEqual(view(timestamp),timestamp);
+ for(const epochMs of [null,'0',Infinity,1.5,8_640_000_000_000_001]){
+  assert.throws(()=>view({...timestamp,epochMs}),/组件字段无效/);
+ }
+});

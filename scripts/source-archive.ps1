@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets,[switch]$IncludeEvaluationSubmitPreviewAssets)
+param([string]$OutputPath, [switch]$IncludeOfflineEvaluationPreviewAssets,[switch]$IncludeEvaluationStagePreviewAssets,[switch]$IncludeEvaluationSubmitPreviewAssets,[switch]$IncludeEnrollmentPreviewAssets)
 # Only whitelisted source files; no logins, captures, .git, tools or build results.
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -8,8 +8,11 @@ $zipPath=if([string]::IsNullOrWhiteSpace($OutputPath)){"$root/docs/corresponding
 $fs=[IO.File]::Open($zipPath,[IO.FileMode]::Create); $zip=[IO.Compression.ZipArchive]::new($fs,[IO.Compression.ZipArchiveMode]::Create)
 $excludedRelativeRoots=@(
  'artifacts/evaluation-sample',
+ 'artifacts/course-enrollment-observer',
  'artifacts/captures',
  'artifacts/personal-captures',
+ 'src/enrollment',
+ 'docs/ENROLLMENT-REDACTION.md',
  'captures',
  'personal-captures'
 )
@@ -46,6 +49,7 @@ function AddVendorRust([string]$file){
 try {
  $names='.gitignore','.gitattributes','LICENSE','README.md','package.json','package-lock.json','playwright.config.ts','tsconfig.json','vite.config.ts','index.html','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','src-tauri/tauri.conf.json','src-tauri/tauri.netflow-preview.conf.json','src-tauri/tauri.evaluation-readonly-preview.conf.json','src-tauri/tauri.evaluation-stage-preview.conf.json'
  foreach($name in $names){AddSource "$root/$name"}
+ AddSource "$root/src-tauri/tauri.plugin-directory-preview.conf.json"
  if ($IncludeOfflineEvaluationPreviewAssets) {
   # These are the two signed distribution artifacts, not a directory of local inputs.
   foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
@@ -63,6 +67,14 @@ try {
   foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.0.whpkg') {
    AddSource "$root/src-tauri/plugin-evaluation-submit-preview/$name"
   }
+ }
+ if($IncludeEnrollmentPreviewAssets){
+  foreach($name in 'courses.json','prepare-catalog.mjs','smoke.mjs','package-r101.ps1','tauri.plugin-preview.json','README.md'){
+   AddSource "$root/enrollment-preview/$name"
+  }
+ }
+ foreach($name in 'live-school.cjs','live-school.test.cjs','live-navigation.cjs','live-navigation.test.cjs'){
+  AddSource "$root/enrollment-preview/$name"
  }
  foreach($dir in 'scripts','tests','src','src-tauri/src','src-tauri/capabilities','src-tauri/icons','docs'){
   if(!(Test-Path -LiteralPath "$root/$dir")){continue}

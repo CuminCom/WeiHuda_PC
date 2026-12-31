@@ -59,6 +59,8 @@ try {
 
 发版前核对 GitHub 的当前稳定版、目标 `v<VERSION>` 标签和本地源码快照。可用 `scripts/installer-release.mjs` 的 `verifyUpdaterSignature` 和当前公钥核对上一版安装包。用户确认上传后，以 `docs/RELEASE-<VERSION>.md` 为正文，将五件附件上传到同一份 GitHub Release 草稿。保持附件原名，使标签、`latest.json` 的 `version` 和清单内安装包地址一致。核对附件后发布并设为最新，再确认 `releases/latest/download/latest.json` 可公开读取，解析到同批签名安装包。
 
+从 v1.0.8 起，构建机使用 Node.js 官方 v24.18.0 Windows x64 发行版的 `node.exe` 和同版本的 `LICENSE`。默认校验当前进程的 `node.exe`，也可用 `WEIHUDA_ENROLLMENT_NODE_EXE` 指定。通过 `WEIHUDA_ENROLLMENT_NODE_LICENSE` 指定许可证文件，先按锁文件安装前端依赖。签名安装包随附这些文件和锁定版本的 Playwright。选课后台使用 Windows 上已有的 Microsoft Edge。
+
 发现新版后只显示「前往 GitHub 下载」时，先核对客户端是否为正式签名安装版，再核对最新稳定版的 `latest.json`、`windows-x86_64` 条目和安装包地址。检查和安装逻辑在 `src-tauri/src/updates.rs`，界面在 `src/ui/Updates.tsx`。
 
 更新器和 GitHub API 请求启用了 Reqwest/Tauri 的 `system-proxy` 特性，会按 Windows 系统代理配置访问 GitHub。浏览器扩展代理、仅作用于浏览器的代理配置和部分 TUN/分流规则不一定会被原生请求复用；验收时应在目标代理环境下确认「检查更新」能读到清单，并确认「下载并安装」能完成签名校验和覆盖安装。GitHub 页面仍保留为网络兼容性兜底，不应把它当作正常更新路径。

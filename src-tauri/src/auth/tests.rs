@@ -28,6 +28,7 @@ impl Fixture {
             plugins: None,
             evaluation_cache: Mutex::new(std::collections::HashMap::new()),
             evaluation_confirmations: Mutex::new(std::collections::HashMap::new()),
+            enrollment_plans: Default::default(),
         }
     }
 

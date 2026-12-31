@@ -26,3 +26,27 @@ for(const [mode,expected] of [['read-only',[]],['stage-only',['stageCourseEvalua
   assert.deepEqual(results.map(r=>r.ok),[true,expected.includes('stageCourseEvaluation'),expected.includes('submitEvaluationTask')]);
  });
 }
+
+test('draft and enrollment state calls do not release a pending plan confirmation',async()=>{
+ const read='campus.enrollment.read',submit='campus.enrollment.submit',storage='storage.local';
+ const busy=[],calls=[],results=[];
+ let confirm;
+ const bridge=new PluginHostBridge('fixture',new Set([render,read,submit,storage]),{
+  async invokePluginCapability(_id,_cap,operation){
+   calls.push(operation);
+   if(operation==='confirmPlan')return new Promise(resolve=>{confirm=resolve;});
+   return {};
+  }
+ },undefined,flag=>busy.push(flag));
+ const call=(capability,operation)=>bridge.handle({protocol:1,type:'plugin.capability.request',requestId:operation,capability,operation,payload:{}},value=>results.push(value),()=>{});
+ const plan=call(submit,'confirmPlan');
+ await call(read,'getState');
+ await call(storage,'saveDraft');
+ await call(read,'confirmPlan');
+ assert.deepEqual(calls,['confirmPlan','getState','saveDraft']);
+ assert.deepEqual(results.map(result=>result.ok),[true,true,false]);
+ assert.deepEqual(busy,[true]);
+ confirm({});
+ await plan;
+ assert.deepEqual(busy,[true,false]);
+});

@@ -1,6 +1,6 @@
 /** Versioned, structured-clone-safe protocol between the host and a plugin Worker. */
 export const PLUGIN_PROTOCOL_VERSION = 1 as const;
-export type PluginCapability = 'ui.render' | 'campus.evaluation.read' | 'campus.evaluation.write';
+export type PluginCapability = 'ui.render' | 'campus.evaluation.read' | 'campus.evaluation.write' | 'storage.local' | 'campus.enrollment.read' | 'campus.enrollment.submit';
 // Center-only grant; the Wasm protocol still uses the existing write capability.
 export type PluginCenterCapability = PluginCapability | 'campus.evaluation.stage';
 export type PluginPermissionMode = 'read' | 'write';
@@ -8,14 +8,17 @@ export interface PluginPermission { capability: PluginCenterCapability; mode: Pl
 export interface PluginCatalogEntry {
   id: string; version: string; name: string; summary: string; publisher: string; category: string;
   permissions: PluginPermission[]; signature: string; packageUrl?: string; wasmBytes?: Uint8Array;
+  minHostVersion?: string; incompatibility?: string; unsupportedPermissions?: string[];
 }
 export interface InstalledPlugin { id: string; name: string; version: string; enabled: boolean; grantedCapabilities: PluginCenterCapability[]; installedAt: string; lastError?: string }
 export interface PluginCenterSnapshot { catalog: PluginCatalogEntry[]; installed: InstalledPlugin[]; loading: boolean; error?: string; installedError?: string }
 export type PluginViewNode =
   | {type:'text'; text:string}
+  | {type:'datetime'; label:string; epochMs:number}
   | {type:'heading'; level:2|3; text:string}
   | {type:'button'; id:string; label:string; action:string; disabled?:boolean}
-  | {type:'field'; id:string; label:string; value:string; placeholder?:string; multiline?:boolean; disabled?:boolean}
+  | {type:'field'; id:string; label:string; value:string; placeholder?:string; multiline?:boolean; disabled?:boolean; inputType?:'datetime-local'}
+  | {type:'sortable-list'; id:string; items:Array<{id:string;label:string;note:string}>; noteLimit:number;disabled?:boolean}
   | {type:'select'; appearance?:'tiles'; id:string; label:string; value:string; options:Array<{label:string;value:string}>; disabled?:boolean}
   | {type:'checkbox'; id:string; label:string; checked:boolean; disabled?:boolean}
   | {type:'list'; items:PluginViewNode[]}
@@ -25,9 +28,11 @@ export type PluginViewNode =
   | {type:'notice'; tone:'info'|'success'|'warning'|'error'; text:string};
 export interface PluginViewDescription {protocol:typeof PLUGIN_PROTOCOL_VERSION; title:string; showTitle?:boolean; nodes:PluginViewNode[]}
 export type PluginEvaluationPreviewMode = 'read-only' | 'stage-only' | 'normal';
+export type PluginControlValue = string | boolean | {id:string;to:number} | {id:string;note:string} | {id:string} | {local:string;epochMs:number|null};
 export type PluginHostEvent =
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.init'; pluginId:string; grantedCapabilities:PluginCapability[]; input?:unknown}
-  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.ui.event'; eventId:string; controlId:string; action:string; value?:string|boolean}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.ui.event'; eventId:string; controlId:string; action:string; value?:PluginControlValue}
+  | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.capability.changed'; capability:PluginCapability}
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.capability.result'; requestId:string; ok:true; value:unknown}
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'host.capability.result'; requestId:string; ok:false; error:{code:string;message:string}};
 export type PluginWorkerEvent =
@@ -36,7 +41,7 @@ export type PluginWorkerEvent =
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'plugin.capability.request'; requestId:string; capability:PluginCapability; operation:string; payload:unknown}
   | {protocol:typeof PLUGIN_PROTOCOL_VERSION; type:'plugin.error'; code:string; message:string};
 /** Host-only adapter. Catalog, persistence, signature checks and native IPC are replaceable. */
-export interface PluginRuntimeContext {pluginId:string; enabled:boolean; grantedCapabilities:PluginCapability[]; wasmBytes:Uint8Array}
+export interface PluginRuntimeContext {pluginId:string; enabled:boolean; grantedCapabilities:PluginCapability[]; wasmBytes:Uint8Array; sessionGeneration?:number}
 export interface PluginCenterAdapter {
   listCatalog(): Promise<PluginCatalogEntry[]>;
   getInstalled(): Promise<InstalledPlugin[]>;
@@ -49,7 +54,7 @@ export interface PluginCenterAdapter {
   /** Legacy simulation adapter support. */
   getPreviewReadOnly?(): Promise<boolean>;
   /** Must independently authorize capability+operation; never accept arbitrary URLs or request details. */
-  invokePluginCapability(pluginId:string,capability:PluginCapability,operation:string,payload:unknown): Promise<unknown>;
+  invokePluginCapability(pluginId:string,capability:PluginCapability,operation:string,payload:unknown,sessionGeneration?:number): Promise<unknown>;
   setCapability?(pluginId:string,capability:PluginCenterCapability,granted:boolean,confirmed:true): Promise<InstalledPlugin>;
 }
 export const permissionLabel: Record<PluginCenterCapability,string> = {
@@ -57,4 +62,7 @@ export const permissionLabel: Record<PluginCenterCapability,string> = {
   'campus.evaluation.read':'读取当前账号可评价的教学任务与课程信息',
   'campus.evaluation.write':'按你的确认暂存评价并提交教学任务',
   'campus.evaluation.stage':'暂存课程评价（测试）',
+  'campus.enrollment.read':'读取本人选课信息',
+  'campus.enrollment.submit':'按你确认的计划提交选课',
+  'storage.local':'在本机保存此账号的插件草稿',
 };

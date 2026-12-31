@@ -1,10 +1,17 @@
-import type {PluginEvaluationPreviewMode, PluginCapability, PluginCenterAdapter, PluginHostEvent, PluginRuntimeContext, PluginViewDescription, PluginViewNode, PluginWorkerEvent} from '../center/types';
+import type {PluginEvaluationPreviewMode, PluginCapability, PluginCenterAdapter, PluginControlValue, PluginHostEvent, PluginRuntimeContext, PluginViewDescription, PluginViewNode, PluginWorkerEvent} from '../center/types';
 export interface RuntimeOptions {adapter:PluginCenterAdapter; onView:(view:PluginViewDescription)=>void; onError:(message:string)=>void; onReady?:()=>void; capabilityPolicy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean; onBusyChange?:(busy:boolean)=>void}
-const allowedOperations:Record<PluginCapability,ReadonlySet<string>>={'ui.render':new Set(['publishView']),'campus.evaluation.read':new Set(['listTasks','getTaskDetails']),'campus.evaluation.write':new Set(['stageCourseEvaluation','submitEvaluationTask'])};
+const allowedOperations:Record<PluginCapability,ReadonlySet<string>>={
+ 'ui.render':new Set(['publishView']),
+ 'campus.evaluation.read':new Set(['listTasks','getTaskDetails']),
+ 'campus.evaluation.write':new Set(['stageCourseEvaluation','submitEvaluationTask']),
+ 'storage.local':new Set(['loadDraft','saveDraft']),
+ 'campus.enrollment.read':new Set(['getState','verifyLogin']),
+ 'campus.enrollment.submit':new Set(['confirmPlan','cancelPlan']),
+};
 export function evaluationPreviewAllows(mode:PluginEvaluationPreviewMode, capability:PluginCapability, operation:string){
  return capability!=='campus.evaluation.write'||mode==='normal'||(mode==='stage-only'&&operation==='stageCourseEvaluation');
 }
-const supportedNodes=new Set(['text','heading','button','field','select','checkbox','list','table','actions','dialog','notice']);
+const supportedNodes=new Set(['text','datetime','heading','button','field','sortable-list','select','checkbox','list','table','actions','dialog','notice']);
 function validTable(raw:Record<string,any>){
  if(!Array.isArray(raw.headers)||raw.headers.length===0||raw.headers.length>32||!raw.headers.every((header:unknown)=>typeof header==='string')||!Array.isArray(raw.rows)||raw.rows.length>200)return false;
  const all=raw.selectAll;
@@ -22,9 +29,20 @@ export function validatePluginView(value:unknown):PluginViewDescription {
   if(!record(raw)||typeof raw.type!=='string'||!supportedNodes.has(raw.type))throw new Error('插件请求了不支持的界面组件。');
   switch(raw.type){
    case'text':if(typeof raw.text==='string')return{type:'text',text:limit(raw.text)};break;
+   case'datetime':if(str(raw.label)&&Number.isSafeInteger(raw.epochMs)&&Math.abs(raw.epochMs)<=8_640_000_000_000_000)return{type:'datetime',label:raw.label,epochMs:raw.epochMs};break;
    case'heading':if((raw.level===2||raw.level===3)&&typeof raw.text==='string')return{type:'heading',level:raw.level,text:limit(raw.text)};break;
    case'button':if(str(raw.id)&&str(raw.label)&&str(raw.action))return{type:'button',id:limit(raw.id),label:limit(raw.label),action:limit(raw.action),disabled:raw.disabled===true};break;
-   case'field':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string')return{type:'field',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),placeholder:typeof raw.placeholder==='string'?limit(raw.placeholder):undefined,multiline:raw.multiline===true,disabled:raw.disabled===true};break;
+   case'field':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string'&&(raw.inputType===undefined||(raw.inputType==='datetime-local'&&raw.multiline!==true)))return{type:'field',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),placeholder:typeof raw.placeholder==='string'?limit(raw.placeholder):undefined,multiline:raw.multiline===true,disabled:raw.disabled===true,...(raw.inputType==='datetime-local'?{inputType:'datetime-local' as const}:{})};break;
+   case'sortable-list':{
+    if(!str(raw.id)||!raw.id||!Array.isArray(raw.items)||raw.items.length>50||!Number.isInteger(raw.noteLimit)||raw.noteLimit<1||raw.noteLimit>120)break;
+    const ids=new Set<string>();
+    const items=raw.items.map(item=>{
+     if(!record(item)||!str(item.id)||!item.id||ids.has(item.id)||!str(item.label)||typeof item.note!=='string'||Array.from(item.note).length>raw.noteLimit)throw new Error('可排序列表含无效条目。');
+     ids.add(item.id);
+     return {id:item.id,label:item.label,note:item.note};
+    });
+    return {type:'sortable-list',id:raw.id,items,noteLimit:raw.noteLimit,disabled:raw.disabled===true};
+   }
    case'select':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string'&&Array.isArray(raw.options)&&raw.options.length<=100&&raw.options.every(option=>record(option)&&typeof option.label==='string'&&typeof option.value==='string'))return{type:'select',appearance:raw.appearance==='tiles'?'tiles':undefined,id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),options:raw.options.map(option=>({label:limit(option.label),value:limit(option.value)})),disabled:raw.disabled===true};break;
    case'checkbox':if(str(raw.id)&&str(raw.label)&&typeof raw.checked==='boolean')return{type:'checkbox',id:limit(raw.id),label:limit(raw.label),checked:raw.checked,disabled:raw.disabled===true};break;
    case'list':if(Array.isArray(raw.items))return{type:'list',items:visit(raw.items,depth+1)};break;
@@ -37,7 +55,8 @@ export function validatePluginView(value:unknown):PluginViewDescription {
  });};return{protocol:1,title:limit(value.title),showTitle:value.showTitle??true,nodes:visit(value.nodes)};
 }
 export class PluginHostBridge {
- constructor(private pluginId:string,private grants:ReadonlySet<PluginCapability>,private adapter:PluginCenterAdapter,private policy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean,private onBusyChange?:(busy:boolean)=>void,private active:()=>boolean=()=>true){ }
+ private busyRequests=0;
+ constructor(private pluginId:string,private grants:ReadonlySet<PluginCapability>,private adapter:PluginCenterAdapter,private policy?:(capability:PluginCapability,operation:string,payload:unknown)=>boolean,private onBusyChange?:(busy:boolean)=>void,private active:()=>boolean=()=>true,private sessionGeneration?:number){ }
  async handle(raw:unknown,post:(message:PluginHostEvent)=>void,onView:(view:PluginViewDescription)=>void,onReady?:()=>void){
   if(!record(raw)||raw.protocol!==1)throw new Error('插件消息版本不受支持。');const event=raw as PluginWorkerEvent;
   if(event.type==='plugin.ready'){onReady?.();return;}if(event.type==='plugin.error')throw new Error(limit(event.message));
@@ -47,12 +66,13 @@ export class PluginHostBridge {
   if(!this.allowed(capability,operation,payload)){post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:'CAPABILITY_DENIED',message:'该插件未获准执行此操作。'}});return;}
   const withinScope=capability!=='campus.evaluation.write'||(record(payload)&&typeof payload.taskId==='string'&&typeof payload.batchId==='string'&&Array.isArray(payload.courseIds)&&payload.courseIds.every(id=>typeof id==='string')&&(operation==='submitEvaluationTask'||(typeof payload.courseId==='string'&&payload.courseIds.includes(payload.courseId))));
   if(!withinScope){post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:'CAPABILITY_DENIED',message:'评教写入请求超出已选课程批次范围。'}});return;}
-  this.onBusyChange?.(true);
+  const foreground=capability!=='storage.local'&&(capability!=='campus.enrollment.read'||operation!=='getState');
+  if(foreground&&this.busyRequests++===0)this.onBusyChange?.(true);
   try{
    if(!this.active())return;
-   const value=await this.adapter.invokePluginCapability(this.pluginId,capability,operation,payload);if(!this.active())return;post({protocol:1,type:'host.capability.result',requestId,ok:true,value});}
+   const value=await this.adapter.invokePluginCapability(this.pluginId,capability,operation,payload,this.sessionGeneration);if(!this.active())return;post({protocol:1,type:'host.capability.result',requestId,ok:true,value});}
   catch(error){if(!this.active())return;const message=typeof error==='string'?error:error instanceof Error?error.message:'宿主能力调用失败。';const stopped='evaluation-write-stopped:';if(capability==='campus.evaluation.write'&&message.startsWith(stopped))throw new Error(message.slice(stopped.length).trim());const cancelled=message.startsWith('evaluation-confirm-cancelled:');post({protocol:1,type:'host.capability.result',requestId,ok:false,error:{code:cancelled?'USER_CANCELLED':'CAPABILITY_FAILED',message:cancelled?message.slice('evaluation-confirm-cancelled:'.length).trim():message}});}
-  finally{if(this.active())this.onBusyChange?.(false);}
+  finally{if(foreground&&--this.busyRequests===0&&this.active())this.onBusyChange?.(false);}
  }
  private allowed(capability:unknown,operation:string,payload:unknown){return isCapability(capability)&&this.grants.has(capability)&&typeof operation==='string'&&allowedOperations[capability].has(operation)&&(!this.policy||this.policy(capability,operation,payload));}
 }
@@ -62,17 +82,24 @@ export class WasmPluginRuntime {
  async start(context:PluginRuntimeContext,input?:unknown){
   if(this.worker)throw new Error('插件运行时已启动。');if(context.pluginId.length>128||context.wasmBytes.byteLength===0||context.wasmBytes.byteLength>16*1024*1024)throw new Error('插件包无效或超出大小限制。');if(!context.enabled)throw new Error('插件未启用。');if(!context.grantedCapabilities.includes('ui.render'))throw new Error('插件缺少界面显示权限。');
   const wasmBuffer=new Uint8Array(context.wasmBytes).buffer;validateWasmMemoryLimit(context.wasmBytes);const module=await WebAssembly.compile(wasmBuffer);const imports=WebAssembly.Module.imports(module);const allowedImports=new Set(['emit','read_input','write_output']);if(imports.some(item=>item.module!=='whuda_host'||item.kind!=='function'||!allowedImports.delete(item.name))||allowedImports.size!==0)throw new Error('Wasm 包引用了未允许或不完整的 ABI。');const exports=WebAssembly.Module.exports(module);for(const required of ['memory','alloc','plugin_start','on_host_message'])if(!exports.some(item=>item.name===required))throw new Error('Wasm 包缺少 ABI v1 导出：'+required);
-  this.closed=false;this.worker=new Worker(new URL('./wasm-worker.ts',import.meta.url),{type:'module'});this.bridge=new PluginHostBridge(context.pluginId,new Set(context.grantedCapabilities),this.options.adapter,this.options.capabilityPolicy,this.options.onBusyChange,()=>!this.closed);const worker=this.worker;
-  worker.onmessage=event=>{if(this.closed)return;this.clearWatchdog();void this.bridge?.handle(event.data,message=>{worker.postMessage({protocol:1,type:'runtime.ui',event:message});this.armWatchdog();},this.options.onView,this.options.onReady).catch(error=>this.fail(error));};worker.onerror=event=>this.fail(new Error(event.message||'插件 Worker 发生错误。'));this.armWatchdog();
+  if(this.closed)return;
+  this.worker=new Worker(new URL('./wasm-worker.ts',import.meta.url),{type:'module'});this.bridge=new PluginHostBridge(context.pluginId,new Set(context.grantedCapabilities),this.options.adapter,this.options.capabilityPolicy,this.options.onBusyChange,()=>!this.closed,context.sessionGeneration);const worker=this.worker;
+  worker.onmessage=event=>{if(this.closed)return;this.clearWatchdog();if(event.data?.type==='runtime.dispatched')return;void this.bridge?.handle(event.data,message=>{worker.postMessage({protocol:1,type:'runtime.ui',event:message});this.armWatchdog();},this.options.onView,this.options.onReady).catch(error=>this.fail(error));};worker.onerror=event=>this.fail(new Error(event.message||'插件 Worker 发生错误。'));this.armWatchdog();
   const wasmBytes=context.wasmBytes.slice().buffer;worker.postMessage({protocol:1,type:'runtime.start',pluginId:context.pluginId,grantedCapabilities:context.grantedCapabilities,input,wasmBytes},[wasmBytes]);
  }
- sendUiEvent(controlId:string,action:string,value?:string|boolean){if(!this.worker||this.closed)throw new Error('插件运行时未启动。');const eventId=`ui-${++this.seq}`;const event:PluginHostEvent={protocol:1,type:'host.ui.event',eventId,controlId,action,value};this.worker.postMessage({protocol:1,type:'runtime.ui',event});this.armWatchdog();}
+ sendUiEvent(controlId:string,action:string,value?:PluginControlValue){if(!this.worker||this.closed)throw new Error('插件运行时未启动。');const eventId=`ui-${++this.seq}`;const event:PluginHostEvent={protocol:1,type:'host.ui.event',eventId,controlId,action,value};this.worker.postMessage({protocol:1,type:'runtime.ui',event});this.armWatchdog();}
+ notifyCapabilityChanged(capability:PluginCapability){
+  if(!this.worker||this.closed||this.watchdog!==undefined)return;
+  const event:PluginHostEvent={protocol:1,type:'host.capability.changed',capability};
+  this.worker.postMessage({protocol:1,type:'runtime.ui',event});
+  this.armWatchdog();
+ }
  stop(){this.closed=true;this.clearWatchdog();this.worker?.terminate();this.worker=undefined;this.bridge=undefined;}
  private armWatchdog(){this.clearWatchdog();this.watchdog=globalThis.setTimeout(()=>this.fail(new Error('插件运行超时，已停止该插件。')),35_000);}
  private clearWatchdog(){if(this.watchdog!==undefined){clearTimeout(this.watchdog);this.watchdog=undefined;}}
  private fail(error:unknown){this.options.onBusyChange?.(false);this.options.onError(error instanceof Error?error.message:'插件运行失败。');this.stop();}
 }
-const str=(v:unknown):v is string=>typeof v==='string'&&v.length<=512;const limit=(v:string)=>v.slice(0,4000);const record=(v:unknown):v is Record<string,any>=>typeof v==='object'&&v!==null&&!Array.isArray(v);const isCapability=(v:unknown):v is PluginCapability=>v==='ui.render'||v==='campus.evaluation.read'||v==='campus.evaluation.write';
+const str=(v:unknown):v is string=>typeof v==='string'&&v.length<=512;const limit=(v:string)=>v.slice(0,4000);const record=(v:unknown):v is Record<string,any>=>typeof v==='object'&&v!==null&&!Array.isArray(v);const isCapability=(v:unknown):v is PluginCapability=>typeof v==='string'&&Object.hasOwn(allowedOperations,v);
 
 
 /** Require a single bounded, non-shared wasm32 memory before compiling untrusted modules. */

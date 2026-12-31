@@ -16,6 +16,7 @@ const shapes = {
   book: <><path d="M3 4.5c3-.6 6-.6 9 1.8 3-2.4 6-2.4 9-1.8v14c-3-.6-6-.6-9 1.8-3-2.4-6-2.4-9-1.8Zm9 1.8v14"/></>,
   pin: <><path d="M19 9c0 5-7 12-7 12S5 14 5 9a7 7 0 0 1 14 0Z"/><circle cx="12" cy="9" r="2.4"/></>,
   close: <path d="m6 6 12 12M18 6 6 18"/>,
+  pencil: <path d="m14.5 5.5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12L4 20Z"/>,
   info: <><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></>,
   display: <><rect x="2.5" y="3.5" width="19" height="13.5" rx="2"/><path d="M12 17v3.5m-4.5 0h9"/></>,
   dots: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,

@@ -10,7 +10,15 @@ function writeOutput(ptr:number,length:number){if(!memory||ptr<0||length<0||leng
 self.onmessage=async(event:MessageEvent<RuntimeStart|RuntimeUi>)=>{
   const message=event.data;
   if(message.protocol!==1)return;
-  if(message.type==='runtime.ui'){dispatch(message.event);return;}
+  if(message.type==='runtime.ui'){
+    try {
+      dispatch(message.event);
+      postMessage({protocol:1,type:'runtime.dispatched'});
+    } catch (error) {
+      postMessage({protocol:1,type:'plugin.error',code:'WASM_EVENT_FAILED',message:error instanceof Error?error.message:'插件响应操作失败。'});
+    }
+    return;
+  }
   if(message.type!=='runtime.start')return;
   try{
     startInput=message.input;

@@ -30,6 +30,7 @@ const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = MAX_MODULE_BYTES as usize + MAX_MANIFEST_BYTES as usize + 16;
 const MAX_REDIRECTS: usize = 5;
 const CATALOG_URL: &str = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/latest/download/plugin-catalog.json";
+const DIRECTORY_URL: &str = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/plugin-directory/plugin-catalog-v2.json";
 // The asset selection is intentionally ordered. If callers pass multiple build
 // features, read-only wins, then stage-only, then submit-preview.
 #[cfg(feature = "plugin-offline-preview")]
@@ -39,16 +40,27 @@ const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-evaluation-stag
 #[cfg(all(not(feature = "plugin-offline-preview"), not(feature = "plugin-evaluation-stage-preview"), feature = "plugin-evaluation-submit-preview"))]
 const OFFLINE_PREVIEW_CATALOG: &[u8] = include_bytes!("../plugin-evaluation-submit-preview/plugin-catalog.json");
 #[cfg(feature = "plugin-offline-preview")]
-const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-offline-preview/hnu-course-evaluation-1.0.0.whpkg");
+const OFFLINE_PREVIEW_PACKAGES: &[(&str, &[u8])] = &[("hnu-course-evaluation", include_bytes!("../plugin-offline-preview/hnu-course-evaluation-1.0.0.whpkg"))];
 #[cfg(all(not(feature = "plugin-offline-preview"), feature = "plugin-evaluation-stage-preview"))]
-const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-stage-preview/hnu-course-evaluation-1.0.3.whpkg");
+const OFFLINE_PREVIEW_PACKAGES: &[(&str, &[u8])] = &[("hnu-course-evaluation", include_bytes!("../plugin-evaluation-stage-preview/hnu-course-evaluation-1.0.3.whpkg"))];
 #[cfg(all(not(feature = "plugin-offline-preview"), not(feature = "plugin-evaluation-stage-preview"), feature = "plugin-evaluation-submit-preview"))]
-const OFFLINE_PREVIEW_PACKAGE: &[u8] = include_bytes!("../plugin-evaluation-submit-preview/hnu-course-evaluation-1.0.0.whpkg");
-#[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
+const OFFLINE_PREVIEW_PACKAGES: &[(&str, &[u8])] = &[("hnu-course-evaluation", include_bytes!("../plugin-evaluation-submit-preview/hnu-course-evaluation-1.0.0.whpkg"))];
+#[cfg(all(test, any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview")))]
 const OFFLINE_PREVIEW_PLUGIN_ID: &str = "hnu-course-evaluation";
 const PACKAGE_MAGIC: &[u8; 8] = b"WHPKG1\0\0";
 const ABI_V1: u32 = 1;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[path = "plugin_directory.rs"]
+mod plugin_directory;
+pub use plugin_directory::{DirectoryEntry, DirectoryManifest};
+use plugin_directory::SignedDirectory;
+
+pub struct PluginDirectory {
+    pub entries: Vec<DirectoryEntry>,
+    installable: Vec<CatalogEntry>,
+    expires_at: i64,
+}
 
 /// A capability is a named host operation, never a URL, HTTP method, or
 /// credential forwarding permission. Unknown strings are rejected.
@@ -59,6 +71,9 @@ pub enum Capability {
     EvaluationRead,
     EvaluationStage,
     EvaluationSubmit,
+    EnrollmentRead,
+    EnrollmentSubmit,
+    StorageLocal,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -71,6 +86,69 @@ pub struct Manifest {
     pub abi: u32,
     pub module_sha256: String,
     pub permissions: BTreeSet<Capability>,
+}
+
+impl Capability {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ui => "ui",
+            Self::EvaluationRead => "evaluation_read",
+            Self::EvaluationStage => "evaluation_stage",
+            Self::EvaluationSubmit => "evaluation_submit",
+            Self::EnrollmentRead => "enrollment_read",
+            Self::EnrollmentSubmit => "enrollment_submit",
+            Self::StorageLocal => "storage_local",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ui" => Some(Self::Ui),
+            "evaluation_read" => Some(Self::EvaluationRead),
+            "evaluation_stage" => Some(Self::EvaluationStage),
+            "evaluation_submit" => Some(Self::EvaluationSubmit),
+            "enrollment_read" => Some(Self::EnrollmentRead),
+            "enrollment_submit" => Some(Self::EnrollmentSubmit),
+            "storage_local" => Some(Self::StorageLocal),
+            _ => None,
+        }
+    }
+}
+
+impl DirectoryManifest {
+    pub fn known_permissions(&self) -> BTreeSet<Capability> {
+        self.permissions.iter().filter_map(|item| Capability::from_name(item)).collect()
+    }
+
+    fn to_supported_manifest(&self, supported: &[Capability]) -> Option<Manifest> {
+        let permissions = self.known_permissions();
+        if permissions.len() != self.permissions.len()
+            || permissions.iter().any(|permission| !supported.contains(permission))
+        {
+            return None;
+        }
+        let manifest = Manifest {
+            format: self.format, id: self.id.clone(), name: self.name.clone(),
+            version: self.version.clone(), abi: self.abi, module_sha256: self.module_sha256.clone(),
+            permissions,
+        };
+        validate_manifest(&manifest).ok().map(|()| manifest)
+    }
+}
+
+impl DirectoryEntry {
+    pub fn from_legacy(entry: CatalogEntry) -> Self {
+        let CatalogEntry {manifest, publisher, summary, category, package_sha256, package_url} = entry;
+        let Manifest {format, id, name, version, abi, module_sha256, permissions} = manifest;
+        Self {
+            manifest: DirectoryManifest {
+                format, id, name, version, abi, module_sha256,
+                permissions: permissions.iter().map(|permission| permission.name().to_owned()).collect(),
+            },
+            min_host_version: "1.0.0".into(), publisher, summary, category, package_sha256, package_url,
+            incompatibility: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -143,6 +221,8 @@ pub enum StoreError {
     UnauthorizedCapability,
     Network,
     CatalogUnavailable,
+    AlreadyInstalled,
+    OlderPackage,
     Snapshot,
 }
 
@@ -156,6 +236,8 @@ impl std::fmt::Display for StoreError {
             Self::UnauthorizedCapability => f.write_str("plugin capability is not authorized"),
             Self::Network => f.write_str("plugin download failed"),
             Self::CatalogUnavailable => f.write_str("plugin-catalog-unavailable: 官方插件目录尚未发布。"),
+            Self::AlreadyInstalled => f.write_str("插件已安装。请从插件中心选择更新或重新安装。"),
+            Self::OlderPackage => f.write_str("目录版本早于已安装版本，已保留当前插件。"),
             Self::Snapshot => f.write_str("plugin snapshot I/O failed"),
         }
     }
@@ -265,6 +347,56 @@ impl PluginStore {
         self.verify_catalog(&bytes, now_unix)
     }
 
+    pub async fn fetch_directory(&self, now_unix: i64, host_version: &str, max_abi: u32, supported: &[Capability]) -> Result<PluginDirectory, StoreError> {
+        #[cfg(feature = "plugin-directory-preview")]
+        let bytes = read_preview_asset(&preview_asset_dir()?, "plugin-catalog-v2.json", MAX_CATALOG_BYTES)?;
+        #[cfg(not(feature = "plugin-directory-preview"))]
+        let bytes = match fetch_bounded(DIRECTORY_URL, MAX_CATALOG_BYTES, false).await {
+            Ok(bytes) => bytes,
+            Err(StoreError::CatalogUnavailable) => {
+                let legacy = self.fetch_catalog(now_unix).await?;
+                return compatible_directory(legacy.entries.into_iter().map(DirectoryEntry::from_legacy).collect(), legacy.expires_at, host_version, max_abi, supported);
+            }
+            Err(error) => return Err(error),
+        };
+        self.verify_directory_catalog(&bytes, now_unix, host_version, max_abi, supported)
+    }
+
+    fn verify_directory_catalog(&self, bytes: &[u8], now_unix: i64, host_version: &str, max_abi: u32, supported: &[Capability]) -> Result<PluginDirectory, StoreError> {
+        if bytes.is_empty() || bytes.len() > MAX_CATALOG_BYTES {
+            return Err(StoreError::InvalidPackage("catalog size"));
+        }
+        let catalog: SignedDirectory = serde_json::from_slice(bytes)
+            .map_err(|_| StoreError::InvalidPackage("catalog JSON"))?;
+        catalog.payload.validate(now_unix).map_err(StoreError::InvalidPackage)?;
+        let signature = decode_base64url(&catalog.signature).ok_or(StoreError::InvalidSignature)?;
+        let payload = catalog.payload.signature_bytes().map_err(|_| StoreError::InvalidPackage("catalog serialization"))?;
+        if signature.len() != 64 || !self.trusted_keys.iter().any(|key| {
+            UnparsedPublicKey::new(&ED25519, key).verify(&payload, &signature).is_ok()
+        }) {
+            return Err(StoreError::InvalidSignature);
+        }
+        compatible_directory(catalog.payload.entries, catalog.payload.expires_at, host_version, max_abi, supported)
+    }
+
+    pub async fn download_directory_and_install(&self, directory: &PluginDirectory, id: &str, preserve_state: bool) -> Result<(), StoreError> {
+        validate_id(id)?;
+        if directory.expires_at <= system_epoch()? {
+            return Err(StoreError::InvalidPackage("catalog expired"));
+        }
+        let entry = directory.installable.iter().find(|entry| entry.manifest.id == id)
+            .ok_or(StoreError::UnknownPlugin)?;
+        #[cfg(feature = "plugin-directory-preview")]
+        let package_bytes = read_preview_package(&preview_asset_dir()?, entry)?;
+        #[cfg(not(feature = "plugin-directory-preview"))]
+        let package_bytes = fetch_bounded(&entry.package_url, MAX_PACKAGE_BYTES, true).await?;
+        let package = self.verify_catalog_package(&package_bytes, entry)?;
+        if directory.expires_at <= system_epoch()? {
+            return Err(StoreError::InvalidPackage("catalog expired"));
+        }
+        self.install_with_state(&package, preserve_state)
+    }
+
     /// Verify the fixed, signed preview catalog embedded at build time.
     ///
     /// The asset is compiled into the preview binary; this method accepts no
@@ -279,40 +411,26 @@ impl PluginStore {
     #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
     pub fn install_offline_preview(&self, now_unix: i64, id: &str, preserve_state: bool) -> Result<(), StoreError> {
         validate_id(id)?;
-        if id != OFFLINE_PREVIEW_PLUGIN_ID {
-            return Err(StoreError::UnknownPlugin);
-        }
         let catalog = self.offline_preview_catalog(now_unix)?;
         let entry = catalog.entries.iter().find(|entry| entry.manifest.id == id)
             .ok_or(StoreError::UnknownPlugin)?;
-        if hex_lower(digest(&SHA256, OFFLINE_PREVIEW_PACKAGE).as_ref()) != entry.package_sha256 {
+        let package_bytes = OFFLINE_PREVIEW_PACKAGES.iter().find(|(plugin_id, _)| *plugin_id == id)
+            .map(|(_, bytes)| *bytes).ok_or(StoreError::UnknownPlugin)?;
+        let package = self.verify_catalog_package(package_bytes, entry)?;
+        self.install_with_state(&package, preserve_state)
+    }
+
+    fn verify_catalog_package(&self, bytes: &[u8], entry: &CatalogEntry) -> Result<VerifiedPackage, StoreError> {
+        if hex_lower(digest(&SHA256, bytes).as_ref()) != entry.package_sha256 {
             return Err(StoreError::InvalidPackage("package digest"));
         }
-        let (manifest_json, module) = decode_package(OFFLINE_PREVIEW_PACKAGE)?;
+        let (manifest_json, module) = decode_package(bytes)?;
         let signed: SignedManifest = serde_json::from_slice(&manifest_json)
             .map_err(|_| StoreError::InvalidPackage("manifest JSON"))?;
         if signed.manifest != entry.manifest {
             return Err(StoreError::InvalidPackage("catalog manifest mismatch"));
         }
-        let package = self.verify_bytes(&manifest_json, module)?;
-        self.install_with_state(&package, preserve_state)
-    }
-
-    /// Download a signed catalog entry and install its verified package atomically.
-    pub async fn download_and_install(&self, catalog: &SignedCatalog, id: &str, preserve_state: bool) -> Result<(), StoreError> {
-        validate_id(id)?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| StoreError::InvalidPackage("system clock"))?.as_secs() as i64;
-        let serialized = serde_json::to_vec(catalog).map_err(|_| StoreError::InvalidPackage("catalog serialization"))?;
-        let verified_catalog = self.verify_catalog(&serialized, now)?;
-        let entry = verified_catalog.entries.iter().find(|entry| entry.manifest.id == id).ok_or(StoreError::UnknownPlugin)?;
-        let bytes = fetch_bounded(&entry.package_url, MAX_PACKAGE_BYTES, true).await?;
-        if hex_lower(digest(&SHA256, &bytes).as_ref()) != entry.package_sha256 { return Err(StoreError::InvalidPackage("package digest")); }
-        let (manifest_json, module) = decode_package(&bytes)?;
-        let signed: SignedManifest = serde_json::from_slice(&manifest_json).map_err(|_| StoreError::InvalidPackage("manifest JSON"))?;
-        if signed.manifest != entry.manifest { return Err(StoreError::InvalidPackage("catalog manifest mismatch")); }
-        let package = self.verify_bytes(&manifest_json, module)?;
-        self.install_with_state(&package, preserve_state)
+        self.verify_bytes(&manifest_json, module)
     }
 
     /// Validate a directory package containing plugin.json and plugin.wasm.
@@ -394,6 +512,13 @@ impl PluginStore {
             let state = if preserve_state {
                 if !target.exists() { return Err(StoreError::UnknownPlugin); }
                 let (old_manifest, mut state, _) = self.read_verified_module(&package.manifest.id)?;
+                let installed = semver::Version::parse(&old_manifest.version)
+                    .map_err(|_| StoreError::InvalidPackage("installed plugin version"))?;
+                let candidate = semver::Version::parse(&package.manifest.version)
+                    .map_err(|_| StoreError::InvalidPackage("plugin version"))?;
+                if candidate.cmp_precedence(&installed).is_lt() {
+                    return Err(StoreError::OlderPackage);
+                }
                 state.granted_permissions.retain(|capability| {
                     old_manifest.permissions.contains(capability) && package.manifest.permissions.contains(capability)
                 });
@@ -401,6 +526,7 @@ impl PluginStore {
                 state.initial_grants_applied = true;
                 state
             } else {
+                if target.exists() { return Err(StoreError::AlreadyInstalled); }
                 let granted_permissions = package.manifest.permissions.iter()
                     .filter(|capability| **capability == Capability::Ui).cloned().collect();
                 PluginState { id: package.manifest.id.clone(), enabled: false, initial_grants_applied: false, granted_permissions }
@@ -413,7 +539,7 @@ impl PluginStore {
                 if had_target { let _ = fs::rename(&backup, &target); }
                 return Err(StoreError::Io(error));
             }
-            if had_target { fs::remove_dir_all(backup)?; }
+            if had_target { let _ = fs::remove_dir_all(backup); }
             Ok(())
         })();
         if result.is_err() { let _ = fs::remove_dir_all(staging); }
@@ -582,6 +708,8 @@ impl PluginStore {
         self.verify_installed_signature(&signed)?;
         if !state.enabled || !signed.manifest.permissions.contains(&capability)
             || !state.granted_permissions.contains(&capability)
+            || (capability == Capability::EnrollmentSubmit
+                && !state.granted_permissions.contains(&Capability::EnrollmentRead))
         { return Err(StoreError::UnauthorizedCapability); }
         Ok(())
     }
@@ -616,18 +744,80 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), StoreError> {
     {
         return Err(StoreError::InvalidPackage("evaluation write permission requires evaluation_read"));
     }
+    let enrollment_read = manifest.permissions.contains(&Capability::EnrollmentRead);
+    let enrollment_submit = manifest.permissions.contains(&Capability::EnrollmentSubmit);
+    if enrollment_submit && !enrollment_read {
+        return Err(StoreError::InvalidPackage("enrollment write permission requires enrollment_read"));
+    }
     Ok(())
 }
 
-fn is_release_asset_url(url: &url::Url) -> bool {
-    if url.scheme() != "https" || url.host_str() != Some("github.com")
-        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
-        || url.query().is_some() || url.fragment().is_some() { return false; }
-    let mut parts = url.path().split('/');
-    matches!((parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(""), Some("CuminCom"), Some("WeiHuda_PC_Plugins"), Some("releases"), Some("download"), Some(tag), Some(asset))
-        if !tag.is_empty() && !asset.is_empty() && !asset.contains('/'))
+fn compatible_directory(mut entries: Vec<DirectoryEntry>, expires_at: i64, host_version: &str, max_abi: u32, supported: &[Capability]) -> Result<PluginDirectory, StoreError> {
+    let host_version = semver::Version::parse(host_version).map_err(|_| StoreError::InvalidPackage("host version"))?;
+    let mut installable = Vec::new();
+    for entry in &mut entries {
+        let minimum = semver::Version::parse(&entry.min_host_version).map_err(|_| StoreError::InvalidPackage("catalog host version"))?;
+        if host_version < minimum {
+            entry.incompatibility = Some(format!("需要微湖大 v{} 或更新版本。", entry.min_host_version));
+        } else if entry.manifest.abi > max_abi {
+            entry.incompatibility = Some("当前客户端不支持此插件的界面协议。".into());
+        } else if let Some(manifest) = entry.manifest.to_supported_manifest(supported) {
+            installable.push(CatalogEntry {
+                manifest, publisher: entry.publisher.clone(), summary: entry.summary.clone(), category: entry.category.clone(),
+                package_sha256: entry.package_sha256.clone(), package_url: entry.package_url.clone(),
+            });
+        } else {
+            entry.incompatibility = Some("当前客户端不支持此插件所需的权限或清单格式。".into());
+        }
+    }
+    Ok(PluginDirectory { entries, installable, expires_at })
 }
+
+fn system_epoch() -> Result<i64, StoreError> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64).map_err(|_| StoreError::InvalidPackage("system clock"))
+}
+
+#[cfg(feature = "plugin-directory-preview")]
+fn preview_asset_dir() -> Result<PathBuf, StoreError> {
+    let exe = std::env::current_exe()?;
+    let parent = exe.parent().ok_or(StoreError::InvalidPackage("preview executable location"))?;
+    Ok(parent.join("plugin-directory"))
+}
+
+#[cfg(feature = "plugin-directory-preview")]
+fn read_preview_asset(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8>, StoreError> {
+    if !fs::symlink_metadata(directory)?.file_type().is_dir() {
+        return Err(StoreError::InvalidPackage("preview asset directory"));
+    }
+    let path = directory.join(name);
+    require_regular_file(&path)?;
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    if length == 0 || length > limit as u64 {
+        return Err(StoreError::InvalidPackage("preview asset size"));
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(StoreError::InvalidPackage("preview asset size changed while reading"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "plugin-directory-preview")]
+fn read_preview_package(directory: &Path, entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
+    let name = entry.package_url.rsplit('/').next().unwrap_or_default();
+    if !name.ends_with(".whpkg")
+        || !name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+    {
+        return Err(StoreError::InvalidPackage("preview package filename"));
+    }
+    read_preview_asset(directory, name, MAX_PACKAGE_BYTES)
+}
+
+use plugin_directory::release_asset_url as is_release_asset_url;
 
 fn is_redirect_url(url: &url::Url) -> bool {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some() || url.fragment().is_some() { return false; }
@@ -640,7 +830,11 @@ fn is_redirect_url(url: &url::Url) -> bool {
 
 async fn fetch_bounded(initial: &str, limit: usize, package: bool) -> Result<Vec<u8>, StoreError> {
     let mut current = url::Url::parse(initial).map_err(|_| StoreError::InvalidPackage("download URL"))?;
-    let allowed_initial = if package { is_release_asset_url(&current) } else { current.as_str() == CATALOG_URL };
+    let allowed_initial = if package {
+        is_release_asset_url(&current)
+    } else {
+        matches!(current.as_str(), CATALOG_URL | DIRECTORY_URL)
+    };
     if !allowed_initial { return Err(StoreError::InvalidPackage("download origin")); }
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(45)).build().map_err(|_| StoreError::Network)?;
     for hop in 0..=MAX_REDIRECTS {
@@ -798,8 +992,12 @@ mod tests {
     ];
 
     fn signed_fixture(key: &ring::signature::Ed25519KeyPair, module: &[u8], permissions: &[Capability]) -> Vec<u8> {
+        signed_fixture_version(key, module, permissions, "1.0.0")
+    }
+
+    fn signed_fixture_version(key: &ring::signature::Ed25519KeyPair, module: &[u8], permissions: &[Capability], version: &str) -> Vec<u8> {
         let manifest = Manifest {
-            format: 1, id: "sample-plugin".into(), name: "Sample Plugin".into(), version: "1.0.0".into(), abi: ABI_V1,
+            format: 1, id: "sample-plugin".into(), name: "Sample Plugin".into(), version: version.into(), abi: ABI_V1,
             module_sha256: hex_lower(digest(&SHA256, module).as_ref()),
             permissions: permissions.iter().cloned().collect(),
         };
@@ -841,11 +1039,11 @@ mod tests {
         let key = fixture_key(&[4; 32]);
         let dir = TestDir::new();
         let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
-        let package = |wasm: &[u8], permissions: &[Capability]| {
-            store.verify_bytes(&signed_fixture(&key, wasm, permissions), wasm.to_vec()).unwrap()
+        let package = |wasm: &[u8], permissions: &[Capability], version| {
+            store.verify_bytes(&signed_fixture_version(&key, wasm, permissions, version), wasm.to_vec()).unwrap()
         };
-        let old = package(b"\0asm\x01\0\0\0old", &[Ui, EvaluationRead]);
-        let new = package(b"\0asm\x01\0\0\0new", &[Ui, EvaluationRead, EvaluationStage]);
+        let old = package(b"\0asm\x01\0\0\0old", &[Ui, EvaluationRead], "1.0.0");
+        let new = package(b"\0asm\x01\0\0\0new", &[Ui, EvaluationRead, EvaluationStage], "1.0.1");
         let id = "sample-plugin";
         assert!(matches!(store.install_with_state(&new, true), Err(StoreError::UnknownPlugin)));
         for enabled in [false, true] {
@@ -856,13 +1054,17 @@ mod tests {
             let mut invalid = new.clone();
             invalid.module.push(0);
             assert!(store.install_with_state(&invalid, true).is_err());
+            assert!(matches!(store.install(&new), Err(StoreError::AlreadyInstalled)));
             assert_eq!(store.read_verified_module(id).unwrap().2, old.module);
             store.install_with_state(&new, true).unwrap();
-            let (_, state, bytes) = store.read_verified_module(id).unwrap();
+            assert!(matches!(store.install_with_state(&old, true), Err(StoreError::OlderPackage)));
+            let (manifest, state, bytes) = store.read_verified_module(id).unwrap();
+            assert_eq!(manifest.version, "1.0.1");
             assert_eq!(bytes, new.module);
             assert_eq!(state.enabled, enabled);
             assert_eq!(state.granted_permissions, [Ui].into_iter().collect());
             assert_eq!(store.set_enabled(id, true, |_| true).unwrap().1.granted_permissions, [Ui].into_iter().collect());
+            store.uninstall(id).unwrap();
         }
     }
 
@@ -899,6 +1101,21 @@ mod tests {
             module_sha256: "0".repeat(64), permissions: [Capability::EvaluationSubmit].into_iter().collect(),
         };
         assert!(matches!(validate_manifest(&m), Err(StoreError::InvalidPackage("evaluation write permission requires evaluation_read"))));
+    }
+
+    #[test]
+    fn requires_enrollment_read_permission_for_any_enrollment_submitter() {
+        use Capability::{EnrollmentRead, EnrollmentSubmit, Ui};
+        let mut manifest = Manifest {
+            format: 1, id: "sample-plugin".into(), name: "Sample".into(), version: "0.1.0".into(),
+            abi: ABI_V1, module_sha256: "0".repeat(64),
+            permissions: [Ui, EnrollmentRead].into_iter().collect(),
+        };
+        assert!(validate_manifest(&manifest).is_ok());
+        manifest.permissions = [Ui, EnrollmentSubmit].into_iter().collect();
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.permissions.insert(EnrollmentRead);
+        assert!(validate_manifest(&manifest).is_ok());
     }
 
     #[test]
@@ -953,6 +1170,117 @@ mod tests {
         assert!(is_redirect_url(&url::Url::parse("https://release-assets.githubusercontent.com/asset?token=x").unwrap()));
         assert!(!is_redirect_url(&url::Url::parse("https://evil.example/asset").unwrap()));
         assert!(!is_redirect_url(&url::Url::parse("http://release-assets.githubusercontent.com/asset").unwrap()));
+    }
+
+    #[test]
+    fn unified_directory_keeps_compatible_plugins_visible_and_blocks_unsupported_install() {
+        use plugin_directory::DirectoryPayload;
+
+        let key = fixture_key(&[8; 32]);
+        let dir = TestDir::new();
+        let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let now = 1_800_000_000;
+        let legacy = CatalogEntry {
+            manifest: Manifest {
+                format: 1, id: "sample-plugin".into(), name: "Sample".into(), version: "1.0.0".into(),
+                abi: ABI_V1, module_sha256: "a".repeat(64), permissions: [Capability::Ui].into_iter().collect(),
+            },
+            publisher: "Fixture".into(), summary: "Fixture".into(), category: "Fixture".into(),
+            package_sha256: "b".repeat(64),
+            package_url: "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/v1/sample.whpkg".into(),
+        };
+        let compatible = DirectoryEntry::from_legacy(legacy);
+        let mut future_permission = compatible.clone();
+        future_permission.manifest.id = "future-plugin".into();
+        future_permission.manifest.permissions.push("future_capability".into());
+        let mut future_host = compatible.clone();
+        future_host.manifest.id = "future-host".into();
+        future_host.min_host_version = "99.0.0".into();
+        let mut future_abi = compatible.clone();
+        future_abi.manifest.id = "future-abi".into();
+        future_abi.manifest.abi = ABI_V1 + 1;
+        let payload = DirectoryPayload {
+            format: 2, issued_at: now - 60, expires_at: now + 60,
+            entries: vec![compatible, future_permission, future_host, future_abi],
+        };
+        let signature = encode_base64url(key.sign(&payload.signature_bytes().unwrap()).as_ref());
+        let signed = SignedDirectory { payload, signature };
+        let bytes = serde_json::to_vec(&signed).unwrap();
+        let verified = store.verify_directory_catalog(&bytes, now, "1.0.8", ABI_V1, &[Capability::Ui]).unwrap();
+        assert_eq!(verified.entries.len(), 4);
+        assert_eq!(verified.installable.len(), 1);
+        assert_eq!(verified.installable[0].manifest.id, "sample-plugin");
+        assert!(verified.entries[0].incompatibility.is_none());
+        assert!(verified.entries[1..].iter().all(|entry| entry.incompatibility.is_some()));
+        assert!(verified.entries[2].incompatibility.as_deref().unwrap().contains("99.0.0"));
+        assert!(store.verify_directory_catalog(&bytes, now + 60, "1.0.8", ABI_V1, &[Capability::Ui]).is_err());
+
+        let mut altered = signed;
+        altered.payload.entries[1].manifest.permissions.pop();
+        let altered = serde_json::to_vec(&altered).unwrap();
+        assert!(matches!(store.verify_directory_catalog(&altered, now, "1.0.8", ABI_V1, &[Capability::Ui]), Err(StoreError::InvalidSignature)));
+    }
+
+    #[cfg(feature = "plugin-directory-preview")]
+    #[test]
+    fn preview_directory_updates_signed_plugin_and_preserves_account_draft() {
+        use plugin_directory::DirectoryPayload;
+
+        let key = fixture_key(&[7; 32]);
+        let dir = TestDir::new();
+        let asset_dir = dir.0.join("plugin-directory");
+        fs::create_dir(&asset_dir).unwrap();
+        let store = PluginStore::new(&dir.0, vec![key.public_key().as_ref().try_into().unwrap()]).unwrap();
+        let install = |version: &str, module: &[u8], preserve_state, broken_download| {
+            let manifest_bytes = signed_fixture_version(&key, module, &[Capability::Ui, Capability::StorageLocal], version);
+            let signed: SignedManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+            let mut package = PACKAGE_MAGIC.to_vec();
+            package.extend((manifest_bytes.len() as u32).to_be_bytes());
+            package.extend(manifest_bytes);
+            package.extend(module);
+            let filename = format!("sample-plugin-{version}.whpkg");
+            let mut entry = DirectoryEntry::from_legacy(CatalogEntry {
+                manifest: signed.manifest,
+                publisher: "Fixture".into(), summary: "Fixture".into(), category: "Fixture".into(),
+                package_sha256: hex_lower(digest(&SHA256, &package).as_ref()),
+                package_url: format!("https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/sample-v{version}/{filename}"),
+            });
+            entry.min_host_version = "1.0.8".into();
+            let now = system_epoch().unwrap();
+            let payload = DirectoryPayload {
+                format: 2, issued_at: now - 60, expires_at: now + 60, entries: vec![entry],
+            };
+            let signature = encode_base64url(key.sign(&payload.signature_bytes().unwrap()).as_ref());
+            let catalog = serde_json::to_vec(&SignedDirectory { payload, signature }).unwrap();
+            fs::write(asset_dir.join("plugin-catalog-v2.json"), catalog).unwrap();
+            if broken_download { package.pop(); }
+            fs::write(asset_dir.join(filename), package).unwrap();
+
+            let catalog = read_preview_asset(&asset_dir, "plugin-catalog-v2.json", MAX_CATALOG_BYTES)?;
+            let directory = store.verify_directory_catalog(&catalog, now, "1.0.8", ABI_V1, &[Capability::Ui, Capability::StorageLocal])?;
+            let entry = &directory.installable[0];
+            let bytes = read_preview_package(&asset_dir, entry)?;
+            let verified = store.verify_catalog_package(&bytes, entry)?;
+            store.install_with_state(&verified, preserve_state)
+        };
+
+        let id = "sample-plugin";
+        let account = "synthetic-account";
+        let draft = serde_json::json!({"note": "draft kept across update"});
+        install("0.2.0", b"\0asm\x01\0\0\0", false, false).unwrap();
+        store.set_enabled(id, true, |_| true).unwrap();
+        store.write_query_snapshot(id, account, "draft", Value::Null, 1, draft.clone()).unwrap();
+
+        let next_module = b"\0asm\x01\0\0\0\0\x01\0";
+        assert!(matches!(install("0.2.1", next_module, true, true), Err(StoreError::InvalidPackage("package digest"))));
+        assert_eq!(store.read_verified_module(id).unwrap().0.version, "0.2.0");
+        install("0.2.1", next_module, true, false).unwrap();
+        let (manifest, state, module) = store.read_verified_module(id).unwrap();
+        assert_eq!(manifest.version, "0.2.1");
+        assert_eq!(module, next_module);
+        assert!(state.enabled);
+        assert!(state.granted_permissions.contains(&Capability::StorageLocal));
+        assert_eq!(store.read_query_snapshot(id, account, "draft", &Value::Null).unwrap(), Some((1, draft)));
     }
 
     #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]

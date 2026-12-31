@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
 mod evaluation;
+#[cfg(all(windows, feature = "enrollment-plugin-host"))]
+mod enrollment_live;
+mod enrollment_plan;
+mod enrollment_host;
 mod evaluation_auth;
 mod evaluation_host;
 mod evaluation_ordinary_submit;
@@ -74,6 +78,7 @@ struct AppState {
     plugins: Option<plugin_store::PluginStore>,
     evaluation_cache: Mutex<HashMap<(u64, String, String), CachedEvaluationTask>>,
     evaluation_confirmations: Mutex<HashMap<String, EvaluationBatchAuthorization>>,
+    enrollment_plans: std::sync::Mutex<enrollment_plan::PlanBook>,
 }
 
 #[derive(Clone)]
@@ -349,6 +354,7 @@ mod traffic_permission_tests {
             plugins: None,
             evaluation_cache: Mutex::new(HashMap::new()),
             evaluation_confirmations: Mutex::new(HashMap::new()),
+            enrollment_plans: Default::default(),
         };
         for op in ["electricity_compatible", "net_usage", "gym_grade_compatible", "gym_appointments_compatible"] {
             assert_eq!(query_with_session(op, json!({}), &st).await, Err(TRAFFIC_CONSENT.into()));
@@ -393,6 +399,7 @@ mod traffic_permission_tests {
             plugins: None,
             evaluation_cache: Mutex::new(HashMap::new()),
             evaluation_confirmations: Mutex::new(HashMap::new()),
+            enrollment_plans: Default::default(),
         };
         for (op, args, replacement_enabled) in [
             ("net_http_enable", json!({"confirmed": true}), false),
@@ -427,7 +434,13 @@ struct PluginWriteConfirmation { confirmed: bool }
 struct InstalledPluginDto { id: String, name: String, version: String, enabled: bool, granted_permissions: BTreeSet<plugin_store::Capability>, installed_at: String }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginRuntimeDto { plugin_id: String, enabled: bool, granted_permissions: BTreeSet<plugin_store::Capability>, wasm_base64: String }
+struct PluginRuntimeDto {
+    plugin_id: String,
+    enabled: bool,
+    granted_permissions: BTreeSet<plugin_store::Capability>,
+    wasm_base64: String,
+    session_generation: u64,
+}
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -471,7 +484,21 @@ fn evaluation_capability_access(capability: &plugin_store::Capability, preview: 
     use plugin_store::Capability::{EvaluationStage, EvaluationSubmit};
     if preview && matches!(capability, EvaluationStage | EvaluationSubmit) { return Err(PREVIEW_READ_ONLY); }
     if matches!(capability, EvaluationSubmit) { return evaluation_final_submission_access(); }
+    if matches!(capability, plugin_store::Capability::EnrollmentRead | plugin_store::Capability::EnrollmentSubmit)
+        && (preview || !ENROLLMENT_PLUGIN_HOST) {
+        return Err("此版本没有启用选课插件宿主。");
+    }
     Ok(())
+}
+
+const ENROLLMENT_PLUGIN_HOST: bool = cfg!(feature = "enrollment-plugin-host");
+
+#[cfg(not(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview")))]
+async fn current_plugin_directory(store: &plugin_store::PluginStore, now: i64) -> Result<plugin_store::PluginDirectory, String> {
+    use plugin_store::Capability::*;
+    let candidates = [Ui, EvaluationRead, EvaluationStage, EvaluationSubmit, StorageLocal, EnrollmentRead, EnrollmentSubmit];
+    let supported: Vec<_> = candidates.into_iter().filter(|capability| evaluation_capability_access(capability, false).is_ok()).collect();
+    store.fetch_directory(now, env!("CARGO_PKG_VERSION"), 1, &supported).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -485,18 +512,22 @@ async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "系统时间无效。")?.as_secs() as i64;
     let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
     #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
-    let catalog = store.offline_preview_catalog(now).map_err(|error| error.to_string())?;
+    let catalog_entries = store.offline_preview_catalog(now).map_err(|error| error.to_string())?.entries.into_iter().map(plugin_store::DirectoryEntry::from_legacy).collect::<Vec<_>>();
     #[cfg(not(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview")))]
-    let catalog = store.fetch_catalog(now).await.map_err(|error| error.to_string())?;
-    let mut entries = Vec::with_capacity(catalog.entries.len());
-    for entry in catalog.entries {
+    let catalog_entries = current_plugin_directory(store, now).await?.entries;
+    let mut entries = Vec::with_capacity(catalog_entries.len());
+    for entry in catalog_entries {
         let mut permissions = Vec::new();
         let mut has_write = false;
-        for capability in &entry.manifest.permissions {
+        let known_permissions = entry.manifest.known_permissions();
+        for capability in &known_permissions {
             if evaluation_capability_access(capability, PLUGIN_OFFLINE_PREVIEW).is_err() { continue; }
             let (name, mode, description) = match capability {
                 plugin_store::Capability::Ui => ("ui", "read", "在微湖大内显示插件页面。"),
                 plugin_store::Capability::EvaluationRead => ("evaluation_read", "read", "读取当前账号可评价任务、课程与评价维度。"),
+                plugin_store::Capability::EnrollmentRead => ("enrollment_read", "read", "复用当前账号进入学校选课中心，读取轮次和教学班。学校教务使用 HTTP。"),
+                plugin_store::Capability::EnrollmentSubmit => ("enrollment_submit", "write", "按你确认的课程清单、顺序和时间提交选课。"),
+                plugin_store::Capability::StorageLocal => ("storage_local", "write", "在本机保存当前账号的插件草稿。"),
                 plugin_store::Capability::EvaluationStage | plugin_store::Capability::EvaluationSubmit => {
                     if has_write { continue; }
                     has_write = true;
@@ -508,6 +539,8 @@ async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
         entries.push(serde_json::json!({
             "id":entry.manifest.id,"version":entry.manifest.version,"name":entry.manifest.name,
             "summary":entry.summary,"publisher":entry.publisher,"category":entry.category,
+            "minHostVersion":entry.min_host_version,"incompatibility":entry.incompatibility,
+            "unsupportedPermissions":entry.manifest.permissions.iter().filter(|name| !known_permissions.iter().any(|cap| cap.name() == name.as_str())).collect::<Vec<_>>(),
             "signature":if PLUGIN_OFFLINE_PREVIEW { "内置只读预览 · 已通过官方 Ed25519 签名验证" } else { "已通过官方 Ed25519 签名验证" },"permissions":permissions
         }));
     }
@@ -519,24 +552,34 @@ fn plugin_list_installed(st: State<'_, AppState>) -> Result<Vec<InstalledPluginD
 async fn plugin_install(plugin_id: String, preserve_state: Option<bool>, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> {
     plugin_confirm(confirmation)?;
     if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
+    let _mutation = enrollment_host::reserve_plugin_mutation(&st, &plugin_id, false)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "系统时间无效。")?.as_secs() as i64;
     let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
     #[cfg(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview"))]
     store.install_offline_preview(now, &plugin_id, preserve_state.unwrap_or(false)).map_err(|error| error.to_string())?;
     #[cfg(not(any(feature = "plugin-offline-preview", feature = "plugin-evaluation-stage-preview", feature = "plugin-evaluation-submit-preview")))]
     {
-        let catalog = store.fetch_catalog(now).await.map_err(|error| error.to_string())?;
-        store.download_and_install(&catalog, &plugin_id, preserve_state.unwrap_or(false)).await.map_err(|error| error.to_string())?;
+        let directory = current_plugin_directory(store, now).await?;
+        if let Some(reason) = directory.entries.iter().find(|entry| entry.manifest.id == plugin_id).and_then(|entry| entry.incompatibility.as_ref()) {
+            return Err(reason.clone());
+        }
+        store.download_directory_and_install(&directory, &plugin_id, preserve_state.unwrap_or(false)).await.map_err(|error| error.to_string())?;
     }
     let (manifest, state) = store.list().map_err(|error| error.to_string())?.into_iter().find(|(manifest, _)| manifest.id == plugin_id).ok_or("插件安装后状态丢失。")?;
     Ok(installed_dto(manifest, state))
 }
 #[tauri::command]
-fn plugin_uninstall(plugin_id: String, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<(), String> { plugin_confirm(confirmation)?; if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } st.plugins.as_ref().ok_or("plugin-store-unavailable")?.uninstall(&plugin_id).map_err(|e| e.to_string()) }
+fn plugin_uninstall(plugin_id: String, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<(), String> {
+    plugin_confirm(confirmation)?;
+    if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
+    let _mutation = enrollment_host::reserve_plugin_mutation(&st, &plugin_id, true)?;
+    st.plugins.as_ref().ok_or("plugin-store-unavailable")?.uninstall(&plugin_id).map_err(|e| e.to_string())
+}
 #[tauri::command]
 fn plugin_set_enabled(plugin_id: String, enabled: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> {
     plugin_confirm(confirmation)?;
     if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
+    let _mutation = enrollment_host::reserve_plugin_mutation(&st, &plugin_id, !enabled)?;
     let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
     let (manifest, state) = store.set_enabled(&plugin_id, enabled, |capability| {
         evaluation_capability_access(capability, PLUGIN_OFFLINE_PREVIEW).is_ok()
@@ -544,9 +587,28 @@ fn plugin_set_enabled(plugin_id: String, enabled: bool, confirmation: PluginWrit
     Ok(installed_dto(manifest, state))
 }
 #[tauri::command]
-fn plugin_set_permission(plugin_id: String, capability: plugin_store::Capability, granted: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> { plugin_confirm(confirmation)?; if granted { evaluation_capability_access(&capability, PLUGIN_OFFLINE_PREVIEW)?; } if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let state=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.set_permission(&plugin_id, capability, granted).map_err(|e|e.to_string())?; let (m,_,_)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; Ok(installed_dto(m,state)) }
+fn plugin_set_permission(plugin_id: String, capability: plugin_store::Capability, granted: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> {
+    plugin_confirm(confirmation)?;
+    if granted { evaluation_capability_access(&capability, PLUGIN_OFFLINE_PREVIEW)?; }
+    if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
+    let _mutation = enrollment_host::reserve_plugin_mutation(&st, &plugin_id, false)?;
+    let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
+    let state = store.set_permission(&plugin_id, capability, granted).map_err(|e| e.to_string())?;
+    let (manifest, _, _) = store.read_verified_module(&plugin_id).map_err(|e| e.to_string())?;
+    Ok(installed_dto(manifest, state))
+}
 #[tauri::command]
-fn plugin_runtime_context(plugin_id: String, st: State<'_, AppState>) -> Result<PluginRuntimeDto, String> { if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); } let (m,s,wasm)=st.plugins.as_ref().ok_or("plugin-store-unavailable")?.read_verified_module(&plugin_id).map_err(|e|e.to_string())?; if !s.enabled { return Err("plugin-disabled: 插件未启用。".into()); } Ok(PluginRuntimeDto { plugin_id:m.id, enabled:s.enabled, granted_permissions:s.granted_permissions, wasm_base64:encode_base64(&wasm) }) }
+fn plugin_runtime_context(plugin_id: String, st: State<'_, AppState>) -> Result<PluginRuntimeDto, String> {
+    if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
+    let session_generation = st.generation.load(Ordering::SeqCst);
+    let (manifest, state, wasm) = st.plugins.as_ref().ok_or("plugin-store-unavailable")?
+        .read_verified_module(&plugin_id).map_err(|error| error.to_string())?;
+    if !state.enabled { return Err("plugin-disabled: 插件未启用。".into()); }
+    Ok(PluginRuntimeDto {
+        plugin_id: manifest.id, enabled: state.enabled, granted_permissions: state.granted_permissions,
+        wasm_base64: encode_base64(&wasm), session_generation,
+    })
+}
 const EVALUATION_CONFIRMATION_TTL: Duration = Duration::from_secs(10 * 60);
 const EVALUATION_CONFIRM_REQUIRED: &str = "请先在 Windows 原生确认窗口中确认本评价批次。";
 
@@ -709,12 +771,18 @@ fn new_evaluation_confirmation_token() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn plugin_capability(plugin_id: String, capability: plugin_store::Capability, operation: String, payload: Value, st: State<'_, AppState>) -> Result<Value, String> {
+async fn plugin_capability(plugin_id: String, capability: plugin_store::Capability, operation: String, payload: Value, session_generation: Option<u64>, st: State<'_, AppState>, app: tauri::AppHandle) -> Result<Value, String> {
     use evaluation::StageIssue;
     let staging = matches!(operation.as_str(), "authorizeEvaluationBatch" | "stageCourseEvaluation");
     let submitting = operation == "submitEvaluationTask";
     let stage_code = |issue: StageIssue, fallback: String| if staging { issue.wire() } else if submitting { submit_stage_issue(issue) } else { fallback };
     if !plugin_id_ok(&plugin_id) || operation.len() > 64 || payload.to_string().len() > 64 * 1024 { return Err(stage_code(StageIssue::Payload, PLUGIN_LIMIT.into())); }
+    use plugin_store::Capability::{StorageLocal, EnrollmentRead, EnrollmentSubmit};
+    if matches!(capability, StorageLocal | EnrollmentRead | EnrollmentSubmit) {
+        evaluation_capability_access(&capability, PLUGIN_OFFLINE_PREVIEW)?;
+        let epoch = session_generation.ok_or("插件缺少登录会话。")?;
+        return enrollment_host::invoke(app, &st, epoch, plugin_id, capability, operation, payload).await;
+    }
     let required = match (&capability, operation.as_str()) {
         (plugin_store::Capability::Ui, "publishView") => plugin_store::Capability::Ui,
         (plugin_store::Capability::EvaluationRead, "listTasks" | "getTaskDetails") => plugin_store::Capability::EvaluationRead,
@@ -1544,11 +1612,18 @@ mod plugin_host_tests {
     }
 }
 
+fn main_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    evaluation_page::resize(window, event);
+    if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+        enrollment_host::shutdown(&window.app_handle().state::<AppState>());
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::PendingUpdate::default())
-        .on_window_event(evaluation_page::resize)
+        .on_window_event(main_window_event)
         .setup(|app| {
             app.manage(AppState {
                 session: Mutex::new(Session::default()),
@@ -1558,6 +1633,7 @@ fn main() {
                 plugins: Some(plugin_store::PluginStore::new(app.path().app_local_data_dir()?.join(if PLUGIN_OFFLINE_PREVIEW { "plugin-store-offline-preview" } else { "plugin-store" }), vec![PLUGIN_TRUSTED_KEY]).map_err(std::io::Error::other)?),
                 evaluation_cache: Mutex::new(HashMap::new()),
                 evaluation_confirmations: Mutex::new(HashMap::new()),
+                enrollment_plans: Default::default(),
             });
             Ok(())
         })

@@ -141,6 +141,7 @@ async fn activate(st: &AppState, session: &mut Session, token: CasToken, account
     if persist && (remember || auth.auto_relogin) {
         st.vault.save(&token, remember)?;
     }
+    crate::enrollment_host::shutdown(st);
     session.clear(&st.generation).await;
     session.active = Some(token);
     session.remember = remember;
@@ -304,6 +305,7 @@ pub(super) async fn expire_session(st: &AppState, session: &mut Session) {
         account: Some(token.stu_id().to_owned()),
         remember: session.remember,
     });
+    crate::enrollment_host::shutdown(st);
     session.clear(&st.generation).await;
     // An expired ticket cannot pass the startup probe. A local deletion failure
     // should not hide the authentication error that triggers recovery.
@@ -356,6 +358,7 @@ pub async fn login(account: String, password: String, remember: bool, st: State<
     close_evaluation(&session, &window, &window.app_handle())?;
     session.evaluation_profile = None;
     session.startup_checked = true;
+    crate::enrollment_host::shutdown(&st);
     session.clear(&st.generation).await;
     session.last_auto_attempt = None;
     st.vault.clear()?;
@@ -404,6 +407,7 @@ async fn clear_login(st: &AppState, forget_password: bool, close_evaluation: imp
     close_evaluation(session.evaluation_profile)?;
     session.evaluation_profile = None;
     session.startup_checked = true;
+    crate::enrollment_host::shutdown(st);
     session.clear(&st.generation).await;
     let cleared_session = if forget_password { st.vault.clear() } else { st.vault.clear_session() };
     if forget_password {

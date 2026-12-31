@@ -17,3 +17,4 @@
 .wh-evaluation-status.is-pending{background:#fbe1df;color:#8f3028}
 .wh-evaluation-status.is-staged{background:#e0edfc;color:#234f84}
 .wh-evaluation-status.is-submitted{background:#e0f0e3;color:#28573a}
+.wh-plugin-incompatibility{flex-basis:100%;margin:0.25rem 0 0;color:#8b4a13;font-size:.86rem}.wh-plugin-actions .wh-plugin-incompatibility{align-self:center;margin:0}

@@ -3,13 +3,20 @@ param(
     [Parameter(Mandatory)] [string]$CatalogEntryTemplate,
     [string]$ReleaseDirectory,
     [string]$PluginSource,
+    [ValidateSet('evaluation','enrollment')] [string]$Plugin = 'evaluation',
+    [string]$ManifestTemplate,
+    [switch]$UnifiedDirectory,
+    [string]$PreviousSignedDirectory,
+    [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z._+-]{0,79}$')] [string]$ReleaseTag,
+    [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z._-]{0,79}\.json$')] [string]$CatalogAssetName,
     [ValidateRange(1, 365)] [int]$CatalogValidityDays = 90
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (-not $PluginSource) {
-    $PluginSource = Join-Path (Split-Path -Parent $root) 'WeiHuda_PC_Plugins/evaluation'
+    $crate = if ($Plugin -eq 'enrollment') { 'enrollment-plugin' } else { 'evaluation' }
+    $PluginSource = Join-Path (Split-Path -Parent $root) "WeiHuda_PC_Plugins/$crate"
 }
 $pluginRoot = (Resolve-Path -LiteralPath $PluginSource -ErrorAction Stop).Path
 $cargoTomlPath = Join-Path $pluginRoot 'Cargo.toml'
@@ -21,6 +28,14 @@ $versionMatch = [regex]::Match($packageSection.Groups['body'].Value, '(?m)^versi
 if (-not $versionMatch.Success) { throw 'Plugin Cargo.toml [package] section has no literal version.' }
 $version = $versionMatch.Groups['version'].Value
 if ($version -notmatch '^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') { throw 'Plugin Cargo.toml version is not a valid release version.' }
+if (-not $ReleaseTag) {
+    if ($ManifestTemplate) { throw 'A generic plugin release requires an explicit -ReleaseTag.' }
+    $ReleaseTag = if ($Plugin -eq 'enrollment') { "enrollment-v$version" } else { "v$version" }
+}
+if (-not $CatalogAssetName) {
+    $CatalogAssetName = if ($UnifiedDirectory) { 'plugin-catalog-v2.json' } elseif ($Plugin -eq 'enrollment') { 'enrollment-catalog.json' } else { 'plugin-catalog.json' }
+}
+if ($CatalogAssetName -ieq 'catalog-unsigned.json') { throw 'The catalogue asset name must differ from the unsigned input.' }
 
 $templatePath = (Resolve-Path -LiteralPath $CatalogEntryTemplate -ErrorAction Stop).Path
 $template = Get-Content -LiteralPath $templatePath -Raw -Encoding utf8 | ConvertFrom-Json
@@ -29,12 +44,21 @@ foreach ($field in @('id', 'publisher', 'summary', 'category')) {
         throw "Catalog template requires a non-empty '$field' field."
     }
 }
+if ($template.id -cnotmatch '^[a-z0-9_-]{1,64}$') { throw 'Catalog template has an invalid plugin ID.' }
+if (!$ManifestTemplate) {
+    $expectedId = if ($Plugin -eq 'enrollment') { 'hnu-course-enrollment' } else { 'hnu-course-evaluation' }
+    if ($template.id -cne $expectedId) { throw "Catalog template id must be '$expectedId'." }
+}
 $allowedFields = @('id', 'publisher', 'summary', 'category')
+if ($UnifiedDirectory) {
+    $allowedFields += 'min_host_version'
+    if ([string]::IsNullOrWhiteSpace($template.min_host_version)) { throw 'Unified directory entries require min_host_version.' }
+} elseif ($PreviousSignedDirectory) { throw '-PreviousSignedDirectory requires -UnifiedDirectory.' }
 $unknownFields = @($template.PSObject.Properties.Name | Where-Object { $_ -notin $allowedFields })
 if ($unknownFields.Count -gt 0) { throw "Unsupported catalog template fields: $($unknownFields -join ', ')" }
 
 if (-not $ReleaseDirectory) {
-    $ReleaseDirectory = Join-Path $root "release/plugin-release/v$version"
+    $ReleaseDirectory = Join-Path $root "release/plugin-release/$ReleaseTag"
 }
 $outputDirectory = [IO.Path]::GetFullPath($ReleaseDirectory)
 $parentDirectory = [IO.Path]::GetDirectoryName($outputDirectory)
@@ -47,8 +71,11 @@ New-Item -ItemType Directory -Path $outputDirectory -ErrorAction Stop | Out-Null
 $packageName = "$($template.id)-$version.whpkg"
 $packagePath = Join-Path $outputDirectory $packageName
 $unsignedPath = Join-Path $outputDirectory 'catalog-unsigned.json'
-$signedPath = Join-Path $outputDirectory 'plugin-catalog.json'
-& (Join-Path $PSScriptRoot 'plugin-package.ps1') -OutputPath $packagePath -PluginSource $pluginRoot
+$signedPath = Join-Path $outputDirectory $CatalogAssetName
+. (Join-Path $PSScriptRoot 'build-env.ps1')
+$packageArgs = @{OutputPath = $packagePath; PluginSource = $pluginRoot; Plugin = $Plugin}
+if ($ManifestTemplate) { $packageArgs.ManifestTemplate = $ManifestTemplate }
+& (Join-Path $PSScriptRoot 'plugin-package.ps1') @packageArgs
 if ($LASTEXITCODE -ne 0) { throw 'Plugin package build/signing failed.' }
 if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw 'Package script did not produce the expected package.' }
 
@@ -75,23 +102,32 @@ $entry = [ordered]@{
     summary = [string]$template.summary
     category = [string]$template.category
     package_sha256 = $packageHash
-    package_url = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/v$version/$packageName"
+    package_url = "https://github.com/CuminCom/WeiHuda_PC_Plugins/releases/download/$ReleaseTag/$packageName"
+}
+$signer = Join-Path $root 'src-tauri/target/release/plugin_sign.exe'
+$entries = @($entry)
+if ($UnifiedDirectory) {
+    $entry['min_host_version'] = [string]$template.min_host_version
+    if ($PreviousSignedDirectory) {
+        $previousPath = (Resolve-Path -LiteralPath $PreviousSignedDirectory).Path
+        & $signer --verify-catalog $previousPath
+        if ($LASTEXITCODE -ne 0) { throw 'Previous catalog signature verification failed.' }
+        $previous = Get-Content -LiteralPath $previousPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+        foreach ($item in $previous.entries) {
+            if ($item.manifest.id -ceq $entry.manifest.id) { continue }
+            if ($previous.format -eq 1) { $item['min_host_version'] = '1.0.0' }
+            $entries += $item
+        }
+    }
 }
 $unsignedCatalog = [ordered]@{
-    format = 1
+    format = if ($UnifiedDirectory) { 2 } else { 1 }
     issued_at = $now
     expires_at = $now + ($CatalogValidityDays * 86400)
-    entries = @($entry)
+    entries = $entries
 }
 $unsignedCatalog | ConvertTo-Json -Depth 32 -Compress | Set-Content -LiteralPath $unsignedPath -Encoding utf8
 
-. (Join-Path $PSScriptRoot 'build-env.ps1')
-Push-Location -LiteralPath (Join-Path $root 'src-tauri')
-try {
-    cargo build --locked --release --bin plugin_sign
-    if ($LASTEXITCODE -ne 0) { throw 'Plugin catalog signer build failed.' }
-} finally { Pop-Location }
-$signer = Join-Path $root 'src-tauri/target/release/plugin_sign.exe'
 & $signer --catalog $unsignedPath $signedPath
 if ($LASTEXITCODE -ne 0) { throw 'Plugin catalog signing failed.' }
 & $signer --verify-catalog $signedPath

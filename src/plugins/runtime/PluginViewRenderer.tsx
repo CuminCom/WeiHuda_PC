@@ -1,6 +1,86 @@
-import {useEffect,useId,useRef,type ReactNode} from 'react';
-import type {PluginViewDescription, PluginViewNode} from '../center/types';
+import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
+import {Icon} from '../../ui/Icon';
+import type {PluginControlValue, PluginViewDescription, PluginViewNode} from '../center/types';
 import '../center/center.css';
+import './plugin-runtime-controls.css';
+
+type ControlEvent = (controlId:string,action:string,value?:PluginControlValue)=>void;
+type SortableNode = Extract<PluginViewNode,{type:'sortable-list'}>;
+
+function SortableList({node,onEvent,disabled}:{node:SortableNode;onEvent:ControlEvent;disabled:boolean}) {
+  const [openNote,setOpenNote]=useState<string>();
+  const [dropTarget,setDropTarget]=useState<string>();
+  const dragSource=useRef<string|undefined>(undefined);
+  const noteInput=useRef<HTMLInputElement>(null);
+  const move=(id:string,to:number)=>onEvent(node.id,'move',{id,to});
+
+  useEffect(()=>{
+    if(openNote!==undefined)noteInput.current?.focus();
+  },[openNote]);
+
+  function endDrag() {
+    dragSource.current=undefined;
+    setDropTarget(undefined);
+  }
+
+  function saveNote(id:string,input:HTMLInputElement) {
+    const note=Array.from(input.value).slice(0,node.noteLimit).join('');
+    if(input.value!==note)input.value=note;
+    onEvent(node.id,'note',{id,note});
+  }
+
+  return <ol className="wh-plugin-sortable">
+    {node.items.map(({id,label,note},index)=><li key={id} className="wh-plugin-sortable-row"
+      data-drop-target={dropTarget===id}
+      onDragOver={event=>{
+        if(disabled||!dragSource.current||dragSource.current===id)return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect='move';
+        setDropTarget(id);
+      }}
+      onDrop={event=>{
+        const source=dragSource.current;
+        if(!source||disabled)return;
+        event.preventDefault();
+        endDrag();
+        if(source!==id&&node.items.some(item=>item.id===source))move(source,index);
+      }}>
+      <span className="wh-plugin-sortable-label">{label}</span>
+      <div className="wh-plugin-sortable-note">
+        <button type="button" className="wh-plugin-sortable-icon" aria-label={`编辑 ${label} 的备注`}
+          title={note?'编辑备注':'添加备注'} aria-expanded={openNote===id} disabled={disabled}
+          onClick={()=>setOpenNote(openNote===id?undefined:id)}><Icon name="pencil" size={15}/></button>
+        {openNote===id&&<input ref={noteInput} aria-label={`${label} 的备注`} defaultValue={note} disabled={disabled}
+          onKeyDown={event=>{
+            if(event.key!=='Escape'||event.nativeEvent.isComposing)return;
+            const button=event.currentTarget.previousElementSibling;
+            if(button instanceof HTMLElement)button.focus();
+            setOpenNote(undefined);
+          }}
+          onChange={event=>{
+            if(event.nativeEvent instanceof InputEvent&&event.nativeEvent.isComposing)return;
+            saveNote(id,event.currentTarget);
+          }}
+          onCompositionEnd={event=>saveNote(id,event.currentTarget)}/>}
+      </div>
+      <div className="wh-plugin-sortable-actions">
+        <span className="wh-plugin-sortable-handle" aria-hidden="true" title="拖动调整顺序" draggable={!disabled}
+          onDragStart={event=>{
+            if(disabled){event.preventDefault();return;}
+            dragSource.current=id;
+            event.dataTransfer.setData('text/plain','');
+            event.dataTransfer.effectAllowed='move';
+          }} onDragEnd={endDrag}>⠿</span>
+        <button type="button" className="wh-plugin-sortable-icon" aria-label={`上移 ${label}`} disabled={disabled||index===0}
+          onClick={()=>move(id,index-1)}>↑</button>
+        <button type="button" className="wh-plugin-sortable-icon" aria-label={`下移 ${label}`} disabled={disabled||index===node.items.length-1}
+          onClick={()=>move(id,index+1)}>↓</button>
+        <button type="button" className="wh-plugin-sortable-icon" aria-label={`移除 ${label}`} disabled={disabled}
+          onClick={()=>onEvent(node.id,'remove',{id})}>×</button>
+      </div>
+    </li>)}
+  </ol>;
+}
 function PluginDialog({title,children,onDismiss}:{title:string;children:ReactNode;onDismiss:()=>void}) {
   const ref=useRef<HTMLDialogElement>(null);
   const labelId=useId();
@@ -15,17 +95,36 @@ function PluginDialog({title,children,onDismiss}:{title:string;children:ReactNod
   </dialog>;
 }
 const evaluationStatusTone = new Map([['待评价','pending'], ['已暂存','staged'], ['已提交','submitted']]);
+const localDateTime=new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'});
 function TableCellText({value, evaluationStatus}: {value:string; evaluationStatus:boolean}) {
   const tone = evaluationStatus ? evaluationStatusTone.get(value) : undefined;
   return tone ? <span className={`wh-evaluation-status is-${tone}`}>{value}</span> : value;
 }
-export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites=false, readOnly=false, evaluation=false}:{view:PluginViewDescription;onEvent:(controlId:string,action:string,value?:string|boolean)=>void;busy?:boolean;hideEvaluationWrites?:boolean;readOnly?:boolean;evaluation?:boolean}) {
+export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites=false, readOnly=false, evaluation=false}:{view:PluginViewDescription;onEvent:ControlEvent;busy?:boolean;hideEvaluationWrites?:boolean;readOnly?:boolean;evaluation?:boolean}) {
   const render=(node:PluginViewNode,index:number):ReactNode=>{
     switch(node.type){
       case 'text': return <p key={index}>{node.text}</p>;
+      case 'datetime': return <p key={index}>{node.label} <time dateTime={new Date(node.epochMs).toISOString()}>{localDateTime.format(node.epochMs)}</time></p>;
       case 'heading': {const Tag=node.level===2?'h2':'h3';return <Tag key={index}>{node.text}</Tag>;}
       case 'button': if ((hideEvaluationWrites && (node.id==='submit' || node.id==='retry')) || (readOnly && node.id==='stage')) return null; return <button key={index} className="wh-btn wh-outline" disabled={busy||node.disabled} onClick={()=>onEvent(node.id,node.action)}>{node.label}</button>;
-      case 'field': if (node.id==='pjfs') return null; return <label key={index} className="wh-plugin-field">{node.label}{node.multiline?<textarea value={node.value} placeholder={node.placeholder} disabled={busy||node.disabled} onChange={event=>onEvent(node.id,'change',event.currentTarget.value)}/>:<input value={node.value} placeholder={node.placeholder} disabled={busy||node.disabled} onChange={event=>onEvent(node.id,'change',event.currentTarget.value)}/>}</label>;
+      case 'field': {
+        if (evaluation&&node.id==='pjfs') return null;
+        const disabled=busy||node.disabled;
+        const change=(value:string)=>onEvent(node.id,'change',value);
+        return <label key={index} className="wh-plugin-field">{node.label}{node.inputType==='datetime-local'?
+          <input type="datetime-local" step={1} value={node.value} disabled={disabled} onChange={event=>{
+            const input=event.currentTarget;
+            const local=input.value;
+            const date=new Date(local);
+            const epochMs=date.getTime();
+            const wallClockMs=epochMs-date.getTimezoneOffset()*60_000;
+            onEvent(node.id,'change',{local,epochMs:wallClockMs===input.valueAsNumber?epochMs:null});
+          }}/>:node.multiline?
+          <textarea value={node.value} placeholder={node.placeholder} disabled={disabled} onChange={event=>change(event.currentTarget.value)}/>:
+          <input value={node.value} placeholder={node.placeholder} disabled={disabled} onChange={event=>change(event.currentTarget.value)}/>}
+        </label>;
+      }
+      case 'sortable-list': return <SortableList key={node.id} node={node} onEvent={onEvent} disabled={busy||node.disabled===true}/>;
       case 'select': {
         if(node.appearance==='tiles') return <fieldset key={index} className="wh-rating-row" disabled={busy||node.disabled}><legend>{node.label}</legend><div className="wh-rating-options">{node.options.map(option=><label className="wh-rating-tile" key={option.value}><input type="radio" name={'rating-'+node.id} value={option.value} checked={node.value===option.value} onChange={()=>onEvent(node.id,'change',option.value)}/><span>{option.label}</span></label>)}</div></fieldset>;
         const hasSelection=node.options.some(option=>option.value===node.value);

@@ -3,11 +3,49 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, fs, path::{Path, PathBuf}, process};
 use zeroize::Zeroize;
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN}};
+#[path = "../plugin_directory.rs"]
+mod plugin_directory;
+use plugin_directory::{DirectoryPayload, SignedDirectory};
 
 const TRUSTED: [u8; 32] = [0xbe,0x38,0x9f,0x53,0x80,0x23,0x42,0x8d,0xf9,0x78,0xb8,0x82,0x6e,0xe8,0x8f,0x0b,0xb4,0x67,0xf4,0xc5,0x9a,0x7a,0x76,0x2f,0x75,0x37,0x6b,0xb2,0xb9,0x26,0xc7,0x43];
-#[derive(Serialize)] struct Manifest { format:u32, id:String, name:String, version:String, abi:u32, module_sha256:String, permissions:Vec<&'static str> }
+#[derive(Serialize)] struct Manifest { format:u32, id:String, name:String, version:String, abi:u32, module_sha256:String, permissions:BTreeSet<CatalogCapability> }
 #[derive(Serialize)] struct Payload<'a> { domain:&'static str, manifest:&'a Manifest }
 #[derive(Serialize)] struct Signed { manifest:Manifest, signature:String }
+
+#[derive(Clone, Copy)]
+enum PluginKind {
+    Evaluation,
+    Enrollment,
+}
+
+impl PluginKind {
+    fn manifest(self, module: &[u8]) -> Manifest {
+        let (id, name, version, permissions) = match self {
+            Self::Evaluation => (
+                "hnu-course-evaluation",
+                "期终教学评价",
+                "1.0.3",
+                vec![CatalogCapability::Ui, CatalogCapability::EvaluationRead, CatalogCapability::EvaluationStage, CatalogCapability::EvaluationSubmit],
+            ),
+            Self::Enrollment => (
+                "hnu-course-enrollment",
+                "选课助手",
+                "0.2.0",
+                vec![CatalogCapability::Ui, CatalogCapability::StorageLocal, CatalogCapability::EnrollmentRead, CatalogCapability::EnrollmentSubmit],
+            ),
+        };
+        Manifest {
+            format: 1,
+            id: id.into(),
+            name: name.into(),
+            version: version.into(),
+            abi: 1,
+            module_sha256: digest(&SHA256, module).as_ref().iter()
+                .map(|byte| format!("{byte:02x}")).collect(),
+            permissions: permissions.into_iter().collect(),
+        }
+    }
+}
 
 #[derive(Debug)] enum KeyError { Format, Parse, Mismatch }
 fn fail(message: &str) -> ! { eprintln!("插件签名失败：{message}。没有生成插件包。"); process::exit(2) }
@@ -144,7 +182,36 @@ fn encode(b:&[u8])->String { const T:&[u8]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum CatalogCapability { Ui, EvaluationRead, EvaluationStage, EvaluationSubmit }
+enum CatalogCapability { Ui, EvaluationRead, EvaluationStage, EvaluationSubmit, EnrollmentRead, EnrollmentSubmit, StorageLocal }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestTemplate {
+    id: String,
+    name: String,
+    version: String,
+    abi: u32,
+    permissions: BTreeSet<CatalogCapability>,
+}
+
+impl ManifestTemplate {
+    fn read(path: &Path, module: &[u8]) -> Result<Manifest, &'static str> {
+        let bytes = fs::read(path).map_err(|_| "无法读取清单模板")?;
+        if bytes.len() > 64 * 1024 { return Err("清单模板过大"); }
+        let template: Self = serde_json::from_slice(&bytes).map_err(|_| "清单模板格式无效")?;
+        if template.id.is_empty() || template.id.len() > 64 || !template.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            || template.name.trim().is_empty() || template.name.len() > 160 || template.abi != 1
+            || template.version.parse::<semver::Version>().is_err() || template.permissions.is_empty()
+            || ((template.permissions.contains(&CatalogCapability::EvaluationStage) || template.permissions.contains(&CatalogCapability::EvaluationSubmit)) && !template.permissions.contains(&CatalogCapability::EvaluationRead))
+            || (template.permissions.contains(&CatalogCapability::EnrollmentSubmit) && !template.permissions.contains(&CatalogCapability::EnrollmentRead))
+        { return Err("清单模板字段无效"); }
+        Ok(Manifest {
+            format: 1, id: template.id, name: template.name, version: template.version,
+            abi: template.abi, permissions: template.permissions,
+            module_sha256: digest(&SHA256,module).as_ref().iter().map(|byte| format!("{byte:02x}")).collect(),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +288,11 @@ fn validate_catalog(catalog: &UnsignedCatalog) -> Result<(), &'static str> {
             || ((m.permissions.contains(&CatalogCapability::EvaluationStage)
                 || m.permissions.contains(&CatalogCapability::EvaluationSubmit))
                 && !m.permissions.contains(&CatalogCapability::EvaluationRead))
+            || (m.permissions.contains(&CatalogCapability::EnrollmentSubmit)
+                && !m.permissions.contains(&CatalogCapability::EnrollmentRead))
+            || ((m.permissions.contains(&CatalogCapability::EnrollmentRead)
+                || m.permissions.contains(&CatalogCapability::EnrollmentSubmit))
+                && m.id != "hnu-course-enrollment")
             || !ids.insert(m.id.as_str()) {
             return Err("插件清单或 ID 无效");
         }
@@ -256,6 +328,12 @@ fn sign_catalog(input: &Path, output: &Path, pair: &Ed25519KeyPair) -> Result<()
         return Err("输入目录文件大小无效");
     }
     let bytes = fs::read(&input_canonical).map_err(|_| "无法读取输入目录")?;
+    if let Ok(directory) = serde_json::from_slice::<DirectoryPayload>(&bytes) {
+        directory.validate(epoch()?).map_err(|_| "统一目录条目或有效期无效")?;
+        let payload = directory.signature_bytes().map_err(|_| "目录签名内容序列化失败")?;
+        let signed = SignedDirectory { payload: directory, signature: encode(pair.sign(&payload).as_ref()) };
+        return write_catalog(output, &signed);
+    }
     let catalog: UnsignedCatalog = serde_json::from_slice(&bytes).map_err(|_| "目录 JSON 格式无效或包含额外字段")?;
     validate_catalog(&catalog)?;
     let payload = serde_json::to_vec(&CatalogSignaturePayload {
@@ -272,7 +350,11 @@ fn sign_catalog(input: &Path, output: &Path, pair: &Ed25519KeyPair) -> Result<()
         entries: catalog.entries,
         signature: encode(pair.sign(&payload).as_ref()),
     };
-    let output_bytes = serde_json::to_vec(&signed).map_err(|_| "签名目录序列化失败")?;
+    write_catalog(output, &signed)
+}
+
+fn write_catalog(output: &Path, signed: &impl Serialize) -> Result<(), &'static str> {
+    let output_bytes = serde_json::to_vec(signed).map_err(|_| "签名目录序列化失败")?;
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(output)
         .map_err(|_| "无法创建输出文件（文件可能已存在）")?;
     use std::io::Write;
@@ -281,26 +363,40 @@ fn sign_catalog(input: &Path, output: &Path, pair: &Ed25519KeyPair) -> Result<()
     Ok(())
 }
 
+fn epoch() -> Result<i64, &'static str> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64).map_err(|_| "系统时间无效")
+}
+
+fn verify_signature(encoded: &str, payload: &[u8]) -> Result<(), &'static str> {
+    let signature = b64(encoded).ok_or("目录签名编码无效")?;
+    if signature.len() != 64 || encode(&signature) != encoded { return Err("目录签名编码或长度无效"); }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &TRUSTED)
+        .verify(payload, &signature).map_err(|_| "目录签名与客户端固定信任公钥不匹配")
+}
+
 fn verify_catalog_file(path: &Path) -> Result<(), &'static str> {
     let metadata = fs::metadata(path).map_err(|_| "无法读取签名目录")?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 1_048_576 {
         return Err("签名目录文件大小无效");
     }
     let bytes = fs::read(path).map_err(|_| "无法读取签名目录")?;
+    if let Ok(signed) = serde_json::from_slice::<SignedDirectory>(&bytes) {
+        signed.payload.validate(epoch()?).map_err(|_| "统一目录条目或有效期无效")?;
+        let payload = signed.payload.signature_bytes().map_err(|_| "目录签名内容序列化失败")?;
+        return verify_signature(&signed.signature, &payload);
+    }
     let signed: SignedCatalog = serde_json::from_slice(&bytes).map_err(|_| "签名目录 JSON 无效")?;
     let unsigned = UnsignedCatalog {
         format: signed.format, issued_at: signed.issued_at, expires_at: signed.expires_at,
         entries: signed.entries.clone(),
     };
     validate_catalog(&unsigned)?;
-    let signature = b64(&signed.signature).ok_or("目录签名编码无效")?;
-    if signature.len() != 64 { return Err("目录签名长度无效"); }
     let payload = serde_json::to_vec(&CatalogSignaturePayload {
         domain: "weihuda-plugin-catalog-v1", format: signed.format,
         issued_at: signed.issued_at, expires_at: signed.expires_at, entries: &signed.entries,
     }).map_err(|_| "目录签名内容序列化失败")?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &TRUSTED)
-        .verify(&payload, &signature).map_err(|_| "目录签名与客户端固定信任公钥不匹配")
+    verify_signature(&signed.signature, &payload)
 }
 
 fn main(){
@@ -324,13 +420,26 @@ fn main(){
         println!("插件目录已签名并写入指定输出文件。");
         return;
     }
-    let a:Vec<_>=env::args_os().skip(1).collect(); if !(1..=2).contains(&a.len()){eprintln!("用法: plugin-sign <module.wasm> [output.whpkg]");process::exit(2)}
+    let (kind, template, a) = if args.first().is_some_and(|arg| arg == "--manifest") && args.len() >= 3 {
+        (PluginKind::Evaluation, Some(Path::new(&args[1])), &args[2..])
+    } else if args.first().is_some_and(|arg| arg == "--enrollment") {
+        (PluginKind::Enrollment, None, &args[1..])
+    } else {
+        (PluginKind::Evaluation, None, &args[..])
+    };
+    if !(1..=2).contains(&a.len()) || a[0].to_string_lossy().starts_with('-') {
+        eprintln!("用法: plugin-sign [--enrollment | --manifest <template.json>] <module.wasm> [output.whpkg]");
+        process::exit(2);
+    }
     let module=fs::read(&a[0]).unwrap_or_else(|_|fail("输入文件无效")); if module.len()<8||!module.starts_with(b"\0asm\x01\0\0\0"){fail("输入文件无效")}
     let dir=match env::var_os("LOCALAPPDATA"){Some(v)=>v,None=>fail("无法读取本机密钥")}; let keyfile=PathBuf::from(dir).join("WeiHuda-PC-PluginSigning/plugin-signing-private.dpapi"); let encrypted=fs::read(keyfile).unwrap_or_else(|_|fail("无法读取本机密钥"));
     let mut encrypted=encrypted; let mut clear=match unprotect(&encrypted){Ok(v)=>{encrypted.zeroize();v},Err(_)=>{encrypted.zeroize();fail("DPAPI 解密失败")}};
     let pair=match trusted_pair(&mut clear){Ok(p)=>p,Err(KeyError::Format)=>fail("密钥编码或格式不受支持"),Err(KeyError::Parse)=>fail("Ed25519 密钥解析失败"),Err(KeyError::Mismatch)=>fail("派生公钥与客户端固定信任公钥不匹配")};
     eprintln!("密钥验证通过；编码类型已识别，派生公钥与固定信任公钥匹配。私钥材料未输出。");
-    let h=digest(&SHA256,&module); let m=Manifest{format:1,id:"hnu-course-evaluation".into(),name:"期终教学评价".into(),version:"1.0.3".into(),abi:1,module_sha256:h.as_ref().iter().map(|x|format!("{x:02x}")).collect(),permissions:vec!["ui","evaluation_read","evaluation_stage","evaluation_submit"]};
+    let m = match template {
+        Some(path) => ManifestTemplate::read(path, &module).unwrap_or_else(|message| fail(message)),
+        None => kind.manifest(&module),
+    };
     let p=serde_json::to_vec(&Payload{domain:"weihuda-plugin-manifest-v1",manifest:&m}).unwrap_or_else(|_|fail("清单序列化失败")); let sig=encode(pair.sign(&p).as_ref()); let j=serde_json::to_vec(&Signed{manifest:m,signature:sig}).unwrap_or_else(|_|fail("签名清单序列化失败"));
     if a.len()==1 {println!("检查通过；未写入插件包。正式模式唯一输出：调用时指定的 .whpkg 文件。构建脚本另会生成 Cargo target 下的 Wasm。")} else {let out=PathBuf::from(&a[1]);if out.exists(){eprintln!("拒绝覆盖已有文件。");process::exit(2)}let mut pkg=b"WHPKG1\0\0".to_vec();pkg.extend_from_slice(&(j.len()as u32).to_be_bytes());pkg.extend(j);pkg.extend(module);if fs::write(&out,pkg).is_err(){fail("写入插件包失败")}println!("已生成插件包：{}",out.display())}
 }

@@ -29,8 +29,8 @@ function friendlySubmitError(error: unknown): unknown {
   return match && match[0] === message ? new Error(`evaluation-write-stopped: ${evalSubmitMessages[match[1] as EvalSubmitReason]}`) : error;
 }
 
-type RustPermissionId = 'ui' | 'evaluation_read' | 'evaluation_stage' | 'evaluation_submit';
-type NativePluginPermission = RustPermissionId | PluginCapability;
+type RustPermissionId = 'ui' | 'evaluation_read' | 'evaluation_stage' | 'evaluation_submit' | 'enrollment_read' | 'enrollment_submit' | 'storage_local';
+type NativePluginPermission = RustPermissionId | PluginCenterCapability;
 
 type NativeInstalledPlugin = Omit<InstalledPlugin, 'grantedCapabilities' | 'name'> & {
   name?: string;
@@ -45,16 +45,20 @@ type NativeCatalogEntry = Omit<PluginCatalogEntry, 'permissions'> & {
 type NativeRuntimeContext = {
   pluginId: string;
   enabled: boolean;
+  sessionGeneration?: number;
   grantedCapabilities?: NativePluginPermission[];
   grantedPermissions?: RustPermissionId[];
   wasmBase64: string;
 };
 
-const permissionToCapability: Record<RustPermissionId, PluginCapability> = {
+const permissionToCapability: Record<RustPermissionId, PluginCenterCapability> = {
   ui: 'ui.render',
   evaluation_read: 'campus.evaluation.read',
   evaluation_stage: 'campus.evaluation.write',
   evaluation_submit: 'campus.evaluation.write',
+  enrollment_read: 'campus.enrollment.read',
+  enrollment_submit: 'campus.enrollment.submit',
+  storage_local: 'storage.local',
 };
 
 const capabilityToPermission: Record<PluginCenterCapability, RustPermissionId[]> = {
@@ -62,6 +66,9 @@ const capabilityToPermission: Record<PluginCenterCapability, RustPermissionId[]>
   'campus.evaluation.read': ['evaluation_read'],
   'campus.evaluation.write': ['evaluation_stage', 'evaluation_submit'],
   'campus.evaluation.stage': ['evaluation_stage'],
+  'campus.enrollment.read': ['enrollment_read'],
+  'campus.enrollment.submit': ['enrollment_submit'],
+  'storage.local': ['storage_local'],
 };
 
 const tauriUnavailableMessage =
@@ -69,9 +76,9 @@ const tauriUnavailableMessage =
 const writeRequiresDesktopMessage =
   '浏览器本地预览不执行插件安装、权限变更或学校写入操作。请在 Windows 客户端中使用此操作。';
 
-function mapPermission(value: NativePluginPermission): PluginCapability {
-  if (value in permissionToCapability) return permissionToCapability[value as RustPermissionId];
-  if (value === 'ui.render' || value === 'campus.evaluation.read' || value === 'campus.evaluation.write') return value;
+function mapPermission(value: NativePluginPermission): PluginCenterCapability {
+  if (Object.hasOwn(permissionToCapability,value)) return permissionToCapability[value as RustPermissionId];
+  if (Object.hasOwn(capabilityToPermission,value)) return value as PluginCenterCapability;
   throw new Error(`原生插件服务返回了未知权限：${String(value)}`);
 }
 
@@ -124,6 +131,9 @@ function capabilityForOperation(capability: PluginCapability, operation: string)
   }
   if (capability === 'campus.evaluation.write' && operation === 'stageCourseEvaluation') return 'evaluation_stage';
   if (capability === 'campus.evaluation.write' && operation === 'submitEvaluationTask') return 'evaluation_submit';
+  if (capability === 'storage.local' && (operation === 'loadDraft' || operation === 'saveDraft')) return 'storage_local';
+  if (capability === 'campus.enrollment.read' && (operation === 'getState' || operation === 'verifyLogin')) return 'enrollment_read';
+  if (capability === 'campus.enrollment.submit' && (operation === 'confirmPlan' || operation === 'cancelPlan')) return 'enrollment_submit';
   throw new Error('插件请求的能力或操作组合不受支持。');
 }
 
@@ -217,10 +227,15 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     return {
       pluginId: context.pluginId,
       enabled: context.enabled,
+      sessionGeneration: context.sessionGeneration,
       // The existing Wasm protocol uses this capability for staging; the runtime
       // and Rust host independently block final submission in stage-only mode.
-      grantedCapabilities: grantsFor(context, mode).map(grant =>
-        grant === 'campus.evaluation.stage' ? 'campus.evaluation.write' : grant),
+      grantedCapabilities: grantsFor(context, mode).flatMap(grant => {
+        switch(grant) {
+          case 'campus.evaluation.stage': return ['campus.evaluation.write'];
+          default: return [grant];
+        }
+      }),
       wasmBytes: decodeBase64(context.wasmBase64),
     };
   }
@@ -230,11 +245,12 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     capability: PluginCapability,
     operation: string,
     payload: unknown,
+    sessionGeneration?: number,
   ): Promise<unknown> {
     const nativeCapability = capabilityForOperation(capability, operation);
     if (!isTauri()) throw new Error(tauriUnavailableMessage);
     if (capability !== 'campus.evaluation.write' || !isRecord(payload) || typeof payload.taskId !== 'string' || typeof payload.batchId !== 'string' || !Array.isArray(payload.courseIds) || !payload.courseIds.every(id => typeof id === 'string')) {
-      return invoke<unknown>('plugin_capability', { pluginId, capability: nativeCapability, operation, payload });
+      return invoke<unknown>('plugin_capability', { pluginId, capability: nativeCapability, operation, payload, sessionGeneration });
     }
     if (operation === 'stageCourseEvaluation' && isRecord(payload.evaluation) && isRecord(payload.evaluation.dimensions) &&
         Object.values(payload.evaluation.dimensions).every(answer => typeof answer === 'string' && !answer.trim())) {

@@ -211,7 +211,7 @@ export default function App() {
         const installedById = new Map(installed.map(item => [item.id, item]));
         for (const entry of catalog) {
           const item = installedById.get(entry.id);
-          if (item && isNewerVersion(entry.version, item.version)) {
+          if (item && !entry.incompatibility && isNewerVersion(entry.version, item.version)) {
             found.push({
               id: `plugin:${entry.id}:${entry.version}`,
               title: `插件更新：${entry.name}`,
