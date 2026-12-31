@@ -45,10 +45,20 @@ function SortableList({node,onEvent,disabled}:{node:SortableNode;onEvent:Control
         endDrag();
         if(source!==id&&node.items.some(item=>item.id===source))move(source,index);
       }}>
+      <div className="wh-plugin-sortable-order">
+        <span className="wh-plugin-sortable-handle" aria-hidden="true" title="拖动调整顺序" draggable={!disabled&&node.items.length>1}
+          onDragStart={event=>{
+            if(disabled||node.items.length<2){event.preventDefault();return;}
+            dragSource.current=id;
+            event.dataTransfer.setData('text/plain','');
+            event.dataTransfer.effectAllowed='move';
+          }} onDragEnd={endDrag}>⠿</span>
+        <span className="wh-plugin-sortable-rank">{String(index+1).padStart(2,'0')}</span>
+      </div>
       <span className="wh-plugin-sortable-label">{label}</span>
       <div className="wh-plugin-sortable-note">
         <button type="button" className="wh-plugin-sortable-icon" aria-label={`编辑 ${label} 的备注`}
-          title={note?'编辑备注':'添加备注'} aria-expanded={openNote===id} disabled={disabled}
+          title={note?'编辑备注':'添加备注'} aria-expanded={openNote===id} data-has-note={Boolean(note)} disabled={disabled}
           onClick={()=>setOpenNote(openNote===id?undefined:id)}><Icon name="pencil" size={15}/></button>
         {openNote===id&&<input ref={noteInput} aria-label={`${label} 的备注`} defaultValue={note} disabled={disabled}
           onKeyDown={event=>{
@@ -64,19 +74,12 @@ function SortableList({node,onEvent,disabled}:{node:SortableNode;onEvent:Control
           onCompositionEnd={event=>saveNote(id,event.currentTarget)}/>}
       </div>
       <div className="wh-plugin-sortable-actions">
-        <span className="wh-plugin-sortable-handle" aria-hidden="true" title="拖动调整顺序" draggable={!disabled}
-          onDragStart={event=>{
-            if(disabled){event.preventDefault();return;}
-            dragSource.current=id;
-            event.dataTransfer.setData('text/plain','');
-            event.dataTransfer.effectAllowed='move';
-          }} onDragEnd={endDrag}>⠿</span>
         <button type="button" className="wh-plugin-sortable-icon" aria-label={`上移 ${label}`} disabled={disabled||index===0}
           onClick={()=>move(id,index-1)}>↑</button>
         <button type="button" className="wh-plugin-sortable-icon" aria-label={`下移 ${label}`} disabled={disabled||index===node.items.length-1}
           onClick={()=>move(id,index+1)}>↓</button>
         <button type="button" className="wh-plugin-sortable-icon" aria-label={`移除 ${label}`} disabled={disabled}
-          onClick={()=>onEvent(node.id,'remove',{id})}>×</button>
+          onClick={()=>onEvent(node.id,'remove',{id})}>移除</button>
       </div>
     </li>)}
   </ol>;
@@ -106,12 +109,12 @@ export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites
       case 'text': return <p key={index}>{node.text}</p>;
       case 'datetime': return <p key={index}>{node.label} <time dateTime={new Date(node.epochMs).toISOString()}>{localDateTime.format(node.epochMs)}</time></p>;
       case 'heading': {const Tag=node.level===2?'h2':'h3';return <Tag key={index}>{node.text}</Tag>;}
-      case 'button': if ((hideEvaluationWrites && (node.id==='submit' || node.id==='retry')) || (readOnly && node.id==='stage')) return null; return <button key={index} className="wh-btn wh-outline" disabled={busy||node.disabled} onClick={()=>onEvent(node.id,node.action)}>{node.label}</button>;
+      case 'button': if ((hideEvaluationWrites && (node.id==='submit' || node.id==='retry')) || (readOnly && node.id==='stage')) return null; return <button key={index} type="button" className={`wh-btn ${node.appearance==='primary'?'wh-primary':'wh-outline'}${node.fullWidth?' wh-plugin-button-wide':''}`} disabled={busy||node.disabled} onClick={()=>onEvent(node.id,node.action)}>{node.label}</button>;
       case 'field': {
         if (evaluation&&node.id==='pjfs') return null;
         const disabled=busy||node.disabled;
         const change=(value:string)=>onEvent(node.id,'change',value);
-        return <label key={index} className="wh-plugin-field">{node.label}{node.inputType==='datetime-local'?
+        return <label key={index} className="wh-plugin-field">{node.label}{node.description&&<span className="wh-plugin-field-description">{node.description}</span>}{node.inputType==='datetime-local'?
           <input type="datetime-local" step={1} value={node.value} disabled={disabled} onChange={event=>{
             const input=event.currentTarget;
             const local=input.value;
@@ -124,6 +127,12 @@ export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites
           <input value={node.value} placeholder={node.placeholder} disabled={disabled} onChange={event=>change(event.currentTarget.value)}/>}
         </label>;
       }
+      case 'panels': return <div key={index} className="wh-plugin-panels" data-columns={node.panels.length}>
+        {node.panels.map(({title,count,items},i)=><section key={i} className="wh-plugin-panel" aria-label={title}>
+          <h3>{title}{count!==undefined&&<span className="wh-plugin-panel-count">{count}</span>}</h3>
+          {items.map(render)}
+        </section>)}
+      </div>;
       case 'sortable-list': return <SortableList key={node.id} node={node} onEvent={onEvent} disabled={busy||node.disabled===true}/>;
       case 'select': {
         if(node.appearance==='tiles') return <fieldset key={index} className="wh-rating-row" disabled={busy||node.disabled}><legend>{node.label}</legend><div className="wh-rating-options">{node.options.map(option=><label className="wh-rating-tile" key={option.value}><input type="radio" name={'rating-'+node.id} value={option.value} checked={node.value===option.value} onChange={()=>onEvent(node.id,'change',option.value)}/><span>{option.label}</span></label>)}</div></fieldset>;
@@ -138,5 +147,5 @@ export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites
       case 'notice': return <div key={index} className={`wh-plugin-view-notice is-${node.tone}`} role={node.tone==='error'?'alert':'status'}>{node.text}</div>;
     }
   };
-  return <section className={view.nodes.some(node=>node.type==='table')?'wh-plugin-view wh-plugin-view-wide':'wh-plugin-view'} aria-label={view.title}>{view.showTitle&&<h1>{view.title}</h1>}{view.nodes.map((node,index)=>render(node,index))}</section>;
+  return <section className={view.nodes.some(node=>node.type==='table'||node.type==='panels')?'wh-plugin-view wh-plugin-view-wide':'wh-plugin-view'} aria-label={view.title}>{view.showTitle&&<h1>{view.title}</h1>}{view.nodes.map(render)}</section>;
 }

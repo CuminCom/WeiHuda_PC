@@ -65,3 +65,23 @@ test('datetime display accepts only a representable epoch timestamp',()=>{
   assert.throws(()=>view({...timestamp,epochMs}),/组件字段无效/);
  }
 });
+
+test('panels accept two cards with a zero count, field description and primary action',()=>{
+ const field={type:'field',id:'sections',label:'教学班编号',value:'',description:'完整编号',multiline:true};
+ const button={type:'button',id:'confirm',label:'确认',action:'click',appearance:'primary',fullWidth:true};
+ const panels={type:'panels',panels:[{title:'优先列表',count:0,items:[field]},{title:'执行设置',items:[button]}]};
+ const validated=view(panels);
+ assert.equal(validated.panels[0].count,0);
+ assert.deepEqual(validated.panels[0].items[0],{...field,placeholder:undefined,disabled:false});
+ assert.deepEqual(validated.panels[1].items[0],{...button,disabled:false});
+ assert.deepEqual(view({...button,appearance:undefined,fullWidth:undefined}),{
+  type:'button',id:'confirm',label:'确认',action:'click',disabled:false,
+ });
+});
+
+test('panels reject invalid counts, extra columns and nested panels',()=>{
+ const card={title:'列表',items:[]};
+ assert.throws(()=>view({type:'panels',panels:[card,card,card]}),/组件字段无效/);
+ assert.throws(()=>view({type:'panels',panels:[{...card,count:-1}]}),/分栏字段无效/);
+ assert.throws(()=>view({type:'panels',panels:[{...card,items:[{type:'panels',panels:[card]}]}]}),/组件字段无效/);
+});

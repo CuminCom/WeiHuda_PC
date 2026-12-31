@@ -16,8 +16,9 @@ export type PluginViewNode =
   | {type:'text'; text:string}
   | {type:'datetime'; label:string; epochMs:number}
   | {type:'heading'; level:2|3; text:string}
-  | {type:'button'; id:string; label:string; action:string; disabled?:boolean}
-  | {type:'field'; id:string; label:string; value:string; placeholder?:string; multiline?:boolean; disabled?:boolean; inputType?:'datetime-local'}
+  | {type:'button'; id:string; label:string; action:string; disabled?:boolean; appearance?:'primary'; fullWidth?:boolean}
+  | {type:'field'; id:string; label:string; value:string; placeholder?:string; description?:string; multiline?:boolean; disabled?:boolean; inputType?:'datetime-local'}
+  | {type:'panels'; panels:Array<{title:string; count?:number; items:PluginViewNode[]}>}
   | {type:'sortable-list'; id:string; items:Array<{id:string;label:string;note:string}>; noteLimit:number;disabled?:boolean}
   | {type:'select'; appearance?:'tiles'; id:string; label:string; value:string; options:Array<{label:string;value:string}>; disabled?:boolean}
   | {type:'checkbox'; id:string; label:string; checked:boolean; disabled?:boolean}

@@ -11,7 +11,7 @@ const allowedOperations:Record<PluginCapability,ReadonlySet<string>>={
 export function evaluationPreviewAllows(mode:PluginEvaluationPreviewMode, capability:PluginCapability, operation:string){
  return capability!=='campus.evaluation.write'||mode==='normal'||(mode==='stage-only'&&operation==='stageCourseEvaluation');
 }
-const supportedNodes=new Set(['text','datetime','heading','button','field','sortable-list','select','checkbox','list','table','actions','dialog','notice']);
+const supportedNodes=new Set(['text','datetime','heading','button','field','panels','sortable-list','select','checkbox','list','table','actions','dialog','notice']);
 function validTable(raw:Record<string,any>){
  if(!Array.isArray(raw.headers)||raw.headers.length===0||raw.headers.length>32||!raw.headers.every((header:unknown)=>typeof header==='string')||!Array.isArray(raw.rows)||raw.rows.length>200)return false;
  const all=raw.selectAll;
@@ -31,8 +31,29 @@ export function validatePluginView(value:unknown):PluginViewDescription {
    case'text':if(typeof raw.text==='string')return{type:'text',text:limit(raw.text)};break;
    case'datetime':if(str(raw.label)&&Number.isSafeInteger(raw.epochMs)&&Math.abs(raw.epochMs)<=8_640_000_000_000_000)return{type:'datetime',label:raw.label,epochMs:raw.epochMs};break;
    case'heading':if((raw.level===2||raw.level===3)&&typeof raw.text==='string')return{type:'heading',level:raw.level,text:limit(raw.text)};break;
-   case'button':if(str(raw.id)&&str(raw.label)&&str(raw.action))return{type:'button',id:limit(raw.id),label:limit(raw.label),action:limit(raw.action),disabled:raw.disabled===true};break;
-   case'field':if(str(raw.id)&&str(raw.label)&&typeof raw.value==='string'&&(raw.inputType===undefined||(raw.inputType==='datetime-local'&&raw.multiline!==true)))return{type:'field',id:limit(raw.id),label:limit(raw.label),value:limit(raw.value),placeholder:typeof raw.placeholder==='string'?limit(raw.placeholder):undefined,multiline:raw.multiline===true,disabled:raw.disabled===true,...(raw.inputType==='datetime-local'?{inputType:'datetime-local' as const}:{})};break;
+   case'button': {
+    if(!str(raw.id)||!str(raw.label)||!str(raw.action)||(raw.appearance!==undefined&&raw.appearance!=='primary')||(raw.fullWidth!==undefined&&typeof raw.fullWidth!=='boolean'))break;
+    return {type:'button',id:raw.id,label:raw.label,action:raw.action,disabled:raw.disabled===true,
+     ...(raw.appearance==='primary'?{appearance:'primary' as const}:{}),
+     ...(raw.fullWidth===true?{fullWidth:true}:{})};
+   }
+   case'field': {
+    if(!str(raw.id)||!str(raw.label)||typeof raw.value!=='string'||(raw.description!==undefined&&typeof raw.description!=='string')||
+      (raw.inputType!==undefined&&(raw.inputType!=='datetime-local'||raw.multiline===true)))break;
+    return {type:'field',id:raw.id,label:raw.label,value:limit(raw.value),placeholder:typeof raw.placeholder==='string'?limit(raw.placeholder):undefined,
+     multiline:raw.multiline===true,disabled:raw.disabled===true,
+     ...(typeof raw.description==='string'?{description:limit(raw.description)}:{}),
+     ...(raw.inputType==='datetime-local'?{inputType:'datetime-local' as const}:{})};
+   }
+   case'panels': {
+    if(depth!==0||!Array.isArray(raw.panels)||raw.panels.length<1||raw.panels.length>2)break;
+    const panels=raw.panels.map(panel=>{
+     if(!record(panel)||!str(panel.title)||!panel.title.trim()||!Array.isArray(panel.items)||panel.items.length>30||
+       (panel.count!==undefined&&(!Number.isSafeInteger(panel.count)||panel.count<0||panel.count>9999)))throw new Error('插件分栏字段无效。');
+     return {title:panel.title,...(panel.count!==undefined?{count:panel.count}:{}),items:visit(panel.items,depth+1)};
+    });
+    return {type:'panels',panels};
+   }
    case'sortable-list':{
     if(!str(raw.id)||!raw.id||!Array.isArray(raw.items)||raw.items.length>50||!Number.isInteger(raw.noteLimit)||raw.noteLimit<1||raw.noteLimit>120)break;
     const ids=new Set<string>();
