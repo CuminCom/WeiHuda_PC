@@ -216,15 +216,16 @@ async fn automatic_login_is_scoped_to_the_expired_account() {
     let app = fixture.app();
     // Build the mismatched state directly, without replacing a Windows credential
     // in place and depending on when its old blob stops being visible.
+    let old_ticket = ticket("fixture=old");
+    app.vault.save(&old_ticket, false).unwrap();
     set_policy(&app, AutoReloginRetention::UntilLogout, now_epoch(), PRIVACY_POLICY_VERSION);
     app.credentials.save("fixture-other-account", PASSWORD).unwrap();
     assert_eq!(app.credentials.account().unwrap().as_deref(), Some("fixture-other-account"));
     {
         let mut session = app.session.lock().await;
-        activate(&app, &mut session, ticket("fixture=old"), ACCOUNT, false, false).await.unwrap();
-        expire_session(&app, &mut session).await;
-        assert_eq!(session.active_token().err(), Some(EXPIRED));
+        activate(&app, &mut session, old_ticket, ACCOUNT, false, false).await.unwrap();
     }
+    mark_expired(&app).await;
     let auth = resume(&app, unexpected_login).await;
     assert_eq!(auth.state, "guest");
     assert_eq!(auth.message, Some(WRONG_ACCOUNT));
