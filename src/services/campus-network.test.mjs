@@ -31,8 +31,10 @@ test('campus-network queries require native consent and preserve results only wi
       };
       function Harness({call,allowed}) {
         const http=useHttpQueries(true,allowed,call);
-        return <Services page="life" call={call} http={http.queries}
-          httpPending={allowed&&http.pending} httpFailed={allowed&&http.failed}/>;
+        return <div data-http-disabled={!allowed&&!http.pending&&!http.failed}>
+          <Services page="life" call={call} http={http.queries}
+            httpPending={allowed&&http.pending} httpFailed={allowed&&http.failed}/>
+        </div>;
       }
       let owner, call;
       window.mount=(login,allowed=false)=>{
@@ -72,7 +74,9 @@ test('campus-network queries require native consent and preserve results only wi
     const result=name=>page.getByRole('region',{name:`${name}查询结果`,exact:true});
     const protectedOps=['net_usage','net_month_detail','net_day_detail','net_orders','net_overdue','net_lock','electricity_compatible'];
     const requests=()=>page.evaluate(()=>window.calls);
+    const requestCount=async(login,op)=>(await requests()).filter(([owner,name])=>owner===login&&name===op).length;
     const pendingProtected=async()=> (await requests()).filter(([,op])=>protectedOps.includes(op));
+    const httpDisabled=()=>expect(page.locator('[data-http-disabled]')).toHaveAttribute('data-http-disabled','true');
     assert.deepEqual(await pendingProtected(),[]);
     await button('校园网').click();
     await expect(result('已用流量（门户）')).toContainText('7.25 GB');
@@ -89,12 +93,15 @@ test('campus-network queries require native consent and preserve results only wi
     await page.evaluate(()=>{window.enable='error';window.mount('A',true);});
     await expect(page.getByRole('alert')).toContainText('未能应用 HTTP 查询设置');
     assert.deepEqual(await pendingProtected(),[]);
+    const disableAfterError=await requestCount('A','net_http_disable');
     await page.evaluate(()=>window.mount('A',false));
     await expect(httpHint).toBeVisible();
-    await expect.poll(async()=> (await requests()).filter(([,op])=>op==='net_http_disable').length).toBeGreaterThan(0);
+    await expect.poll(()=>requestCount('A','net_http_disable')).toBe(disableAfterError+1);
+    await httpDisabled();
     await expect(page.getByText('正在应用 HTTP 查询设置…',{exact:true})).toHaveCount(0);
     await page.evaluate(()=>{window.enable='deferred';window.mount('A',true);});
     await expect(page.getByText('正在应用 HTTP 查询设置…',{exact:true})).toBeVisible();
+    await expect.poll(()=>requestCount('A','net_http_enable')).toBe(2);
     assert.deepEqual(await pendingProtected(),[]);
     await page.evaluate(()=>window.confirm());
     await expect(result('本月套餐')).toContainText('30%');
@@ -140,8 +147,11 @@ test('campus-network queries require native consent and preserve results only wi
     await result('本月套餐').locator('..').getByRole('button',{name:'刷新',exact:true}).click();
     await expect.poll(()=>page.evaluate(()=>typeof window.releaseClosed)).toBe('function');
     const beforeClose=await pendingProtected();
+    const disableBeforeClose=await requestCount('A','net_http_disable');
     await page.evaluate(()=>window.mount('A',false));
-    await expect.poll(async()=> (await requests()).filter(([,op])=>op==='net_http_disable').length).toBeGreaterThan(0);
+    await expect.poll(()=>requestCount('A','net_http_disable')).toBe(disableBeforeClose+1);
+    await httpDisabled();
+    await expect(httpHint).toBeVisible();
     await page.evaluate(()=>window.releaseClosed());
     await expect(page.getByText('关闭后旧记录')).toHaveCount(0);
     assert.deepEqual(await pendingProtected(),beforeClose);
@@ -149,14 +159,16 @@ test('campus-network queries require native consent and preserve results only wi
     await page.evaluate(()=>{window.answers.net_usage=()=>new Promise(resolve=>{window.releaseOld=()=>resolve({total_usage:'账号 A 旧记录',upload_usage:'0GB',download_usage:'0GB',base_package_surplus:0});});window.enable='deferred';});
     await page.evaluate(()=>window.mount('A',true));
     await expect(page.getByText('正在应用 HTTP 查询设置…',{exact:true})).toBeVisible();
+    await expect.poll(()=>requestCount('A','net_http_enable')).toBe(3);
     await page.evaluate(()=>window.confirm());
     await expect.poll(()=>page.evaluate(()=>typeof window.releaseOld)).toBe('function');
     await page.evaluate(()=>window.mount('B'));
+    await expect.poll(()=>requestCount('B','net_http_disable')).toBe(1);
+    await httpDisabled();
+    await expect(heading('校园卡余额')).toBeVisible();
     await page.evaluate(()=>window.releaseOld());
     await expect(page.getByText('账号 A 旧记录')).toHaveCount(0);
 
-    await page.evaluate(()=>{window.httpAllowed=false;window.mount('B');});
-    await expect(heading('校园卡余额')).toBeVisible();
     await button('校园网').click();
     await expect(httpHint).toBeVisible();
     await expect(result('本月套餐')).toHaveCount(0);
