@@ -79,13 +79,13 @@ export function present(op: Op, raw: unknown): Result {
     return {summary:pick(r,['balance','id']),rows:[],summaryOnly:true,balanceSource:r.source==='iportal'?'学校个人门户（iPortal）':'校园门户（PT）'};
   }
   if(op==='net_portal_usage'){
-    if(raw===null)return {rows:[],summaryOnly:true,empty:'个人门户没有向当前账号提供流量数据；这不是 0 流量。'};
+    if(raw===null)return {rows:[],summaryOnly:true,empty:'门户未提供流量数据'};
     const r=object(raw,'value','unit');
     if(typeof r.value!=='string' || r.value.trim()!==r.value || !/^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(r.value) || !Number.isFinite(Number(r.value)) || typeof r.unit!=='string' || !['B','K','KB','M','MB','G','GB'].includes(r.unit))return bad();
     return {rows:[],summaryOnly:true,summary:{total_usage:`${r.value} ${r.unit}`}};
   }
   if(op==='email_portal_unread'){
-    if(raw===null)return {rows:[],summaryOnly:true,empty:'个人门户未向当前账号提供未读数量，无法判断是否有未读邮件。'};
+    if(raw===null)return {rows:[],summaryOnly:true,empty:'门户未提供未读数'};
     if(typeof raw!=='number' || !Number.isSafeInteger(raw) || raw<0 || raw>0xffffffff)return bad();
     return {rows:[],summaryOnly:true,summary:{value:raw}};
   }

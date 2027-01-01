@@ -36,11 +36,17 @@ function authFailureResult(value: unknown): boolean {
 }
 function readable(error: unknown, fallback: string) {
   const s = text(error).trim();
+  // Present login-specific copy without changing the errors used for query recovery or diagnostics.
+  if (/^network:/i.test(s)) return '连接学校失败，请检查校园网或学校 VPN。';
+  if (casExpired(error)) return '登录已过期，请重新登录。';
+  if (/^not-logged-in(?:$|:)/i.test(s)) return '请重新登录学校账号。';
+  if (s === '无法安全读写 Windows 凭据管理器。') return '无法访问 Windows 凭据管理器，请手动登录。';
+  if (s === '无法安全读写本机会话，请检查当前 Windows 用户的应用数据目录。') return '无法读写本机登录数据，请检查存储权限。';
   if (!s || /__TAURI|invoke.*undefined|undefined.*invoke|<html|<!doctype|https?:\/\/|cookie|token=|password=/i.test(s)) return fallback;
   return s.slice(0, 360);
 }
 function checked(a: Auth) {
-  if (!a || !['guest', 'sms', 'authenticated'].includes(a.state) || (a.state !== 'guest' && (typeof a.account !== 'string' || !a.account.trim()))) throw new Error('学校认证未返回有效账号，请重新登录。');
+  if (!a || !['guest', 'sms', 'authenticated'].includes(a.state) || (a.state !== 'guest' && (typeof a.account !== 'string' || !a.account.trim()))) throw new Error('未收到有效学校账号，请重新登录。');
   return a;
 }
 
@@ -72,7 +78,7 @@ export function useSession() {
         replace(a); setLoginOpen(a.state === 'sms');
         if (a.state !== 'sms' && a.message) setNotice(readable(a.message, '请重新登录学校账号。'));
       } catch (e) {
-        if (mounted) setNotice(readable(e, '暂时无法读取学校会话。你仍可浏览首页，在桌面应用中登录后即可查询。'));
+        if (mounted) setNotice(readable(e, '无法读取学校会话，请手动登录。'));
       } finally { if (mounted) working(false); }
     })();
     return () => {mounted = false;};
@@ -82,7 +88,7 @@ export function useSession() {
     working(true);
     // Invalidate all callbacks before awaiting the native logout, including pending queries.
     diagnostics.clear(); replace(guest); setLoginOpen(false); setAuthError(''); setRetryExit(false); setAutoReloginError('');
-    setNotice(reason === 'expired' ? '登录已过期，个人查询已收起。请重新登录。' : '');
+    setNotice(reason === 'expired' ? '登录已过期，请重新登录。' : '');
     try {
       if (reason === 'logout') {
         await bridge.logout();
@@ -90,10 +96,10 @@ export function useSession() {
       } else {
         const auth = checked(await bridge.clearSession());
         replace(auth);
-        setNotice(reason === 'expired' ? '登录已过期，个人查询已收起。请重新登录。' : '已取消本次验证。');
+        setNotice(reason === 'expired' ? '登录已过期，请重新登录。' : '已取消验证。');
       }
     } catch {
-      setNotice('已收起个人数据，但未确认本机保存的会话已清除。请重试退出。'); setRetryExit(true);
+      setNotice('未能确认本机登录数据已清除。'); setRetryExit(true);
     } finally { working(false); }
   }, [replace, working]);
   const authenticate = async (action: () => Promise<Auth>) => {
@@ -103,11 +109,11 @@ export function useSession() {
       const a = checked(await action());
       replace(a);
       if (a.state === 'authenticated') setLoginOpen(false);
-      else if (a.state === 'guest') setAuthError(readable(a.message, '登录未完成，请核对账号并重试。'));
+      else if (a.state === 'guest') setAuthError(readable(a.message, '登录未完成，请重试。'));
     } catch (e) {
       if (current.current.auth.state === 'sms' && expired(e)) {
-        replace({...guest, autoRelogin: current.current.auth.autoRelogin}); setAuthError('本次验证已过期，请重新输入账号和密码。');
-      } else setAuthError(readable(e, '无法完成认证，请确认已在桌面应用中连接校园网或学校 VPN 后重试。'));
+        replace({...guest, autoRelogin: current.current.auth.autoRelogin}); setAuthError('验证码已过期，请重新登录。');
+      } else setAuthError(readable(e, '登录失败。请检查校园网或学校 VPN 后重试。'));
     } finally { working(false); }
   };
   const resume = useCallback(async (op: string) => {
@@ -119,21 +125,21 @@ export function useSession() {
     // Invalidate the prior workspace synchronously, so concurrent and late
     // responses from the expired native session cannot start another recovery.
     diagnostics.clear(); replace({...guest, autoRelogin: true});
-    setAuthError(''); setAutoReloginError(''); setNotice('正在重新登录学校账号…');
-    const fallback = '暂时无法自动重新登录。你可以手动登录，或在设置中关闭自动重新登录。';
+    setAuthError(''); setAutoReloginError(''); setNotice('正在自动登录…');
+    const fallback = '自动登录失败，请手动登录。';
     try {
       const auth = checked(await bridge.resumeLogin());
       if (auth.state !== 'guest' && auth.account !== previous.account) {
         replace(checked(await bridge.clearSession()));
-        setNotice('自动登录返回了其他账号，请手动登录。');
+        setNotice('自动登录账号不一致，请手动登录。');
         return;
       }
       replace(auth); setLoginOpen(auth.state === 'sms');
       setNotice(auth.state === 'sms' ? '' : auth.state === 'guest'
         ? readable(auth.message, fallback)
-        : auth.message ? readable(auth.message, '') : '学校会话已恢复。');
-    } catch {
-      setNotice(fallback);
+        : auth.message ? readable(auth.message, '') : '已重新登录。');
+    } catch (e) {
+      setNotice(readable(e, fallback));
     } finally { working(false); }
   }, [end, replace, working]);
   function changeAutoRelogin(password?: string, retention: AutoReloginRetention = 'until_logout'): Promise<boolean> {
@@ -152,7 +158,7 @@ export function useSession() {
       if (enabled) recoveredOps.current.clear();
       return true;
     }, () => false).then(ok => {
-      if (!ok) setAutoReloginError(enabled ? '未能安全保存密码，请重试。' : '未能删除保存的密码，请重试。');
+      if (!ok) setAutoReloginError(enabled ? '密码未保存，请重试。' : '密码未删除，请重试。');
       return ok;
     }).finally(() => {credentialWrite.current = null; working(false);});
     credentialWrite.current = pending;
@@ -168,7 +174,7 @@ export function useSession() {
       recoveredOps.current.clear();
       return true;
     }, () => false).then(ok => {
-      if (!ok) setAutoReloginError('未能更新自动登录期限，请重试。');
+      if (!ok) setAutoReloginError('期限未更新，请重试。');
       return ok;
     }).finally(() => {credentialWrite.current = null; working(false);});
     credentialWrite.current = pending;

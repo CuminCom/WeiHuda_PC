@@ -157,6 +157,17 @@
   min-width: 0;
 }
 
+.wh-plugin-sortable-note:has(input) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.wh-plugin-sortable-note small {
+  grid-column: 2;
+  color: #476659;
+  font-size: 11px;
+}
+
 .wh-plugin-sortable-note input {
   width: min(14rem, 100%);
   min-width: 0;

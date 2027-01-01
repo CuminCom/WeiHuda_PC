@@ -423,8 +423,8 @@ mod traffic_permission_tests {
 }
 
 const PLUGIN_TRUSTED_KEY: [u8; 32] = [0xbe, 0x38, 0x9f, 0x53, 0x80, 0x23, 0x42, 0x8d, 0xf9, 0x78, 0xb8, 0x82, 0x6e, 0xe8, 0x8f, 0x0b, 0xb4, 0x67, 0xf4, 0xc5, 0x9a, 0x7a, 0x76, 0x2f, 0x75, 0x37, 0x6b, 0xb2, 0xb9, 0x26, 0xc7, 0x43];
-const PLUGIN_CONFIRM: &str = "consent-required: 请确认本次插件管理操作。";
-const PLUGIN_LIMIT: &str = "invalid-args: 插件请求参数无效或过大。";
+const PLUGIN_CONFIRM: &str = "consent-required: 请先确认此操作。";
+const PLUGIN_LIMIT: &str = "invalid-args: 插件请求无效或过大。";
 const PLUGIN_EVAL_UNAVAILABLE: &str = "capability-unavailable: 此教学评价操作尚未接通。";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -462,7 +462,10 @@ const PLUGIN_OFFLINE_PREVIEW: bool = cfg!(feature = "plugin-offline-preview");
 const PREVIEW_READ_ONLY: &str = "只读预览禁止向学校暂存或提交评价。";
 const STAGE_ONLY_SUBMIT_BLOCKED: &str = "评教暂存测试模式禁止最终提交评价。";
 const SUBMIT_WORKFLOW_UNVERIFIED: &str = "当前版本只支持暂存。最终提交方式尚未验证，未向学校发送最终提交请求。";
-const EVALUATION_WRITE_UNKNOWN: &str = "evaluation-write-result-unknown: 评教写入结果无法确认，已锁定本任务；请在学校平台人工核对状态；此客户端会话中不会重试该任务。";
+const EVALUATION_WRITE_UNKNOWN: &str = "evaluation-write-result-unknown: 无法确认学校是否已保存。本次登录不会再提交此任务，请到学校评教平台核对。";
+const EVALUATION_TASKS_INCOMPLETE: &str = "学校返回的评教任务不完整，请重试。";
+const EVALUATION_COURSES_INCOMPLETE: &str = "学校返回的评教课程不完整，请重试。";
+const EVALUATION_COURSE_STATUS_UNKNOWN: &str = "无法确认课程是否已评价，请重新查询。";
 const STAGE_DUPLICATE: &str = "本课程已成功暂存，不能重复暂存；如需确认状态，请重新读取学校状态。";
 const STAGE_IN_FLIGHT: &str = "本任务已有课程暂存请求正在处理中，已拒绝并发请求。";
 
@@ -498,7 +501,7 @@ async fn current_plugin_directory(store: &plugin_store::PluginStore, now: i64) -
     use plugin_store::Capability::*;
     let candidates = [Ui, EvaluationRead, EvaluationStage, EvaluationSubmit, StorageLocal, EnrollmentRead, EnrollmentSubmit];
     let supported: Vec<_> = candidates.into_iter().filter(|capability| evaluation_capability_access(capability, false).is_ok()).collect();
-    store.fetch_directory(now, env!("CARGO_PKG_VERSION"), 1, &supported).await.map_err(|error| error.to_string())
+    store.fetch_directory(now, env!("CARGO_PKG_VERSION"), 1, &supported).await.map_err(|error| error.directory_message().into())
 }
 
 #[tauri::command]
@@ -524,14 +527,14 @@ async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
             if evaluation_capability_access(capability, PLUGIN_OFFLINE_PREVIEW).is_err() { continue; }
             let (name, mode, description) = match capability {
                 plugin_store::Capability::Ui => ("ui", "read", "在微湖大内显示插件页面。"),
-                plugin_store::Capability::EvaluationRead => ("evaluation_read", "read", "读取当前账号可评价任务、课程与评价维度。"),
-                plugin_store::Capability::EnrollmentRead => ("enrollment_read", "read", "复用当前账号进入学校选课中心，读取轮次和教学班。学校教务使用 HTTP。"),
-                plugin_store::Capability::EnrollmentSubmit => ("enrollment_submit", "write", "按你确认的课程清单、顺序和时间提交选课。"),
-                plugin_store::Capability::StorageLocal => ("storage_local", "write", "在本机保存当前账号的插件草稿。"),
+                plugin_store::Capability::EvaluationRead => ("evaluation_read", "read", "读取本人评教任务，含课程和评价指标。"),
+                plugin_store::Capability::EnrollmentRead => ("enrollment_read", "read", "读取本账号的选课轮次和教学班。教务连接使用 HTTP（明文）。"),
+                plugin_store::Capability::EnrollmentSubmit => ("enrollment_submit", "write", "按你确认的课程、顺序和时间提交选课。"),
+                plugin_store::Capability::StorageLocal => ("storage_local", "write", "仅在本机保存当前账号的草稿。"),
                 plugin_store::Capability::EvaluationStage | plugin_store::Capability::EvaluationSubmit => {
                     if has_write { continue; }
                     has_write = true;
-                    ("evaluation_stage", "write", if EVALUATION_FINAL_SUBMIT_ENABLED { "经你确认后暂存课程；另经最终确认后可逐门提交普通评教。" } else { "经你逐次确认后暂存课程评价；此版本不会最终提交。" })
+                    ("evaluation_stage", "write", if EVALUATION_FINAL_SUBMIT_ENABLED { "暂存和最终提交分别确认。" } else { "经你逐次确认后暂存课程评价；此版本不会最终提交。" })
                 }
             };
             permissions.push(serde_json::json!({"capability":name,"mode":mode,"description":description}));
@@ -541,13 +544,13 @@ async fn plugin_catalog(st: State<'_, AppState>) -> Result<Vec<Value>, String> {
             "summary":entry.summary,"publisher":entry.publisher,"category":entry.category,
             "minHostVersion":entry.min_host_version,"incompatibility":entry.incompatibility,
             "unsupportedPermissions":entry.manifest.permissions.iter().filter(|name| !known_permissions.iter().any(|cap| cap.name() == name.as_str())).collect::<Vec<_>>(),
-            "signature":if PLUGIN_OFFLINE_PREVIEW { "内置只读预览 · 已通过官方 Ed25519 签名验证" } else { "已通过官方 Ed25519 签名验证" },"permissions":permissions
+            "signature":if PLUGIN_OFFLINE_PREVIEW { "内置只读预览 · 已通过官方 Ed25519 签名验证" } else { "目录已通过官方签名验证" },"permissions":permissions
         }));
     }
     Ok(entries)
 }
 #[tauri::command]
-fn plugin_list_installed(st: State<'_, AppState>) -> Result<Vec<InstalledPluginDto>, String> { st.plugins.as_ref().ok_or("plugin-store-unavailable")?.list().map(|xs| xs.into_iter().map(|(m,s)| installed_dto(m,s)).collect()).map_err(|e| e.to_string()) }
+fn plugin_list_installed(st: State<'_, AppState>) -> Result<Vec<InstalledPluginDto>, String> { st.plugins.as_ref().ok_or("plugin-store-unavailable")?.list().map(|xs| xs.into_iter().map(|(m,s)| installed_dto(m,s)).collect()).map_err(|e| e.user_message().into()) }
 #[tauri::command]
 async fn plugin_install(plugin_id: String, preserve_state: Option<bool>, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> {
     plugin_confirm(confirmation)?;
@@ -563,9 +566,9 @@ async fn plugin_install(plugin_id: String, preserve_state: Option<bool>, confirm
         if let Some(reason) = directory.entries.iter().find(|entry| entry.manifest.id == plugin_id).and_then(|entry| entry.incompatibility.as_ref()) {
             return Err(reason.clone());
         }
-        store.download_directory_and_install(&directory, &plugin_id, preserve_state.unwrap_or(false)).await.map_err(|error| error.to_string())?;
+        store.download_directory_and_install(&directory, &plugin_id, preserve_state.unwrap_or(false)).await.map_err(|error| error.user_message())?;
     }
-    let (manifest, state) = store.list().map_err(|error| error.to_string())?.into_iter().find(|(manifest, _)| manifest.id == plugin_id).ok_or("插件安装后状态丢失。")?;
+    let (manifest, state) = store.list().map_err(|error| error.user_message())?.into_iter().find(|(manifest, _)| manifest.id == plugin_id).ok_or("无法读取安装结果，请刷新插件中心。")?;
     Ok(installed_dto(manifest, state))
 }
 #[tauri::command]
@@ -573,7 +576,7 @@ fn plugin_uninstall(plugin_id: String, confirmation: PluginWriteConfirmation, st
     plugin_confirm(confirmation)?;
     if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
     let _mutation = enrollment_host::reserve_plugin_mutation(&st, &plugin_id, true)?;
-    st.plugins.as_ref().ok_or("plugin-store-unavailable")?.uninstall(&plugin_id).map_err(|e| e.to_string())
+    st.plugins.as_ref().ok_or("plugin-store-unavailable")?.uninstall(&plugin_id).map_err(|e| e.user_message().into())
 }
 #[tauri::command]
 fn plugin_set_enabled(plugin_id: String, enabled: bool, confirmation: PluginWriteConfirmation, st: State<'_, AppState>) -> Result<InstalledPluginDto, String> {
@@ -583,7 +586,7 @@ fn plugin_set_enabled(plugin_id: String, enabled: bool, confirmation: PluginWrit
     let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
     let (manifest, state) = store.set_enabled(&plugin_id, enabled, |capability| {
         evaluation_capability_access(capability, PLUGIN_OFFLINE_PREVIEW).is_ok()
-    }).map_err(|error| error.to_string())?;
+    }).map_err(|error| error.user_message())?;
     Ok(installed_dto(manifest, state))
 }
 #[tauri::command]
@@ -593,8 +596,8 @@ fn plugin_set_permission(plugin_id: String, capability: plugin_store::Capability
     if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
     let _mutation = enrollment_host::reserve_plugin_mutation(&st, &plugin_id, false)?;
     let store = st.plugins.as_ref().ok_or("plugin-store-unavailable")?;
-    let state = store.set_permission(&plugin_id, capability, granted).map_err(|e| e.to_string())?;
-    let (manifest, _, _) = store.read_verified_module(&plugin_id).map_err(|e| e.to_string())?;
+    let state = store.set_permission(&plugin_id, capability, granted).map_err(|e| e.user_message())?;
+    let (manifest, _, _) = store.read_verified_module(&plugin_id).map_err(|e| e.user_message())?;
     Ok(installed_dto(manifest, state))
 }
 #[tauri::command]
@@ -602,7 +605,7 @@ fn plugin_runtime_context(plugin_id: String, st: State<'_, AppState>) -> Result<
     if !plugin_id_ok(&plugin_id) { return Err(PLUGIN_LIMIT.into()); }
     let session_generation = st.generation.load(Ordering::SeqCst);
     let (manifest, state, wasm) = st.plugins.as_ref().ok_or("plugin-store-unavailable")?
-        .read_verified_module(&plugin_id).map_err(|error| error.to_string())?;
+        .read_verified_module(&plugin_id).map_err(|error| error.user_message())?;
     if !state.enabled { return Err("plugin-disabled: 插件未启用。".into()); }
     Ok(PluginRuntimeDto {
         plugin_id: manifest.id, enabled: state.enabled, granted_permissions: state.granted_permissions,
@@ -635,27 +638,23 @@ fn validate_evaluation_confirmation(
 }
 
 #[cfg(windows)]
-fn confirm_evaluation_batch_native(plugin_id: &str, task_id: &str, batch_id: &str, course_names: &[String]) -> bool {
+fn confirm_evaluation_batch_native(course_names: &[String]) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, IDYES};
-    let action = if EVALUATION_FINAL_SUBMIT_ENABLED {
-        "这一步只确认暂存；最终提交会再单独询问。暂存也会修改学校端草稿。"
-    } else {
-        "确认后，只会逐门暂存以上课程，不会最终提交。只有点击“是”才会向学校发送暂存请求。"
-    };
-    let message = evaluation_batch_confirmation_text(plugin_id, task_id, batch_id, course_names, action);
-    let title = "微湖大：确认评教批次";
+    let message = evaluation_batch_confirmation_text(course_names, EVALUATION_FINAL_SUBMIT_ENABLED);
+    let title = "微湖大：确认评教暂存范围";
     let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
 #[cfg(not(windows))]
-fn confirm_evaluation_batch_native(_: &str, _: &str, _: &str, _: &[String]) -> bool { false }
+fn confirm_evaluation_batch_native(_: &[String]) -> bool { false }
 
-fn evaluation_batch_confirmation_text(plugin_id: &str, task_id: &str, batch_id: &str, course_names: &[String], action: &str) -> String {
+fn evaluation_batch_confirmation_text(course_names: &[String], final_submission_enabled: bool) -> String {
     let courses = course_names.iter().take(20).cloned().collect::<Vec<_>>().join("\n• ");
     let more = if course_names.len() > 20 { format!("\n……另有 {} 门课程", course_names.len() - 20) } else { String::new() };
-    format!("插件“{plugin_id}”请求进行期终评价。\n评价任务：{task_id}\n批次：{batch_id}\n课程（{} 门）：\n• {courses}{more}\n\n{action}", course_names.len())
+    let final_submission = if final_submission_enabled { "最终提交另行确认。" } else { "不会最终提交。" };
+    format!("课程（{} 门）：\n• {courses}{more}\n\n将逐门确认并把评价保存为学校草稿。{final_submission}", course_names.len())
 }
 
 #[cfg(windows)]
@@ -759,8 +758,8 @@ fn evaluation_course_confirmation_text(course_name: &str, normalized_course: &Va
     }
     if lines.is_empty() { return Err("没有可确认的评价维度，未发送写请求。".into()); }
     let course_name = safe_confirmation_text(course_name, "课程名称")?;
-    let cancel = if has_prior_staged { "取消仅停止本课程；此前已确认暂存的课程仍可能已写入学校。" } else { "取消后不会为本课程发送暂存请求。" };
-    Ok(format!("即将暂存课程：{course_name}\n\n将发送的评价：\n{}\n\n确认仅暂存本课程，不会最终提交。{cancel}\n只有点击“是”才会发送本课程写请求。", lines.join("\n")))
+    let cancel = if has_prior_staged { "\n\n取消只停止本课程，之前暂存的课程不会撤回。" } else { "" };
+    Ok(format!("课程：{course_name}\n\n将以下评价保存为学校草稿，不会最终提交。\n{}{cancel}", lines.join("\n")))
 }
 
 fn new_evaluation_confirmation_token() -> Result<String, String> {
@@ -791,7 +790,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
         _ => return Err(stage_code(StageIssue::Permission, PLUGIN_LIMIT.into())),
     };
     evaluation_capability_access(&required, PLUGIN_OFFLINE_PREVIEW).map_err(|error| stage_code(StageIssue::Permission, error.into()))?;
-    st.plugins.as_ref().ok_or_else(|| stage_code(StageIssue::Permission, "plugin-store-unavailable".into()))?.authorize(&plugin_id, required).map_err(|e| stage_code(StageIssue::Permission, e.to_string()))?;
+    st.plugins.as_ref().ok_or_else(|| stage_code(StageIssue::Permission, "plugin-store-unavailable".into()))?.authorize(&plugin_id, required).map_err(|e| stage_code(StageIssue::Permission, e.user_message().into()))?;
     if operation == "publishView" { return Ok(Value::Null); }
     let epoch = st.generation.load(Ordering::SeqCst);
     let (cas, cancel) = {
@@ -827,8 +826,8 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 .and_then(|row| row.get("kcmc")).and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| id.clone())).collect::<Vec<_>>();
             (names, snapshot)
         };
-        if !confirm_evaluation_batch_native(&plugin_id, &request.task_id, &request.batch_id, &names) {
-            return Err("evaluation-confirm-cancelled: 你取消了 Windows 原生评教批次确认。".into());
+        if !confirm_evaluation_batch_native(&names) {
+            return Err("evaluation-confirm-cancelled: 已取消本轮评教暂存。".into());
         }
         if st.generation.load(Ordering::SeqCst) != epoch { return Err(StageIssue::Cancelled.wire()); }
         {
@@ -876,13 +875,13 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
             };
             let mut query = query;
             let mut data = service.list_tasks(&query).await?;
-            let mut rows = raw_rows(&data.0)?;
-            if let Some(total) = reported_row_count(&data.0)? {
+            let mut rows = raw_rows(&data.0).map_err(|_| EVALUATION_TASKS_INCOMPLETE)?;
+            if let Some(total) = reported_row_count(&data.0).map_err(|_| EVALUATION_TASKS_INCOMPLETE)? {
                 while rows.len() < total {
                     query.page.pageIndex = query.page.pageIndex.checked_add(1).ok_or_else(|| PLUGIN_LIMIT.to_owned())?;
                     let page = service.list_tasks(&query).await?;
-                    let next = raw_rows(&page.0)?;
-                    if next.is_empty() { return Err("评价任务分页未达到服务声明的总数，已停止加载。".into()); }
+                    let next = raw_rows(&page.0).map_err(|_| EVALUATION_TASKS_INCOMPLETE)?;
+                    if next.is_empty() { return Err(EVALUATION_TASKS_INCOMPLETE.into()); }
                     rows.extend(next);
                     data = page;
                 }
@@ -890,7 +889,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 data.0 = Value::Array(rows);
             }
             if st.generation.load(Ordering::SeqCst) != epoch { return Err("账号已切换，本次评教操作已取消。".into()); }
-            let result = evaluation_host::normalize_tasks(&data, &query.xnxq).map_err(|e| e.to_string())?;
+            let result = evaluation_host::normalize_tasks(&data, &query.xnxq).map_err(|_| EVALUATION_TASKS_INCOMPLETE)?;
             let _ = snapshot_store.write_query_snapshot(&plugin_id, &snapshot_account, "listTasks", snapshot_payload.clone(), crate::vault::now_epoch(), result.clone());
             Ok(result)
         }
@@ -906,13 +905,13 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
             };
             let mut query = query;
             let data = service.list_courses(&query, evaluation::CourseDefinitionRoute::Standard).await?;
-            let mut listed_course_rows = raw_rows(&data.0)?;
-            if let Some(total) = reported_row_count(&data.0)? {
+            let mut listed_course_rows = raw_rows(&data.0).map_err(|_| EVALUATION_COURSES_INCOMPLETE)?;
+            if let Some(total) = reported_row_count(&data.0).map_err(|_| EVALUATION_COURSES_INCOMPLETE)? {
                 while listed_course_rows.len() < total {
                     query.page.pageIndex = query.page.pageIndex.checked_add(1).ok_or_else(|| PLUGIN_LIMIT.to_owned())?;
                     let page = service.list_courses(&query, evaluation::CourseDefinitionRoute::Standard).await?;
-                    let next = raw_rows(&page.0)?;
-                    if next.is_empty() { return Err("课程分页未达到服务声明的总数，已停止加载。".into()); }
+                    let next = raw_rows(&page.0).map_err(|_| EVALUATION_COURSES_INCOMPLETE)?;
+                    if next.is_empty() { return Err(EVALUATION_COURSES_INCOMPLETE.into()); }
                     listed_course_rows.extend(next);
                 }
                 listed_course_rows.truncate(total);
@@ -924,23 +923,23 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                 return Ok(serde_json::json!({"courses":[]}));
             }
             let library_data = service.task_libraries(&request.task_id).await?;
-            let libraries = raw_rows(&library_data.0)?;
+            let libraries = raw_rows(&library_data.0).map_err(|_| "学校返回的评价指标不完整，请重试。")?;
             let mut targets = std::collections::BTreeMap::new();
             let mut details = HashMap::new();
             let mut final_reads = HashMap::new();
             let mut normalized_courses = Vec::with_capacity(course_rows.len());
             for course in &course_rows {
-                let course_id = course.get("xspjid").and_then(Value::as_str).ok_or_else(|| PLUGIN_LIMIT.to_owned())?;
+                let course_id = course.get("xspjid").and_then(Value::as_str).ok_or(EVALUATION_COURSES_INCOMPLETE)?;
                 let detail_query = evaluation::EvaluationCourseDetailQuery {
                     page: evaluation::EvaluationPageQuery { conditions: String::new(), order_by: String::new(), pageIndex: 1, pageSize: 10, paginationEnable: true },
                     keyword: String::new(), pjfs: request.pjfs.clone(), xnxq: request.xnxq.clone(), xspjid: course_id.to_owned(),
                 };
                 let detail_data = service.course_detail(&detail_query, evaluation::CourseDefinitionRoute::Standard).await?;
-                let mut detail_rows = raw_rows(&detail_data.0)?;
-                if detail_rows.len() != 1 { return Err("课程详情返回记录数异常，未执行写入。".into()); }
+                let mut detail_rows = raw_rows(&detail_data.0).map_err(|_| EVALUATION_COURSES_INCOMPLETE)?;
+                if detail_rows.len() != 1 { return Err(EVALUATION_COURSES_INCOMPLETE.into()); }
                 let mut detail = detail_rows.remove(0);
                 if detail.get("xspjid") != course.get("xspjid") || detail.get("issubmit") != course.get("issubmit") {
-                    return Err("课程状态或标识已变化，请重新查询。".into());
+                    return Err("无法核对该课程或评价状态，请重新查询。".into());
                 }
                 if let Some(detail_object) = detail.as_object_mut() {
                     for field in ["serial", "endDate", "totalScore", "zpf"] {
@@ -958,7 +957,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                         .or_else(|| libraries.first())
                         .and_then(|lib| lib.get("id").and_then(Value::as_str))
                         .filter(|id| !id.is_empty()).map(str::to_owned)
-                }).ok_or_else(|| "读取评价指标：学校未返回可用的任务指标库。".to_owned())?;
+                }).ok_or("学校返回的评价指标不完整，请重试。")?;
                 if let Some(object) = detail.as_object_mut() { object.insert("libid".into(), Value::String(library.clone())); }
                 let mut target_query = evaluation::EvaluationTargetQuery {
                     libid: Some(library), tkid: row_string(&detail, "tkid")?, taskid: course_id.to_owned(),
@@ -971,7 +970,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
                     use_official_evaluation_tree_scope(&mut target_query, &detail)?;
                 }
                 let tree = service.target_tree(&target_query).await?;
-                normalized_courses.push(evaluation_host::normalize_course(&detail, &tree.0).map_err(|e| e.to_string())?);
+                normalized_courses.push(evaluation_host::normalize_course(&detail, &tree.0).map_err(|_| "学校返回的课程或评价指标不完整，请重试。")?);
                 if course["issubmit"] == "1" {
                     targets.insert(course_id.to_owned(), tree.0);
                     details.insert(course_id.to_owned(), serde_json::json!({"items":[detail]}));
@@ -983,7 +982,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
             let mut cache = CachedEvaluationTask { course_rows: pending_course_rows, course_details: details, target_trees: targets.into_iter().collect(), final_reads, ..CachedEvaluationTask::default() };
             let mut evaluation_cache = st.evaluation_cache.lock().await;
             if let Some(previous) = evaluation_cache.get(&cache_key) {
-                if previous.finalizing || !previous.staging_courses.is_empty() { return Err("评教写入请求仍在处理中，已拒绝并发刷新。".into()); }
+                if previous.finalizing || !previous.staging_courses.is_empty() { return Err("评教仍在处理中，请稍后再试。".into()); }
                 cache.staged_courses = previous.staged_courses.clone();
                 cache.write_result_unknown = previous.write_result_unknown;
                 cache.staged_payloads = previous.staged_payloads.clone();
@@ -1054,7 +1053,7 @@ async fn plugin_capability(plugin_id: String, capability: plugin_store::Capabili
             let course_name = normalized_course.get("title").and_then(Value::as_str).unwrap_or("（课程名称缺失）");
             match confirm_evaluation_course_native(course_name, &normalized_course, &write, has_prior_staged) {
                 Ok(true) => {},
-                Ok(false) => { if let Some(task) = st.evaluation_cache.lock().await.get_mut(&cache_key) { task.staging_courses.remove(&request.course_id); } return Err("evaluation-confirm-cancelled: 你取消了本课程暂存；".to_owned() + if has_prior_staged { "此前已确认暂存的课程仍可能已写入学校。" } else { "本课程未发送暂存请求。" }); },
+                Ok(false) => { if let Some(task) = st.evaluation_cache.lock().await.get_mut(&cache_key) { task.staging_courses.remove(&request.course_id); } return Err("evaluation-confirm-cancelled: 已取消本课程暂存。".to_owned() + if has_prior_staged { "之前暂存的课程不会撤回。" } else { "" }); },
                 Err(_) => { if let Some(task) = st.evaluation_cache.lock().await.get_mut(&cache_key) { task.staging_courses.remove(&request.course_id); } return Err(StageIssue::Confirmation.wire()); }
             }
             if st.generation.load(Ordering::SeqCst) != epoch {
@@ -1263,7 +1262,7 @@ fn final_course_readback(value: &Value, id: &str, task: &str, term: &str) -> boo
 fn confirm_evaluation_final_native(names: &[String]) -> Result<bool, String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, IDYES};
     let text: Vec<u16> = final_confirmation_text(names)?.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = "微湖大：最终提交（不可撤销）".encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "微湖大：最终提交课程评价".encode_utf16().chain(std::iter::once(0)).collect();
     Ok(unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_DEFBUTTON2) == IDYES })
 }
 #[cfg(not(windows))]
@@ -1272,7 +1271,7 @@ fn confirm_evaluation_final_native(_: &[String]) -> Result<bool, String> { Ok(fa
 fn final_confirmation_text(names: &[String]) -> Result<String, String> {
     let list = names.join("\n• ");
     if names.is_empty() || names.len() > 12 || list.encode_utf16().count() > 1300 { return Err("eval-submit:confirmation".into()); }
-    Ok(format!("将最终提交以下 {} 门课程已暂存的评价：\n\n• {list}\n\n提交后不可修改。学校逐门处理；若中途停止，已成功的课程不会撤回。\n选择“否”将保留暂存，不发送新的最终提交请求。", names.len()))
+    Ok(format!("将向学校提交以下 {} 门课程的已暂存评价：\n\n• {list}\n\n提交后不可修改。学校逐门处理，中途停止也不会撤回已提交的评价。\n选择“否”保留草稿。", names.len()))
 }
 
 fn batch_scope_valid(task: &CachedEvaluationTask, batch_id: &str, course_ids: &[String]) -> bool {
@@ -1313,9 +1312,7 @@ fn evaluation_pending_course_rows(rows: &[Value]) -> Result<Vec<Value>, String> 
     rows.iter().filter_map(|row| match row.get("issubmit") {
         Some(Value::String(status)) if status == "1" => Some(Ok(row.clone())),
         Some(Value::String(status)) if status == "0" => None,
-        Some(Value::String(status)) => Some(Err(format!("课程评价状态无法识别（issubmit={status:?}），已停止加载以保护已完成课程。"))),
-        None => Some(Err("课程评价状态缺失（issubmit），已停止加载以保护已完成课程。".into())),
-        Some(_) => Some(Err("课程评价状态类型无效（issubmit），仅接受字符串 \"1\" 或 \"0\"；已停止加载。".into())),
+        _ => Some(Err(EVALUATION_COURSE_STATUS_UNKNOWN.into())),
     }).collect()
 }
 
@@ -1431,7 +1428,7 @@ mod evaluation_batch_tests {
             serde_json::json!({"xspjid":"number", "issubmit":1}),
             serde_json::json!({"xspjid":"null", "issubmit":null}),
         ] {
-            assert!(evaluation_pending_course_rows(&[row]).is_err());
+            assert_eq!(evaluation_pending_course_rows(&[row]).unwrap_err(), "无法确认课程是否已评价，请重新查询。");
         }
     }
 
@@ -1459,6 +1456,17 @@ mod evaluation_batch_tests {
     }
 
     #[test]
+    fn batch_confirmation_distinguishes_scope_from_final_submission() {
+        let courses: Vec<_> = (1..=22).map(|i| format!("课程{i:02}")).collect();
+        let text = evaluation_batch_confirmation_text(&courses, true);
+        assert!(text.contains("课程（22 门）"));
+        assert!(text.contains("• 课程01") && text.contains("• 课程20") && !text.contains("课程21"));
+        assert!(text.contains("另有 2 门课程"));
+        assert!(text.ends_with("将逐门确认并把评价保存为学校草稿。最终提交另行确认。"));
+        assert!(evaluation_batch_confirmation_text(&courses, false).ends_with("将逐门确认并把评价保存为学校草稿。不会最终提交。"));
+    }
+
+    #[test]
     fn course_confirmation_describes_only_validated_outbound_rows() {
         let normalized = serde_json::json!({
             "dimensions": [
@@ -1477,7 +1485,10 @@ mod evaluation_batch_tests {
         assert!(text.contains("教学态度：选项：非常满意；保留文本：上游保留文本"));
         assert!(text.contains("改进建议：文本：只来自 DTO 的意见"));
         assert!(!text.contains("原始任务文本不应展示"));
-        assert!(text.contains("不会为本课程发送暂存请求"));
+        assert!(text.contains("将以下评价保存为学校草稿，不会最终提交。"));
+        assert!(!text.contains("不会撤回"));
+        let prior = evaluation_course_confirmation_text("课程甲", &normalized, &payload, true).unwrap();
+        assert!(prior.ends_with("取消只停止本课程，之前暂存的课程不会撤回。"));
     }
 
     #[test]
@@ -1556,6 +1567,8 @@ mod evaluation_batch_tests {
     fn submit_confirmation_is_separate_and_refuses_to_truncate_the_course_list() {
         let text = final_confirmation_text(&["课程甲 · 教师甲".into(), "课程乙 · 教师乙".into()]).unwrap();
         assert!(text.contains("不可修改"));
+        assert!(text.contains("学校逐门处理，中途停止也不会撤回已提交的评价。"));
+        assert!(text.contains("选择“否”保留草稿。"));
         assert!(text.contains("课程甲 · 教师甲") && text.contains("课程乙 · 教师乙"));
         assert!(final_confirmation_text(&vec!["课程".into(); 13]).is_err());
         assert!(final_confirmation_text(&["课".repeat(1400)]).is_err());

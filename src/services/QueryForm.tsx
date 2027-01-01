@@ -99,8 +99,8 @@ export function QueryForm({kind,busy,onChange,onQuery,onEnter,last,hasResult,loa
       {kind==='card' && <Field name="流水类型"><select value={history} onChange={e=>setHistory(e.target.value)}><option value="Consumption">消费</option><option value="Recharge">充值</option></select></Field>}</div>}
     {usesCalendar && !calendar && <p className="sv-inline" role="status">{calendar === null
       ? `暂时无法读取学校校历，请手动${calendarInput}。`
-      : `正在读取今日校历，也可手动${calendarInput}。`}</p>}
+      : '正在读取校历…'}</p>}
     {error && <p role="alert" className="sv-warn">{error}</p>}
-    <div className="sv-run"><button type="submit" className="sv-btn sv-primary" disabled={busy}>{busy?'正在刷新…':hasResult?'手动刷新':'查询'}</button><span>条件齐全时进入页面自动刷新；修改条件后可手动查询。</span></div>
+    <div className="sv-run"><button type="submit" className="sv-btn sv-primary" disabled={busy}>{busy?(hasResult?'刷新中…':'查询中…'):hasResult?'刷新':'查询'}</button></div>
   </form>;
 }

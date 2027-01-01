@@ -11,7 +11,8 @@ const operations = words(`
   lab_schedule lab_semesters lab_courses lab_grades lab_virtual_grades
   card_balance card_history electricity electricity_compatible email_portal_unread
   net_http_status net_http_enable net_http_disable net_portal_usage net_usage net_orders net_month_detail net_day_detail net_overdue net_lock
-  eval_authorize_stage eval_stage_course eval_submit_task`);
+  eval_authorize_stage eval_stage_course eval_submit_task
+  plugin_runtime_file plugin_runtime_view plugin_runtime_worker`);
 const codes = words('auth-expired not-logged-in service-expired network upstream-unavailable invalid-args restricted no-record unknown-op consent-required gym-http-required');
 const stages = words(`gym-sso gym-login gym-score gym-appointments hdjw-login hdjw-read summary-login summary-network summary-mail card-record-login card-record-account
   card-record-page card-iportal-login card-iportal-balance portal-login card-balance card-history

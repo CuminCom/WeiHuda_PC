@@ -243,6 +243,40 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+impl StoreError {
+    /// User-facing native IPC copy; Display retains detail for tools.
+    pub(crate) fn user_message(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "无法访问本机插件存储。",
+            Self::InvalidPackage(_) => "插件包损坏或不兼容。",
+            Self::InvalidSignature => "插件签名验证失败。",
+            Self::UnknownPlugin => "插件未安装。",
+            Self::UnauthorizedCapability => "插件未获此权限。",
+            Self::Network => "无法下载插件。",
+            Self::CatalogUnavailable => "plugin-catalog-unavailable: 官方插件目录尚未发布。",
+            Self::AlreadyInstalled => "插件已安装。请从插件中心选择更新或重新安装。",
+            Self::OlderPackage => "目录版本较早，已保留当前版本。",
+            Self::Snapshot => "无法读写插件本机记录。",
+        }
+    }
+
+    pub(crate) fn directory_message(&self) -> &'static str {
+        match self {
+            Self::Network => "无法读取插件目录。",
+            Self::InvalidPackage(_) => "插件目录损坏或不兼容。",
+            Self::InvalidSignature => "插件目录签名验证失败。",
+            _ => self.user_message(),
+        }
+    }
+
+    pub(crate) fn snapshot_message(&self) -> &'static str {
+        match self {
+            Self::Io(_) | Self::Snapshot => "无法读写插件本机记录。",
+            _ => self.user_message(),
+        }
+    }
+}
+
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self { Self::Io(error) => Some(error), _ => None }
@@ -760,14 +794,14 @@ fn compatible_directory(mut entries: Vec<DirectoryEntry>, expires_at: i64, host_
         if host_version < minimum {
             entry.incompatibility = Some(format!("需要微湖大 v{} 或更新版本。", entry.min_host_version));
         } else if entry.manifest.abi > max_abi {
-            entry.incompatibility = Some("当前客户端不支持此插件的界面协议。".into());
+            entry.incompatibility = Some("当前版本不支持此插件的界面协议。".into());
         } else if let Some(manifest) = entry.manifest.to_supported_manifest(supported) {
             installable.push(CatalogEntry {
                 manifest, publisher: entry.publisher.clone(), summary: entry.summary.clone(), category: entry.category.clone(),
                 package_sha256: entry.package_sha256.clone(), package_url: entry.package_url.clone(),
             });
         } else {
-            entry.incompatibility = Some("当前客户端不支持此插件所需的权限或清单格式。".into());
+            entry.incompatibility = Some("当前版本不支持此插件的权限或清单格式。".into());
         }
     }
     Ok(PluginDirectory { entries, installable, expires_at })
@@ -954,6 +988,19 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use ring::signature::KeyPair;
+
+    #[test]
+    fn native_error_messages_keep_directory_package_and_local_failures_distinct() {
+        let io = StoreError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(io.user_message(), "无法访问本机插件存储。");
+        assert_eq!(io.snapshot_message(), "无法读写插件本机记录。");
+        assert_eq!(StoreError::Network.directory_message(), "无法读取插件目录。");
+        assert_eq!(StoreError::Network.user_message(), "无法下载插件。");
+        assert!(StoreError::CatalogUnavailable.directory_message().starts_with("plugin-catalog-unavailable:"));
+        let malformed = StoreError::InvalidPackage("synthetic technical detail");
+        assert_eq!(malformed.user_message(), "插件包损坏或不兼容。");
+        assert!(malformed.to_string().contains("synthetic technical detail"));
+    }
 
     struct TestDir(std::path::PathBuf);
     impl TestDir {

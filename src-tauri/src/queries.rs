@@ -194,7 +194,7 @@ fn calendar(xn: u16) -> Result<Value, String> {
         _ => return Err("restricted: 本版未核实该学年的教学周历，请到教务处查阅。".into()),
     };
     Ok(json!({"title":"湖南大学教学周历", "publisher":"湖南大学教务处", "version":version,
-        "url":url,"scope":"仅适用于所列学年；具体周次使用该日期的学校门户查询结果。"}))
+        "url":url,"scope":"仅适用于所列学年。"}))
 }
 fn fitness_source() -> Value {
     json!({"title":"国家学生体质健康标准（2014年修订）", "publisher":"教育部",

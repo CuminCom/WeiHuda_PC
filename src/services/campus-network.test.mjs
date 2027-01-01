@@ -67,7 +67,7 @@ test('campus-network queries require native consent and preserve results only wi
     await page.setContent('<main id="root"></main>');
     await page.addScriptTag({content:outputFiles[0].text});
     const button=name=>page.getByRole('button',{name,exact:true});
-    const httpHint=page.getByText(/请在设置中开启/);
+    const httpHint=page.getByText('此项查询需要 HTTP。可在设置中开启。',{exact:true});
     const heading=name=>page.getByRole('heading',{name,exact:true});
     const result=name=>page.getByRole('region',{name:`${name}查询结果`,exact:true});
     const protectedOps=['net_usage','net_month_detail','net_day_detail','net_orders','net_overdue','net_lock','electricity_compatible'];
@@ -105,15 +105,15 @@ test('campus-network queries require native consent and preserve results only wi
     ]);
 
     await page.evaluate(()=>{window.answers.net_usage='deferred';});
-    await result('本月套餐').locator('..').getByRole('button',{name:'手动刷新',exact:true}).click();
-    await expect(page.getByText('刷新中，显示上次成功结果',{exact:false})).toBeVisible();
+    await result('本月套餐').locator('..').getByRole('button',{name:'刷新',exact:true}).click();
+    await expect(page.getByText(/刷新中 · 显示上次结果.*北京时间/)).toBeVisible();
     await expect(result('本月套餐')).toContainText('6GB');
     await page.evaluate(()=>window.fail());
-    await expect(page.getByText('刷新失败，保留上次成功结果',{exact:false})).toBeVisible();
+    await expect(page.getByText(/刷新失败 · 显示上次结果.*北京时间/)).toBeVisible();
     await expect(result('本月套餐')).toContainText('6GB');
 
     for(const [name,message] of [
-      ['按月用量','合成月记录'],['按日用量','暂无记录'],['网络账单','2026-10'],
+      ['按月用量','合成月记录'],['按日用量','本次查询没有记录'],['网络账单','2026-10'],
       ['网络欠费','¥0.00'],['网络锁定状态','未锁定'],
     ]) {
       await button(name).click();
@@ -125,7 +125,7 @@ test('campus-network queries require native consent and preserve results only wi
       ['A','net_day_detail',{year:2026,month:12,day:7}],['A','net_orders',{year:2026}],
       ['A','net_overdue',{}],['A','net_lock',{}],
     ]);
-    await button('宿舍水电').click();
+    await button('宿舍电量').click();
     await expect(result('宿舍剩余电量')).toContainText('8度');
     assert.deepEqual((await pendingProtected()).filter(([,op])=>op==='electricity_compatible'),[['A','electricity_compatible',{}]]);
     await button('校园卡').click();
@@ -134,10 +134,10 @@ test('campus-network queries require native consent and preserve results only wi
     await expect(result('本月套餐')).toContainText('6GB');
     await expect(httpHint).toHaveCount(0);
     await page.evaluate(()=>window.fail());
-    await expect(page.getByText('刷新失败，保留上次成功结果',{exact:false})).toBeVisible();
+    await expect(page.getByText(/刷新失败 · 显示上次结果.*北京时间/)).toBeVisible();
 
     await page.evaluate(()=>{window.answers.net_usage=()=>new Promise(resolve=>{window.releaseClosed=()=>resolve({total_usage:'关闭后旧记录',upload_usage:'0GB',download_usage:'0GB',base_package_surplus:0});});});
-    await result('本月套餐').locator('..').getByRole('button',{name:'手动刷新',exact:true}).click();
+    await result('本月套餐').locator('..').getByRole('button',{name:'刷新',exact:true}).click();
     await expect.poll(()=>page.evaluate(()=>typeof window.releaseClosed)).toBe('function');
     const beforeClose=await pendingProtected();
     await page.evaluate(()=>window.mount('A',false));

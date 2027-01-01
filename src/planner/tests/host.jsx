@@ -6,7 +6,9 @@ const root=createRoot(document.getElementById('root'));
 const call=async(op,args)=>{
   window.calls.push({op,args});
   if(op===window.holdOp) await new Promise(resolve=>{window.release=resolve;});
-  const value=window.replies[op]; if(value && value.failure) throw Error(value.failure);
+  const fixture=window.replies[op];
+  const value=fixture?.byDate ? fixture.byDate[args.date] : fixture;
+  if(value && value.failure) throw Error(value.failure);
   return value;
 };
 function Host({props}) {

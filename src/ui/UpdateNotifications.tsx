@@ -41,7 +41,7 @@ function ToastCard({ title, description, dismissIds, showProgress, stacked = fal
 
   return (
     <article className={`update-toast${stacked ? ' update-toast--stack' : ''}${exiting ? ' is-exiting' : ''}`} onAnimationEnd={handleAnimationEnd}>
-      <button className="update-toast__close" type="button" aria-label={`关闭：${title}`} onClick={() => onDismiss(dismissKey.split('\u0000'))}>
+      <button className="update-toast__close" type="button" aria-label={stacked ? `关闭这 ${dismissIds.length} 条更新通知` : `关闭：${title}`} onClick={() => onDismiss(dismissKey.split('\u0000'))}>
         <span aria-hidden="true">×</span>
       </button>
       <div className="update-toast__copy">
@@ -86,7 +86,7 @@ export function UpdateNotifications({ items, onDismiss }: UpdateNotificationsPro
       {stacked && (
         <ToastCard
           key={`stack-${stackKey}`}
-          title={`还有${hiddenItems.length}个更新`}
+          title={`另有 ${hiddenItems.length} 个更新`}
           dismissIds={hiddenItems.map((item) => item.id)}
           showProgress={stackProgress}
           stacked

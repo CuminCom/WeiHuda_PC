@@ -65,13 +65,12 @@ export function Timetable({courses, locals, dates, today, datedWeek, empty, sele
       {days.map(({day, date, items, cards}) => {
         const marked = conflicts(items);
         const unplaced = items.filter(item => !item.periodRange);
-        const dayEmpty = datedWeek && !date ? '日期未确认' : empty;
         return <section className={'pl-day' + (date === today ? ' pl-day-now' : '')} key={day} aria-label={`${day}${date ? ` ${date}` : ''}`}>
           <div className="pl-day-head">
             <h3>{day}{date === today && <small>今天</small>}</h3>
             <div className="pl-day-date">{date ? date.slice(5) : datedWeek ? '校历范围外' : '日期未核实'}</div>
           </div>
-          {!items.length && <p className="pl-empty pl-day-empty">{dayEmpty}</p>}
+          {!items.length && (!datedWeek || date) && <p className="pl-empty pl-day-empty">{empty}</p>}
           {cards.map(({item, first, last, lane, lanes}) => <div className="pl-timetable-card" key={item.id} style={{
             gridRow: `${first + 1} / ${last + 2}`,
             width: `${100 / lanes.length}%`,

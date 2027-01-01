@@ -34,7 +34,7 @@ async function open(ctx,props=current,overrides={},size={width:1366,height:768})
 test('今日：下一节优先、独立错误、未公布考试、偏好关闭不查询',async ctx=>{
   const page=await open(ctx,current,{get_lab_schedule:{failure:'restricted: 实验平台使用独立认证'},get_exam_schedule:[{course_name:'未定测试考试',course_id:'T',date:null,time:null,area:null,classroom:null,seat:null}]});
   const hero=page.getByRole('region',{name:'下一节课'});await expect(hero).toContainText('组件测试课程');await expect(hero).toContainText('10:00–11:40');await expect(hero).toContainText('测试楼 101');
-  await expect(page.getByText('本版不能读取独立认证的实验平台',{exact:false}).first()).toBeVisible();await page.getByText('日期待公布（1）').click();await expect(page.getByRole('button',{name:/未定测试考试/})).toBeVisible();
+  await expect(page.getByText('大物实验需单独登录，请到学校实验平台查看。',{exact:false}).first()).toBeVisible();await expect(hero.getByText(/部分来源待确认/)).toHaveCount(1);await page.getByText('日期待公布（1）').click();await expect(page.getByRole('button',{name:/未定测试考试/})).toBeVisible();
   await hero.getByRole('button').click();await expect(page.getByRole('dialog')).toContainText('第 14 周 · 周一');await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);
   const disabled={...current,account:'B',prefs:{tomorrow:false,exams:false,labs:false}};await page.evaluate(p=>{window.calls=[];window.mount(p);},disabled);
   await expect(hero).toContainText('组件测试课程');await expect(page.getByRole('heading',{name:'大物实验'})).toHaveCount(0);await expect(page.getByRole('heading',{name:'明日预览'})).toHaveCount(0);
@@ -54,7 +54,7 @@ test('今日和明日的紧凑刷新按钮支持键盘操作，失败时保留�
     }
     await expect(controls.getByRole('button')).toHaveCount(3);
     await expect(card.getByRole('button',{name:/组件测试课程/})).toBeVisible();
-    await expect(card.getByRole('status')).toContainText('本版不能读取独立认证的实验平台');
+    await expect(card.getByRole('status')).toContainText('大物实验需单独登录');
     await expect(card).not.toContainText(/最近更新|上次成功|北京时间/);
   }
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
@@ -68,7 +68,7 @@ test('今日和明日的紧凑刷新按钮支持键盘操作，失败时保留�
     window.replies.get_class_table={failure:'network: 超时'};
     window.release();
   });
-  await expect(tomorrow.getByRole('status')).toContainText('当前显示上次取得的结果');
+  await expect(tomorrow.getByRole('status')).toContainText('显示上次结果');
   await expect(tomorrow.getByRole('button',{name:/组件测试课程/})).toBeVisible();
   const retry = tomorrow.getByRole('button',{name:'重试明日课表',exact:true});
   await expect(retry).toBeFocused();
@@ -76,7 +76,27 @@ test('今日和明日的紧凑刷新按钮支持键盘操作，失败时保留�
   await page.evaluate(data=>{window.holdOp=null;window.replies.get_class_table=data;},[course]);
   await retry.click();
   await expect(refresh).toBeEnabled();
-  await expect(tomorrow.getByRole('status')).not.toContainText('上次取得');
+  await expect(tomorrow.getByRole('status')).not.toContainText('显示上次结果');
+});
+
+test('今日和明日分别判断空结果、未知来源与假期',async ctx=>{
+  const page=await open(ctx,{...current,prefs:{tomorrow:true,labs:false,exams:false}}, {
+    get_term_info:{byDate:{'2026-12-07':{...t,end_date:'2026-12-07T23:59:59'},'2026-12-08':{failure:'network: 超时'}}},
+    get_class_table:[],
+  });
+  const panel=title=>page.locator('section.pl-panel').filter({has:page.getByRole('heading',{name:title,exact:true})});
+  const today=panel('今日安排'), tomorrow=panel('明日预览');
+  await expect(today).toContainText('今天暂无安排。');
+  await expect(tomorrow).toContainText('暂无已确认的安排。');
+  await expect(tomorrow).toContainText('待校历确认学期。');
+  await expect(tomorrow).not.toContainText('明天是假期。');
+  await expect(page.getByRole('region',{name:'下一节课'})).toContainText('下一节待确认');
+  await page.evaluate(()=>{window.replies.get_term_info.byDate['2026-12-08']={term:'WinterVacation',year:'2026-2027',week:0,start_date:'2026-12-08T00:00:00',end_date:'2026-12-12T23:59:59'};});
+  await tomorrow.getByRole('button',{name:'重试明日校历'}).click();
+  await expect(tomorrow).toContainText('明天是假期。');
+  await expect(tomorrow).toContainText('明天暂无安排。');
+  await expect(tomorrow).not.toContainText('暂无已确认的安排。');
+  await expect(today).not.toContainText('今天是假期。');
 });
 
 test('周课表七列、可键盘查看冲突、手选历史学期不推算公历日期',async ctx=>{
@@ -84,7 +104,18 @@ test('周课表七列、可键盘查看冲突、手选历史学期不推算公�
   const grid=page.getByRole('region',{name:'七天课表，可横向滚动'});await expect(grid.getByRole('heading',{level:3})).toHaveCount(7);await expect(grid.getByText('时间冲突')).toHaveCount(2);
   const button=grid.getByRole('button',{name:/组件测试课程/});await button.focus();await page.keyboard.press('Enter');await expect(page.getByRole('dialog')).toContainText('测试楼 101');await page.keyboard.press('Escape');await expect(button).toBeFocused();
   await page.getByRole('button',{name:'下一教学周'}).click();await expect(page.getByRole('heading',{name:'第 15 周'})).toBeVisible();await expect(grid.getByText('无已排课程')).toHaveCount(7);
-  await page.getByText('手动选择学期',{exact:true}).click();await page.getByLabel('学年起始年').fill('2023');await page.getByRole('button',{name:'查看学期'}).click();await expect(grid.getByText('日期未核实')).toHaveCount(7);await expect(page.getByText('手选学期的校历未核实。',{exact:false})).toBeVisible();
+  await page.getByText('手动选择学期',{exact:true}).click();await page.getByLabel('学年起始年').fill('2023');await page.getByRole('button',{name:'查看学期'}).click();await expect(grid.getByText('日期未核实')).toHaveCount(7);await expect(page.getByText(/该学期校历待确认.*不含本机日程/)).toBeVisible();
+});
+
+test('周课表范围外的列不重复提示，假期不查询教务课表',async ctx=>{
+  const vacation={term:'WinterVacation',year:'2026-2027',week:0,start_date:'2026-12-07T00:00:00',end_date:'2026-12-07T23:59:59'};
+  const page=await open(ctx,{...current,page:'week'},{get_term_info:vacation});
+  const grid=weeklyGrid(page);
+  await expect(grid.getByText('校历范围外',{exact:true})).toHaveCount(6);
+  await expect(grid.getByText('日期未确认',{exact:true})).toHaveCount(0);
+  await expect(grid.getByText('无本机安排',{exact:true})).toHaveCount(1);
+  await expect(page.getByText('假期不按教学周查询课程。',{exact:true})).toHaveCount(1);
+  assert.equal((await page.evaluate(()=>window.calls)).some(x=>['get_class_table','get_class_table_extra'].includes(x.op)),false);
 });
 
 const weeklyGrid = page => page.getByRole('region', {name:'七天课表，可横向滚动'});
@@ -205,16 +236,16 @@ test('周课表对齐落在节次内的本机日程，节次外的日程仍可�
 
 test('门户失败仍可查询实验、编辑本地日程；切号后不泄露，删除需二次确认',async ctx=>{
   const page=await open(ctx,current,{get_term_info:{failure:'network: 超时'},get_lab_schedule:[{seat:'1',name:'独立实验',course:'实验课',teacher:'教师',week:14,day:1,date_time:'2026-12-07T13:00:00',place:'实验室',phone:null,email:null}]});
-  await expect(page.getByRole('region',{name:'下一节课'})).toContainText('独立实验');await expect(page.getByText(/校历 · 学校网络不可达/).first()).toBeVisible();
+  await expect(page.getByRole('region',{name:'下一节课'})).toContainText('独立实验');await expect(page.getByText(/校历 · 学校系统响应超时/).first()).toBeVisible();
   await page.getByRole('button',{name:'＋ 新建日程'}).click();let dialog=page.getByRole('dialog');await dialog.getByLabel('类型').selectOption('todo');await dialog.getByLabel('名称').fill('账号 A 私人待办');await dialog.getByRole('button',{name:'保存日程'}).click();
   const local=page.locator('section.pl-panel').filter({has:page.getByRole('heading',{name:'本机日程'})});await expect(local.getByRole('button',{name:/账号 A 私人待办/})).toBeVisible();
   await local.getByRole('button',{name:/账号 A 私人待办/}).click();await dialog.getByRole('button',{name:'编辑本机日程'}).click();await dialog.getByLabel('名称').fill('已编辑待办');await dialog.getByRole('button',{name:'保存日程'}).click();
   await page.evaluate(p=>window.mount(p),{...current,account:'B'});await expect(page.getByText('已编辑待办')).toHaveCount(0);
-  await page.evaluate(p=>window.mount(p),current);await local.getByRole('button',{name:/已编辑待办/}).click();await dialog.getByRole('button',{name:'编辑本机日程'}).click();await dialog.getByRole('button',{name:'删除日程',exact:true}).click();await dialog.getByRole('button',{name:'保留日程'}).click();await expect(dialog.getByLabel('名称')).toHaveValue('已编辑待办');await dialog.getByRole('button',{name:'删除日程',exact:true}).click();await dialog.getByRole('button',{name:'确认删除'}).click();await expect(local.getByText('还没有本机日程。',{exact:false})).toBeVisible();
+  await page.evaluate(p=>window.mount(p),current);await local.getByRole('button',{name:/已编辑待办/}).click();await dialog.getByRole('button',{name:'编辑本机日程'}).click();await dialog.getByRole('button',{name:'删除日程',exact:true}).click();await expect(dialog).toContainText('此操作不能撤销。');await dialog.getByRole('button',{name:'保留日程'}).click();await expect(dialog.getByLabel('名称')).toHaveValue('已编辑待办');await dialog.getByRole('button',{name:'删除日程',exact:true}).click();await dialog.getByRole('button',{name:'确认删除'}).click();await expect(local.getByText('暂无日程。',{exact:true})).toBeVisible();
 });
 test('未登录不读网络或本地；登出前启动的慢查询不可覆盖其他账号',async ctx=>{
-  const page=await open(ctx,{...current,account:''});await expect(page.getByRole('status')).toContainText('尚未登录');assert.deepEqual(await page.evaluate(()=>window.calls),[]);
+  const page=await open(ctx,{...current,account:''});await expect(page.getByRole('status')).toContainText('请先登录学校账号');assert.deepEqual(await page.evaluate(()=>window.calls),[]);
   await page.evaluate(p=>{window.holdOp='get_class_table';window.mount(p);},current);await page.waitForFunction(()=>!!window.release);
   await page.evaluate(p=>{window.holdOp=null;window.replies.get_class_table=[];window.mount(p);},{...current,account:'B'});await expect(page.getByRole('region',{name:'下一节课'})).toContainText('暂无已知后续课程');
-  await page.evaluate(()=>{window.replies.get_class_table=[{...window.replies.get_exam_schedule}];window.release();});await expect(page.getByRole('region',{name:'下一节课'})).toContainText('暂无已知后续课程');await expect(page.getByText('来源返回的数据格式或日期不符',{exact:false})).toHaveCount(0);
+  await page.evaluate(()=>{window.replies.get_class_table=[{...window.replies.get_exam_schedule}];window.release();});await expect(page.getByRole('region',{name:'下一节课'})).toContainText('暂无已知后续课程');await expect(page.getByText('返回的数据或日期无效',{exact:false})).toHaveCount(0);
 });

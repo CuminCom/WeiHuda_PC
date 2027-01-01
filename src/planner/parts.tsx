@@ -68,7 +68,7 @@ function QueryNotes({sources}: {sources: QuerySource[]}) {
   return <div className="pl-query-notes" role="status">
     {pending.length > 0 && <p>正在读取{pending.map(({name}) => name).join('、')}…</p>}
     {errors.map(({name, result}) => <p key={name} className="pl-query-warning">
-      {name} · {result.error}{result.value !== undefined && ' 当前显示上次取得的结果。'}
+      {name} · {result.error}{result.value !== undefined && ' 显示上次结果。'}
     </p>)}
     {[...waiting].map(note => <p key={note}>{note}</p>)}
   </div>;
@@ -111,7 +111,7 @@ export function Detail({item,onClose,onEdit}: {item:Entry;onClose:()=>void;onEdi
 export function EventForm({initial,existing,onClose,onSave,onRemove}: {initial:LocalEvent;existing:boolean;onClose:()=>void;onSave:(e:LocalEvent)=>void;onRemove:()=>void}) {
   const [draft,setDraft]=useState(initial),[err,setErr]=useState(''),[deleting,setDeleting]=useState(false);
   const set=(k:keyof LocalEvent,value:string)=>{setDraft(s=>({...s,[k]:value}));setErr('');};
-  return <Popup title={existing?'编辑本机日程':'新建本机日程'} onClose={onClose}><p className="pl-muted">仅保存在当前账号的这台电脑，不更改学校安排。</p>
+  return <Popup title={existing?'编辑本机日程':'新建本机日程'} onClose={onClose}>
     {deleting ? <div><p>确定删除「{initial.title}」？此操作不能撤销。</p><div className="pl-actions"><button autoFocus onClick={()=>setDeleting(false)}>保留日程</button><button className="pl-danger" onClick={onRemove}>确认删除</button></div></div> :
     <form className="pl-form" onSubmit={e=>{e.preventDefault();const issue=validateEvent(draft);if(issue){setErr(issue);return;}onSave({...draft,title:draft.title.trim(),place:draft.place.trim(),note:draft.note.trim()});}}>
       <label>名称<input autoFocus required maxLength={160} value={draft.title} onChange={e=>set('title',e.target.value)}/></label>
@@ -126,16 +126,16 @@ export function EventForm({initial,existing,onClose,onSave,onRemove}: {initial:L
 }
 export function Sources({termText,call,xn}: {termText?:string;call:Call;xn?:number}) {
   const q=useQuery(call,'calendar_source',{xn},xn!==undefined,v=>readCalendar(v,xn!));
-  const sources: QuerySource[] = [{name: '官方校历来源', result: q, waiting: '学年未确认，尚不能定位官方校历版本。'}];
+  const sources: QuerySource[] = [{name: '官方校历来源', result: q, waiting: '学年待确认，暂无对应官方周历。'}];
   return <details className="pl-sources">
     <summary>校历、节次与数据来源</summary>
     <div className="pl-panel-head">
-      <p>{termText || '校历未核实，不能将教学周换算成具体日期。'}</p>
+      <p>{termText || '校历未确认，暂不能将教学周换算为日期。'}</p>
       <QueryTools label="官方校历刷新选项" sources={sources}/>
     </div>
-    <p>日期与周次：湖南大学校园门户（iportal），仅用于返回的学期及起止日期；周日为每周第一天。调休及临时调课不作自动推算，请以学校通知为准。</p>
+    <p>日期与周次来自湖南大学校园门户（iPortal），适用于所列学期；每周从周日开始。调休或临时调课请查学校通知。</p>
     {q.value && <p>官方周历：<a href={q.value.url} target="_blank" rel="noreferrer">{q.value.title}（{q.value.version}）</a> · {q.value.publisher}。{q.value.scope}<br/><small>{q.value.url}</small></p>}
-    <p>课程和考试：本科教务系统；大物实验：大物实验平台；自定义安排：本机。节次时间依据随应用分发的 hnu_query 文档 docs/hdjw/time.md（版本 7892da98），不是实时作息公告。</p>
+    <p>课程和考试：本科教务系统；大物实验：大物实验平台；自定义安排：本机。节次时间来自 hnu_query 随附文档（7892da98），实时作息以学校公告为准。</p>
     <QueryNotes sources={sources}/>
   </details>;
 }

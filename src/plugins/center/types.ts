@@ -59,11 +59,11 @@ export interface PluginCenterAdapter {
   setCapability?(pluginId:string,capability:PluginCenterCapability,granted:boolean,confirmed:true): Promise<InstalledPlugin>;
 }
 export const permissionLabel: Record<PluginCenterCapability,string> = {
-  'ui.render':'在微湖大内显示插件页面',
-  'campus.evaluation.read':'读取当前账号可评价的教学任务与课程信息',
-  'campus.evaluation.write':'按你的确认暂存评价并提交教学任务',
+  'ui.render':'显示插件页面',
+  'campus.evaluation.read':'读取本人评教任务',
+  'campus.evaluation.write':'暂存和提交课程评价',
   'campus.evaluation.stage':'暂存课程评价（测试）',
   'campus.enrollment.read':'读取本人选课信息',
-  'campus.enrollment.submit':'按你确认的计划提交选课',
-  'storage.local':'在本机保存此账号的插件草稿',
+  'campus.enrollment.submit':'提交选课',
+  'storage.local':'保存本机草稿',
 };

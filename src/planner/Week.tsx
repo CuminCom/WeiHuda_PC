@@ -20,7 +20,7 @@ export function Week({call,today,locals,select}: {call:Call;today:string;locals:
   const low=Math.min(first,...actualWeeks), high=Math.max(last,...actualWeeks);
   const week=Math.max(low,Math.min(high,chosen ?? (match && t ? t.week : 1)));
   const dates: (string|undefined)[] = match && t ? weekDates(t,anchor,week) : holiday && t ? Array.from({length:7},(_,i)=>{const d=addDays(sunday(anchor),i);return d>=t.start_date.slice(0,10)&&d<=t.end_date.slice(0,10)?d:undefined;}) : [];
-  const wait=holiday ? '校历显示假期，不按教学周查询课程。' : '学期尚未确定。可在下方手动选择学期。';
+  const wait=holiday ? '假期不按教学周查询课程。' : '请选择学期，或按日期定位。';
   const label=sem ? `${sem.xn}–${sem.xn+1} · ${sem.xq===1?'秋':'春'}季学期` : holiday ? termLabel(t!) : '学期待确认';
   const reset=()=>{setManual(undefined);setChosen(undefined);setPicked(undefined);};
   return <>
@@ -31,16 +31,16 @@ export function Week({call,today,locals,select}: {call:Call;today:string;locals:
       </div>
       <details className="pl-manual"><summary>手动选择学期</summary><form className="pl-tools" onSubmit={e=>{e.preventDefault();if(!/^\d{4}$/.test(year)||+year<1900||+year>9998)return;setManual({xn:+year,xq:+part as 1|2});setChosen(undefined);}}>
         <label>学年起始年<input required type="number" min="1900" max="9998" placeholder="四位年份" value={year} onChange={e=>setYear(e.target.value)}/></label><label>学期<select value={part} onChange={e=>setPart(e.target.value as '1'|'2')}><option value="1">第一学期（秋）</option><option value="2">第二学期（春）</option></select></label><button type="submit">查看学期</button></form></details>
-      {manual && !match && <p className="pl-status">手选学期的校历未核实。仅按教学周展示教务课程，不叠加按日期保存的本机日程；也可按该学期内的日期定位。</p>}
+      {manual && !match && <p className="pl-status">该学期校历待确认。暂按教学周显示课程，不含本机日程；可改用日期定位。</p>}
     </SchedulePanel>
     <SchedulePanel title={sem ? `第 ${week} 周` : holiday ? '假期日程' : '七天课表'}
       kicker="WEEK AT A GLANCE" meta="周日 → 周六" sources={[{name: '本科课表', result: classes, waiting: wait}]}>
       <Timetable courses={slots.filter(slot => slot.week === week)} locals={locals} dates={dates} today={today}
         datedWeek={match || holiday} empty={classes.state === 'ready' ? '无已排课程' : holiday ? '无本机安排' : '课表未确认'} select={select}/>
     </SchedulePanel>
-    <SchedulePanel title="无课表课程" kicker="本科教务" sources={[{name: '无课表课程', result: extras, waiting: wait}]}>
-      <Entries items={(extras.value || []).map(extraEntry)} onSelect={select} empty={extras.state==='ready'?'该学期没有无课表课程。':undefined}/>
+    <SchedulePanel title="无课表课程" kicker="本科教务" sources={[{name: '无课表课程', result: extras}]}>
+      <Entries items={(extras.value || []).map(extraEntry)} onSelect={select} empty={extras.state==='ready'?'暂无未排课课程。':undefined}/>
     </SchedulePanel>
-    <Sources call={call} xn={sem?.xn ?? (t ? +t.year.slice(0,4) : undefined)} termText={t ? `${termText(t)}${manual && !match ? '；不是手选学期的校历' : ''}` : undefined}/>
+    <Sources call={call} xn={sem?.xn ?? (t ? +t.year.slice(0,4) : undefined)} termText={t ? `${termText(t)}${manual && !match ? '（定位日期对应的校历）' : ''}` : undefined}/>
   </>;
 }

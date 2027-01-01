@@ -32,7 +32,7 @@ test('zero, no mail count, unknown status, electricity with upstream units',()=>
   for (const raw of [{value:'5度'},{value:'',transport:'http'},{value:'5度',transport:'unknown'}]) {
     assert.throws(()=>present('electricity',raw),ResultFormatError);
   }
-  assert.match(present('email_portal_unread',null).empty,/未向当前账号提供/);assert.throws(()=>present('email_portal_unread',-1),ResultFormatError);
+  assert.equal(present('email_portal_unread',null).empty,'门户未提供未读数');assert.throws(()=>present('email_portal_unread',-1),ResultFormatError);
 });
 test('empty card statement keeps totals; unsupported shape and failed result never become empty lists',()=>{
   assert.deepEqual(present('card_history',{total:0,count:0,items:[]}),{rows:[],summary:{total:0,count:0}});
@@ -136,8 +136,13 @@ test('filter considers hidden detailed fields and translated text, without mutat
   assert.equal(filterRows('gym_appointments',[{status:1}],'已预约').length,1);
 });
 test('native error classifications are distinct and never expose upstream response text',()=>{
-  const cases={'service-expired':'本项服务会话已失效','auth-expired':'会话已失效','not-logged-in':'未登录学校账号','network':'无法连接学校系统','upstream-unavailable':'上游服务暂不可用','invalid-args':'查询条件无效','no-record':'暂无记录','restricted: 大物实验平台使用独立认证':'实验平台需独立认证'};
+  const cases={'service-expired':'本项服务会话已失效','auth-expired':'会话已失效','not-logged-in':'未登录学校账号','network':'无法连接学校系统','upstream-unavailable':'学校服务暂不可用','invalid-args':'查询条件无效','no-record':'本次查询没有记录','restricted: 大物实验平台使用独立认证':'大物实验需单独登录，请到学校实验平台查看。'};
   for(const [code,title] of Object.entries(cases)) assert.equal(problem(new Error(`${code}: private detail`)).title,title);
+  assert.equal(problem('no-record: 学工系统未登记宿舍').title,'学工系统未登记宿舍');
+  assert.equal(problem('restricted: 暂不能识别学校登记的宿舍').title,'未能识别学校登记的宿舍');
+  assert.equal(problem('restricted: 暂不支持宿舍查询').title,'当前版本不支持此查询');
+  assert.equal(problem('network: 系统超时').title,'学校系统响应超时');
+  assert.doesNotMatch(problem('unknown').help,/登录/);
   assert.doesNotMatch(JSON.stringify(problem({message:'unexpected private detail'})),/private detail/);
 });
 
@@ -171,7 +176,7 @@ test('each life stage and cause has a readable diagnosis and an exact reportable
     'net-overdue':/欠费/, 'net-lock':/锁定/,
   };
   const causes={timeout:/超时/,connect:/连接/,network:/网络传输/,redirect:/转到/,html:/网页/,format:/数据格式/,
-    protocol:/协议/,policy:/策略/,rejected:/明确拒绝.*业务/};
+    protocol:/响应不符合预期/,policy:/策略/,rejected:/学校拒绝本次查询/};
   for(let n=400;n<=599;n++) causes[`http-${n}`]=new RegExp(`${n===401||n===403?'拒绝访问':n<500?'未接受查询请求':'处理请求时出错'}.*HTTP ${n}`);
   for(const [stage,step] of Object.entries(stages)) for(const [cause,reason] of Object.entries(causes)) {
     const code=`life:${stage}:${cause}`, issue=problem(code);
@@ -185,7 +190,7 @@ test('fitness consent, missing records, and school-reported statuses are distinc
   for(const raw of ['gym-http-required',new Error('gym-http-required: life:gym-score:timeout PRIVATE')]) {
     const issue=queryProblem('gym_grade',undefined,raw);
     assert.equal(issue.kind,'gym-http-required');
-    assert.match(issue.help,/明文 HTTP.*体测专用票据、会话、学号和成绩.*统一认证仍使用 HTTPS/);
+    assert.match(issue.help,/明文 HTTP.*体测票据、会话、学号和成绩.*读取或篡改.*统一认证仍走 HTTPS.*仅授权本次/);
     assert.doesNotMatch(JSON.stringify(issue),/PRIVATE/);
   }
   for(const raw of ['gym-http-required-extra','gym-http-required:PRIVATE',' gym-http-required','network: gym-http-required']) {
@@ -193,12 +198,12 @@ test('fitness consent, missing records, and school-reported statuses are distinc
   }
   const appointments=queryProblem('gym_appointments',undefined,'gym-http-required: PRIVATE');
   assert.equal(appointments.kind,'gym-http-required');
-  assert.match(appointments.help,/明文 HTTP.*学号和预约记录.*统一认证仍使用 HTTPS/);
+  assert.match(appointments.help,/明文 HTTP.*体测票据、会话、学号和预约记录.*读取或篡改.*统一认证仍走 HTTPS.*仅授权本次/);
   assert.doesNotMatch(appointments.help,/PRIVATE/);
   assert.equal(queryProblem('gym_appointments',undefined,'gym-http-required-extra').kind,undefined);
-  assert.equal(queryProblem('gym_appointments',undefined,'no-record').kind,'empty');
-  assert.equal(queryProblem('gym_grade',undefined,'no-record: life:gym-score:format').kind,'empty');
-  for(const [cause,title] of [['exempt','该学年已免测'],['incomplete-profile','学籍资料不完整']]) {
+  assert.deepEqual(queryProblem('gym_appointments',undefined,'no-record'),{kind:'empty',title:'暂无体测预约记录',help:''});
+  assert.deepEqual(queryProblem('gym_grade',undefined,'no-record: life:gym-score:format'),{kind:'empty',title:'该学年无成绩记录',help:''});
+  for(const [cause,title] of [['exempt','学校平台标记该学年免测'],['incomplete-profile','学籍资料不完整']]) {
     const code=`life:gym-score:${cause}`;
     const issue=queryProblem('gym_grade',undefined,code);
     assert.equal(issue.title,title);
@@ -219,9 +224,8 @@ test('HDJW gateway guidance is scoped and distinguishes browser access from desk
     const issue=problem(new Error(code));
     assert.equal(issue.diagnostic?.code,code);
     assert.match(issue.title,/教务系统.*WebVPN.*验证/);
-    assert.match(issue.help,/校园网.*浏览器.*个人门户.*教务系统/);
-    assert.match(issue.help,/桌面客户端仍需能独立连接/);
-    assert.match(issue.help,/会话不会自动传给客户端/);
+    assert.match(issue.help,/校园网.*浏览器.*学校 WebVPN.*教务/);
+    assert.match(issue.help,/浏览器会话不会同步给客户端/);
     assert.equal(issue.kind,undefined);
     assert.equal(problem(`${code}:private`).diagnostic,undefined);
   }
@@ -229,7 +233,7 @@ test('HDJW gateway guidance is scoped and distinguishes browser access from desk
 });
 test('traffic authorization, session and paging errors have scoped diagnostics',()=>{
   for(const [code,title] of [['life:net-sso:interactive','学校要求重新验证登录'],
-    ['life:net-lock:flow-expired','流量平台会话已失效'],['life:net-orders:pagination','无法确认账单已取全']]) {
+    ['life:net-lock:flow-expired','流量平台会话已失效'],['life:net-orders:pagination','无法确认账单是否完整']]) {
     assert.equal(problem(code).title,title);
     assert.equal(problem(code).diagnostic.code,code);
     assert.equal(problem(code+':private').diagnostic,undefined);
@@ -276,7 +280,7 @@ test('current balance has a verified source, yuan units and preserves string acc
 });
 
 test('electricity transfer codes are strictly stage-scoped, no certificate or balance guess',()=>{
-  for(const [cause,signal] of [['body',/正文/],['decode',/解码/],['request',/请求/]]){const code=`life:dorm-power:${cause}`;const r=problem(new Error(code));assert.equal(r.diagnostic.code,code);assert.match(r.title,signal);assert.equal(problem(`life:net-sso:${cause}`).diagnostic,undefined);assert.equal(problem(`${code}:private`).diagnostic,undefined);}
+  for(const [cause,title] of [['body','未能读取电量响应'],['decode','无法解析电量响应'],['request','电量请求失败']]){const code=`life:dorm-power:${cause}`;const r=problem(new Error(code));assert.equal(r.diagnostic.code,code);assert.equal(r.title,title);assert.match(r.help,/购电.*无需付款/);assert.equal(problem(`life:net-sso:${cause}`).diagnostic,undefined);assert.equal(problem(`${code}:private`).diagnostic,undefined);}
 });
 
 test('statement source is explicit; known out-of-scope errors are not attributed to the card system',()=>{

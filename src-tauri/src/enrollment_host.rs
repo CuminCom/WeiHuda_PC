@@ -56,18 +56,18 @@ fn store(st: &AppState) -> Result<&PluginStore, String> {
 
 fn read_local(st: &AppState, owner: &PlanOwner, key: &str) -> Result<Value, String> {
     store(st)?.read_query_snapshot(&owner.plugin_id, &owner.account, key, &Value::Null)
-        .map(|entry| entry.map_or(Value::Null, |(_, value)| value)).map_err(|error| error.to_string())
+        .map(|entry| entry.map_or(Value::Null, |(_, value)| value)).map_err(|error| error.snapshot_message().into())
 }
 
 fn write_local(st: &AppState, owner: &PlanOwner, key: &str, value: Value) -> Result<(), String> {
     store(st)?.write_query_snapshot(&owner.plugin_id, &owner.account, key, Value::Null, now_ms(), value)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.snapshot_message().into())
 }
 
 fn restore_result(mut value: Value) -> Value {
     if matches!(value["phase"].as_str(), Some("waiting" | "preparing" | "running")) {
         value["phase"] = json!("stopped");
-        value["message"] = json!("上次计划已结束。请核对结果后重新确认计划。");
+        value["message"] = json!("上次计划已停止。请核对结果；再次运行需重新确认。");
         if let Some(rows) = value["rows"].as_array_mut() {
             for row in rows {
                 if row["status"] == "pending" { row["status"] = json!("not-attempted"); }
@@ -88,9 +88,9 @@ pub(crate) async fn invoke(
         let token = session.active_token()?.clone();
         let mut book = plans(st)?;
         let store = store(st)?;
-        store.authorize(&plugin_id, Ui).map_err(|error| error.to_string())?;
-        store.authorize(&plugin_id, capability.clone()).map_err(|error| error.to_string())?;
-        let (manifest, _, _) = store.read_verified_module(&plugin_id).map_err(|error| error.to_string())?;
+        store.authorize(&plugin_id, Ui).map_err(|error| error.user_message())?;
+        store.authorize(&plugin_id, capability.clone()).map_err(|error| error.user_message())?;
+        let (manifest, _, _) = store.read_verified_module(&plugin_id).map_err(|error| error.user_message())?;
         let owner = PlanOwner { account: token.stu_id().to_owned(), session_generation: epoch,
             plugin_id, plugin_version: manifest.version };
         let empty = payload.as_object().is_some_and(|args| args.is_empty());
@@ -148,9 +148,9 @@ use {
 fn verify_owner(st: &AppState, owner: &PlanOwner, capability: Capability) -> Result<(), String> {
     if st.generation.load(Ordering::SeqCst) != owner.session_generation { return Err("学校会话已切换。".into()); }
     let store = store(st)?;
-    store.authorize(&owner.plugin_id, Capability::Ui).map_err(|error| error.to_string())?;
-    store.authorize(&owner.plugin_id, capability).map_err(|error| error.to_string())?;
-    let (manifest, _, _) = store.read_verified_module(&owner.plugin_id).map_err(|error| error.to_string())?;
+    store.authorize(&owner.plugin_id, Capability::Ui).map_err(|error| error.user_message())?;
+    store.authorize(&owner.plugin_id, capability).map_err(|error| error.user_message())?;
+    let (manifest, _, _) = store.read_verified_module(&owner.plugin_id).map_err(|error| error.user_message())?;
     if manifest.version != owner.plugin_version { return Err("插件版本已变化。".into()); }
     Ok(())
 }
@@ -167,7 +167,7 @@ async fn school_operation(app: AppHandle, st: &AppState, owner: PlanOwner,
                 result = &mut check => {
                     let school = result.map_err(StopReason::message)?;
                     verify_owner(st, &owner, Capability::EnrollmentRead)?;
-                    return Ok(json!({"message":"已验证当前账号的教务选课登录。",
+                    return Ok(json!({"message":"教务选课登录验证通过。",
                         "selectedCount":school.selected_count,"roundEndsAt":school.round_ends_at}));
                 }
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
@@ -179,14 +179,14 @@ async fn school_operation(app: AppHandle, st: &AppState, owner: PlanOwner,
     let (start, end) = (prepared.start_ms(), prepared.end_ms());
     let text = confirmation_text(&owner, &prepared);
     if !tokio::task::spawn_blocking(move || confirm_native(&text)).await.map_err(|_| "无法打开 Windows 确认窗口。")? {
-        return Err("选课计划未确认。".into());
+        return Err("已取消确认，计划未启动。".into());
     }
     let (id, value, module) = {
         let session = st.session_at(owner.session_generation).await?;
         if session.active_token()?.stu_id() != owner.account { return Err("学校账号已切换。".into()); }
         let mut book = plans(st)?;
         verify_owner(st, &owner, Capability::EnrollmentSubmit)?;
-        let (_, _, module) = store(st)?.read_verified_module(&owner.plugin_id).map_err(|error| error.to_string())?;
+        let (_, _, module) = store(st)?.read_verified_module(&owner.plugin_id).map_err(|error| error.user_message())?;
         if module.len() > crate::enrollment_live::MAX_POLICY_BYTES {
             return Err("选课规则模块超过大小限制。".into());
         }
@@ -269,7 +269,7 @@ fn confirmation_text(owner: &PlanOwner, plan: &PreparedPlan) -> String {
         .unwrap_or_default();
     let courses = plan.sections().iter().enumerate().map(|(index, section)| format!("{}. {section}", index + 1))
         .collect::<Vec<_>>().join("\n");
-    format!("学校账号 {}\n开始 {}\n最晚结束 {}\n\n将按以下顺序尝试选课。\n{courses}\n\n学校接受后将改变选课结果。教务连接使用 HTTP。",
+    format!("学校账号 {}\n开始 {}\n最晚结束 {}\n\n将按以下顺序向学校提交：\n{courses}\n\n学校接受后即更新选课结果。教务连接使用 HTTP（明文）。",
         owner.account, local_time(plan.start_ms()), local_time(plan.end_ms()))
 }
 
@@ -278,7 +278,7 @@ fn confirm_native(text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, IDYES};
     let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
     let message = wide(text);
-    let title = wide("微湖大 · 确认整份选课计划");
+    let title = wide("微湖大 · 确认选课计划");
     unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
@@ -286,6 +286,20 @@ fn confirm_native(text: &str) -> bool {
 mod tests {
     use super::restore_result;
     use serde_json::json;
+
+    #[cfg(all(windows, feature = "enrollment-plugin-host"))]
+    #[test]
+    fn confirmation_lists_the_account_order_and_plaintext_school_write() {
+        use super::{confirmation_text, PlanBook, PlanOwner};
+        let owner = PlanOwner { account: "fixture-account".into(), session_generation: 1,
+            plugin_id: "fixture-plugin".into(), plugin_version: "1.0.0".into() };
+        let request = serde_json::from_value(json!({"startMs": 100000, "sections": ["Z-02", "A-01"]})).unwrap();
+        let prepared = PlanBook::default().prepare(owner.clone(), request, 0).unwrap();
+        let text = confirmation_text(&owner, &prepared);
+        assert!(text.contains("学校账号 fixture-account\n开始 ") && text.contains("\n最晚结束 "));
+        assert!(text.contains("将按以下顺序向学校提交：\n1. Z-02\n2. A-01"));
+        assert!(text.contains("学校接受后即更新选课结果。教务连接使用 HTTP（明文）。"));
+    }
 
     #[test]
     fn restart_retains_receipts_and_requires_a_new_confirmation() {
@@ -298,6 +312,7 @@ mod tests {
             ]
         }));
         assert_eq!(restored["phase"], "stopped");
+        assert_eq!(restored["message"], "上次计划已停止。请核对结果；再次运行需重新确认。");
         assert_eq!(restored["rows"], json!([
             {"id": "A-01", "status": "selected"},
             {"id": "B-01", "status": "unconfirmed"},

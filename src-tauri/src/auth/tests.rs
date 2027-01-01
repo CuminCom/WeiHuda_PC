@@ -204,7 +204,7 @@ async fn unverified_ticket_defers_automatic_login_and_rejected_password_is_remov
         Err(LoginFailure::school(hnu_query::Error::Other(AccountIssue::PasswordError)))
     }).await.unwrap();
     assert_eq!(auth.state, "guest");
-    assert!(auth.message.unwrap().contains("请使用当前密码登录"));
+    assert_eq!(auth.message, Some("保存的密码已失效，请手动登录。"));
     assert!(!auth.auto_relogin);
     assert!(restarted.credentials.load().unwrap().is_none());
     assert_eq!(startup(&restarted, unexpected_check, unexpected_login).await.unwrap().state, "guest");

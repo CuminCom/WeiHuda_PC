@@ -601,8 +601,10 @@ fn read_stage(path: &str, error: String) -> String {
 fn response_status_error(status: StatusCode) -> Option<String> {
     if status.is_success() {
         None
-    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || status.is_redirection() {
-        Some(format!("学校未接受当前评教会话（HTTP {}）。这不是插件读取授权。", status.as_u16()))
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        Some("学校未接受本次评教会话。".into())
+    } else if status.is_redirection() {
+        Some("学校返回异常登录跳转，未继续访问。".into())
     } else {
         Some(format!("{RESPONSE_REJECTED}（HTTP {}）", status.as_u16()))
     }
@@ -679,7 +681,7 @@ fn decode_response_body(bytes: &[u8], write: Option<EvaluationWriteStatus>) -> R
     if value.is_array() && write.is_none() { return Ok(value); }
     let object = value.as_object().ok_or_else(|| FORMAT_ERROR.to_owned())?;
     let code = wrapper_code(object.get("code"));
-    if matches!(code, 401 | 403) { return Err(format!("学校未接受当前评教会话（业务状态 {code}）。这不是插件读取授权。")); }
+    if matches!(code, 401 | 403) { return Err("学校未接受本次评教会话。".into()); }
     if code != 200 {
         return Err(if (100..=599).contains(&code) { format!("{RESPONSE_REJECTED}（业务状态 {code}）") } else { RESPONSE_REJECTED.into() });
     }
@@ -720,9 +722,9 @@ mod tests {
     #[test]
     fn school_read_diagnostics_are_staged_and_sanitized() {
         let error = read_stage(COURSES_HZ_PATH, response_status_error(StatusCode::FOUND).unwrap());
-        assert!(error.contains("读取评教任务"));
-        assert!(error.contains("HTTP 302"));
-        assert!(error.contains("不是插件读取授权"));
+        assert_eq!(error, "读取评教任务：学校返回异常登录跳转，未继续访问。");
+        assert_eq!(response_status_error(StatusCode::FORBIDDEN).as_deref(), Some("学校未接受本次评教会话。"));
+        assert_eq!(decode_response_body(br#"{"code":401}"#, None).unwrap_err(), "学校未接受本次评教会话。");
         assert!(response_status_error(StatusCode::OK).is_none());
     }
 

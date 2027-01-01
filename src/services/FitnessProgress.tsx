@@ -36,7 +36,7 @@ export function FitnessProgress({data}:{data:FitnessProgressData}) {
           <span>权重 <b>{highlighted.item.weight}%</b></span>
           <span>加权得分 <b>{score(highlighted.item.weightedScore)}</b></span>
           {highlighted.item.bonusEligible && <span>附加分 <b>{score(highlighted.item.bonus)}</b></span>}
-        </> : <span className="sv-fit-tooltip-hint">悬停色段或项目名称查看权重与得分</span>}
+        </> : <span className="sv-fit-tooltip-hint">选择项目查看权重与得分</span>}
       </div>
       <div className="sv-fit-bar" aria-label="分项得分彩色进度条">
         {items.filter(({width})=>width>0).map(({item,width})=><button key={item.key} type="button"
@@ -49,6 +49,6 @@ export function FitnessProgress({data}:{data:FitnessProgressData}) {
         {item.weightedScore===null && <small>—</small>}{item.weightedScore===0 && <small>0 分</small>}
       </button>)}
     </div>
-    <p className="sv-fit-note">按《国家学生体质健康标准（2014 年修订）》大学组权重计算，已返回的附加分计入对应色段。{!data.complete?'部分单项分数或附加分尚未返回。':''}{mismatch?`学校总分为 ${format.format(data.reportedTotal!)} 分，分项合计与其存在差异。`:''} {(!data.complete||mismatch)&&'总分以学校报告为准。'}</p>
+    <p className="sv-fit-note">按 2014 年国家标准大学组权重计算，含已知附加分。{!data.complete?'部分分项或附加分缺失。':''}{mismatch?`分项合计与学校总分 ${format.format(data.reportedTotal!)} 分不同，以学校报告为准。`:''}</p>
   </section>;
 }

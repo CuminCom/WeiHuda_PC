@@ -189,7 +189,7 @@ pub(crate) struct PlanBook {
 impl PlanBook {
     pub fn prepare(&self, owner: PlanOwner, request: Request, now_ms: u64) -> PlanResult<PreparedPlan> {
         if self.mutating_plugins.contains(&owner.plugin_id) {
-            return Err("选课助手正在更新，更新完成后请重新确认计划。");
+            return Err("插件设置正在变更，请稍后重新确认计划。");
         }
         if self.latest.as_ref().is_some_and(|plan| plan.snapshot.phase.active()) {
             return Err("已有选课计划在运行，请先取消原计划。");
@@ -198,11 +198,11 @@ impl PlanBook {
             .filter(|_| request.start_ms > now_ms)
             .ok_or("开放时间须晚于当前时间。")?;
         if request.sections.is_empty() || request.sections.len() > MAX_SECTIONS {
-            return Err("每份计划须包含 1 至 50 个教学班。");
+            return Err("请选择 1–50 个教学班。");
         }
         let mut unique = HashSet::with_capacity(request.sections.len());
         if !request.sections.iter().all(|id| valid_section(id) && unique.insert(id)) {
-            return Err("请核对教学班编号，计划不能包含重复编号。");
+            return Err("教学班编号无效或重复，请核对。");
         }
         Ok(PreparedPlan { owner, request, end_ms, revision: self.revision })
     }
@@ -253,7 +253,7 @@ impl PlanBook {
         }
         if !cancel_active && self.is_active(plugin_id) {
             self.mutating_plugins.remove(plugin_id);
-            return Err("选课计划进行中，取消计划后才能更新或重新安装插件。");
+            return Err("plugin-plan-active: 请先取消选课计划，再更改此插件。");
         }
         let Some(revision) = self.revision.checked_add(1) else {
             self.mutating_plugins.remove(plugin_id);
@@ -261,7 +261,7 @@ impl PlanBook {
         };
         self.revision = revision;
         if let Some(plan) = self.latest.as_mut().filter(|plan| plan.owner.plugin_id == plugin_id && plan.snapshot.phase.active()) {
-            plan.finish(Phase::Cancelled, "插件已停用或卸载，计划已取消。");
+            plan.finish(Phase::Cancelled, "插件已停用或卸载，后续提交已取消。已发出的请求不会撤回。");
             return Ok(Some((plan.owner.clone(), plan.snapshot.clone())));
         }
         Ok(None)
@@ -342,8 +342,8 @@ impl PlanBook {
             return Ok(());
         }
         match status {
-            Status::CreditLimit => plan.finish(Phase::Stopped, "学校返回学分超限。"),
-            Status::Unconfirmed => plan.finish(Phase::Stopped, "选课结果待核对，已停止后续提交。"),
+            Status::CreditLimit => plan.finish(Phase::Stopped, "已超过学校学分上限。"),
+            Status::Unconfirmed => plan.finish(Phase::Stopped, "结果待核对，已停止后续提交。"),
             _ if plan.next == plan.snapshot.rows.len() => plan.finish(Phase::Completed, "计划已结束。"),
             _ => {}
         }
@@ -439,6 +439,7 @@ mod tests {
         let snapshot = book.snapshot(&owner);
         assert_eq!(snapshot.credit_limit, Some(29.0));
         assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.message, Some("已超过学校学分上限。"));
         assert_eq!(statuses(&book, &owner), [Status::Full, Status::Selected, Status::SameCourse,
             Status::Conflict, Status::CreditLimit, Status::NotAttempted]);
         assert!(!book.is_active(&owner.plugin_id));
@@ -484,10 +485,11 @@ mod tests {
         let owner = owner();
         let mut book = PlanBook::default();
         arm(&mut book, &owner, &["A-01", "B-01"]);
-        assert!(book.reserve_plugin_mutation(&owner.plugin_id, false).is_err());
+        assert_eq!(book.reserve_plugin_mutation(&owner.plugin_id, false).err(), Some("plugin-plan-active: 请先取消选课计划，再更改此插件。"));
         let cancelled = book.reserve_plugin_mutation(&owner.plugin_id, true).unwrap().unwrap();
         assert_eq!(cancelled.0, owner);
         assert_eq!(cancelled.1.phase, Phase::Cancelled);
+        assert!(cancelled.1.message.unwrap().contains("已发出的请求不会撤回"));
         assert!(cancelled.1.rows.iter().all(|row| row.status == Status::NotAttempted));
         assert!(!book.is_active(&owner.plugin_id));
     }
@@ -511,6 +513,7 @@ mod tests {
         book.complete_attempt(&owner, id, "A-01", AttemptOutcome::Unconfirmed).unwrap();
         assert_eq!(statuses(&book, &owner), [Status::Unconfirmed, Status::NotAttempted]);
         assert_eq!(book.snapshot(&owner).phase, Phase::Stopped);
+        assert_eq!(book.snapshot(&owner).message, Some("结果待核对，已停止后续提交。"));
     }
 
     #[test]

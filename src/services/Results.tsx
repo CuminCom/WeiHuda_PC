@@ -31,7 +31,7 @@ function Drawer({op,row,close,action}:{op:Op;row:Row;close:()=>void;action?:Acti
     <header><span className="sv-overline">记录详情</span><button type="button" className="sv-btn" onClick={close} autoFocus>关闭</button></header>
     <h3 id={id}>{text(op,catalog[op].columns[0], row[catalog[op].columns[0]])}</h3>
     <p>{catalog[op].title} · {catalog[op].source}</p><Facts op={op} row={row}/>
-    {op==='grades' && !action && <p>教务系统未提供此记录的成绩构成标识。</p>}
+    {op==='grades' && !action && <p>该课程暂无成绩构成。</p>}
     {action && <button className="sv-btn sv-primary" onClick={()=>{close();action.run();}}>{action.label}</button>}
   </dialog>;
 }
@@ -45,11 +45,11 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
   const sortableTraffic = op === 'net_month_detail' || op === 'net_day_detail';
   const pageSize=25, pages=Math.ceil(rows.length/pageSize);
   const cols = catalog[op].columns;
+  const empty = data.empty ?? (op==='gym_grade'?'该学年无成绩记录':op==='gym_appointments'?'暂无体测预约记录':'本次查询没有记录');
   return <section className="sv-results" aria-label={`${catalog[op].title}查询结果`}>
-    {data.historySource && <p>流水来源：{data.historySource} · 按所选月份和交易类型汇总，单位为元。记录中的余额是交易时快照，不是当前余额。</p>}
-    {(op==='net_portal_usage'||op==='email_portal_unread') && data.empty && <div className="sv-state" role="status"><strong>门户未提供此项数据</strong><p>{data.empty}</p></div>}
-    {op==='net_portal_usage' && data.summary && <p>来源：学校个人门户。此项未标明统计周期，也不提供上传、下载、套餐余量或账单。</p>}
-    {op==='email_portal_unread' && data.summary && <p>来源：学校个人门户的未读邮件数据项；未单独登录邮箱，不代表对投递状态的独立核验。</p>}
+    {data.historySource && <p>{data.historySource} · 金额单位：元 · 余额为交易时余额</p>}
+    {(op==='net_portal_usage'||op==='email_portal_unread') && data.empty && <div className="sv-state" role="status"><strong>{data.empty}</strong></div>}
+    {op==='net_portal_usage' && data.summary && <p>门户未注明统计周期；套餐与账单来自校园网流量平台。</p>}
     {data.transport === 'http' && <p>通过明文 HTTP 读取。</p>}
     {isGymQuery(op) && data.transport === 'https' && <p>通过 HTTPS 读取。</p>}
     {data.gymEyeUnavailable && <p>视力明细暂不可用。</p>}
@@ -58,7 +58,7 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
     {op==='gym_grade' && data.fitnessProgress && <FitnessProgress data={data.fitnessProgress}/>}
     {!data.summaryOnly && <><div className="sv-result-head"><h3>查询结果</h3><span role="status">{needle?`${rows.length} 条匹配 / 共 ${data.rows.length} 条`:`${data.rows.length} 条记录`}</span>
       {data.rows.length>0 && <label className="sv-filter"><span>筛选</span><input type="search" value={needle} onChange={e=>{setNeedle(e.target.value);setPage(0);}} placeholder="输入关键词" autoComplete="off"/></label>}</div>
-      {!rows.length ? <div className="sv-state" role="status"><strong>{data.rows.length?'没有匹配的记录':data.empty?'未返回数量':'暂无记录'}</strong><p>{data.rows.length?'可更换关键词或清除筛选。':data.empty || '学校系统在本次查询条件下没有返回记录。'}</p>{data.rows.length>0 && <button className="sv-btn" onClick={()=>{setNeedle('');setPage(0);}}>清除筛选</button>}</div>
+       {!rows.length ? <div className="sv-state" role="status"><strong>{data.rows.length?'没有匹配的记录':empty}</strong>{data.rows.length>0 && <button className="sv-btn" onClick={()=>{setNeedle('');setPage(0);}}>清除筛选</button>}</div>
       : <>
         <div className="sv-tablewrap" role="region" aria-label={`${catalog[op].title}表格，可水平滚动`} tabIndex={0}>
           <table>
@@ -101,4 +101,3 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
     {selected && <Drawer op={op} row={selected} action={actionFor(selected)} close={()=>select(null)}/>}
   </section>;
 }
-

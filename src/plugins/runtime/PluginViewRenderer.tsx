@@ -1,6 +1,7 @@
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {Icon} from '../../ui/Icon';
 import type {PluginControlValue, PluginViewDescription, PluginViewNode} from '../center/types';
+import {evaluationNoticeText} from '../evaluationCopy';
 import '../center/center.css';
 import './plugin-runtime-controls.css';
 
@@ -12,6 +13,7 @@ function SortableList({node,onEvent,disabled}:{node:SortableNode;onEvent:Control
   const [dropTarget,setDropTarget]=useState<string>();
   const dragSource=useRef<string|undefined>(undefined);
   const noteInput=useRef<HTMLInputElement>(null);
+  const noteLimitId=useId();
   const move=(id:string,to:number)=>onEvent(node.id,'move',{id,to});
 
   useEffect(()=>{
@@ -60,7 +62,7 @@ function SortableList({node,onEvent,disabled}:{node:SortableNode;onEvent:Control
         <button type="button" className="wh-plugin-sortable-icon" aria-label={`编辑 ${label} 的备注`}
           title={note?'编辑备注':'添加备注'} aria-expanded={openNote===id} data-has-note={Boolean(note)} disabled={disabled}
           onClick={()=>setOpenNote(openNote===id?undefined:id)}><Icon name="pencil" size={15}/></button>
-        {openNote===id&&<input ref={noteInput} aria-label={`${label} 的备注`} defaultValue={note} disabled={disabled}
+        {openNote===id&&<><input ref={noteInput} aria-label={`${label} 的备注`} aria-describedby={noteLimitId} defaultValue={note} disabled={disabled}
           onKeyDown={event=>{
             if(event.key!=='Escape'||event.nativeEvent.isComposing)return;
             const button=event.currentTarget.previousElementSibling;
@@ -71,7 +73,7 @@ function SortableList({node,onEvent,disabled}:{node:SortableNode;onEvent:Control
             if(event.nativeEvent instanceof InputEvent&&event.nativeEvent.isComposing)return;
             saveNote(id,event.currentTarget);
           }}
-          onCompositionEnd={event=>saveNote(id,event.currentTarget)}/>}
+          onCompositionEnd={event=>saveNote(id,event.currentTarget)}/><small id={noteLimitId}>{node.noteLimit} 字上限</small></>}
       </div>
       <div className="wh-plugin-sortable-actions">
         <button type="button" className="wh-plugin-sortable-icon" aria-label={`上移 ${label}`} disabled={disabled||index===0}
@@ -103,7 +105,7 @@ function TableCellText({value, evaluationStatus}: {value:string; evaluationStatu
   const tone = evaluationStatus ? evaluationStatusTone.get(value) : undefined;
   return tone ? <span className={`wh-evaluation-status is-${tone}`}>{value}</span> : value;
 }
-export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites=false, readOnly=false, evaluation=false}:{view:PluginViewDescription;onEvent:ControlEvent;busy?:boolean;hideEvaluationWrites?:boolean;readOnly?:boolean;evaluation?:boolean}) {
+export function PluginViewRenderer({view,workspaceTitle,onEvent,busy=false,hideEvaluationWrites=false, readOnly=false, evaluation=false}:{view:PluginViewDescription;workspaceTitle?:string;onEvent:ControlEvent;busy?:boolean;hideEvaluationWrites?:boolean;readOnly?:boolean;evaluation?:boolean}) {
   const render=(node:PluginViewNode,index:number):ReactNode=>{
     switch(node.type){
       case 'text': return <p key={index}>{node.text}</p>;
@@ -144,8 +146,8 @@ export function PluginViewRenderer({view,onEvent,busy=false,hideEvaluationWrites
       case 'actions': return <div key={index} className="wh-plugin-actions-row">{node.items.map(render)}</div>;
       case 'dialog': return <PluginDialog key={index} title={node.title} onDismiss={()=>onEvent(node.closeId,'click')}>{node.items.map(render)}</PluginDialog>;
       case 'table': return <div key={index} className="wh-plugin-table-wrap" style={{overflowX:"auto"}}><table className="wh-plugin-table" style={{width:"100%",borderCollapse:"collapse"}}><thead><tr>{node.headers.map((header,i)=><th key={i} scope="col">{i===0&&node.selectAll&&<input type="checkbox" aria-label="全选可评价课程" checked={node.selectAll.checked} ref={input=>{if(input)input.indeterminate=node.selectAll?.indeterminate===true;}} disabled={busy||node.selectAll.disabled} onChange={event=>onEvent(node.selectAll!.id,'change',event.currentTarget.checked)}/>} {header}</th>)}</tr></thead><tbody>{node.rows.map(row=><tr key={row.id}>{row.cells.map((cell,i)=><td key={i}>{i===0&&row.selection&&<input type="checkbox" aria-label={`选择 ${row.cells[1] || row.cells[0]}`} checked={row.selection.checked} disabled={busy||row.selection.disabled} onChange={event=>onEvent(row.selection!.id,'change',event.currentTarget.checked)}/>} <TableCellText value={cell} evaluationStatus={evaluation&&node.headers[i]==='状态'}/></td>)}{row.action&&<td><button type="button" className="wh-btn wh-outline" disabled={busy||row.action.disabled} onClick={()=>onEvent(row.action!.id,'click')}>{row.action.label}</button></td>}</tr>)}</tbody></table></div>;
-      case 'notice': return <div key={index} className={`wh-plugin-view-notice is-${node.tone}`} role={node.tone==='error'?'alert':'status'}>{node.text}</div>;
+      case 'notice': return <div key={index} className={`wh-plugin-view-notice is-${node.tone}`} role={node.tone==='error'?'alert':'status'}>{evaluation&&node.tone==='error'?evaluationNoticeText(node.text):node.text}</div>;
     }
   };
-  return <section className={view.nodes.some(node=>node.type==='table'||node.type==='panels')?'wh-plugin-view wh-plugin-view-wide':'wh-plugin-view'} aria-label={view.title}>{view.showTitle&&<h1>{view.title}</h1>}{view.nodes.map(render)}</section>;
+  return <section className={view.nodes.some(node=>node.type==='table'||node.type==='panels')?'wh-plugin-view wh-plugin-view-wide':'wh-plugin-view'} aria-label={view.title}>{view.showTitle!==false&&view.title.trim()!==workspaceTitle?.trim()&&<h1>{view.title}</h1>}{view.nodes.map(render)}</section>;
 }

@@ -43,7 +43,7 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.setContent('<html lang="zh"><head><meta charset="utf-8"></head><body style="margin:0"><main id="root" style="padding:16px;margin-left:18%"></main></body></html>');
   await page.addStyleTag({content:`* {box-sizing:border-box} ${css}`});await page.addScriptTag({content:outputFiles[0].text});
-  const btn=n=>page.getByRole('button',{name:n,exact:true});const activeQuery=()=>page.getByRole('button',{name:/^(查询|手动刷新)$/}).click();
+   const btn=n=>page.getByRole('button',{name:n,exact:true});const activeQuery=()=>page.getByRole('button',{name:/^(查询|刷新)$/}).click();
   const calls=()=>page.evaluate(()=>window.calls);const answer=(op,a)=>page.evaluate(([op,a])=>{window.answers[op]=a},[op,a]);
   // Test fixtures are constructed only in this test harness; the production component is unchanged.
   const course='浏览器测试 · 长名称'.repeat(12);
@@ -51,14 +51,16 @@ try {
   await answer('grade_detail',[{name:'测试项',score:'0',percentage:'50%'}]);
   await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
   assert.deepEqual((await calls()).findLast(([op])=>op==='grades'),['grades',{xn:2025,xq:1}]);
-  await page.getByRole('searchbox').fill('test-A');await expect(page.getByRole('cell',{name:'另一条记录'})).toHaveCount(0);
+   await page.getByRole('searchbox').fill('无匹配数据');await expect(page.getByText('没有匹配的记录',{exact:true})).toBeVisible();await expect(page.getByText('本次查询没有记录',{exact:true})).toHaveCount(0);await btn('清除筛选').click();
+   await btn('详情：另一条记录').click();await expect(page.getByRole('dialog')).toContainText('该课程暂无成绩构成。');await page.keyboard.press('Escape');
+   await page.getByRole('searchbox').fill('test-A');await expect(page.getByRole('cell',{name:'另一条记录'})).toHaveCount(0);
   const details=btn(`详情：${course}`);await details.focus();await page.keyboard.press('Enter');await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);await expect(details).toBeFocused();
   await btn('成绩构成').click();await expect(page.getByRole('cell',{name:'测试项',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['grade_detail',{jx0404id:'opaque-A'}]);await page.getByRole('navigation',{name:'查询路径'}).getByRole('button',{name:'课程成绩'}).click();await expect(page.getByRole('cell',{name:course,exact:true})).toBeVisible();
   for(const [w,h,zoom] of [[1366,768,1],[1366,768,1.25],[1920,1080,1.25]]){await page.setViewportSize({width:w,height:h});await page.evaluate(z=>{document.body.style.zoom=String(z)},zoom);assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),`document overflow at ${w}/${zoom}`)}
   await page.evaluate(()=>{document.body.style.zoom='1'});
-  await btn('教务排名').click();await answer('rank',{all:null,must:null,core:null});await page.getByLabel('学期范围').selectOption('selected');await page.getByLabel('学年起始年',{exact:true}).fill('2024');await btn('加入学期').click();await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1)[1].selection,[[2024,1],[2025,1]]);
-  await btn('考试与教室').click();await btn('空教室').click();await answer('empty_classrooms',[]);await page.getByLabel('学年起始年',{exact:true}).fill('2025');await page.getByLabel('教学楼').selectOption('106');await page.getByLabel('教学周').fill('8');await page.getByLabel('1–2 节',{exact:true}).check();await page.getByLabel('9–11 节',{exact:true}).check();await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['empty_classrooms',{xn:2025,xq:1,building_id:'106',week:8,day:1,time:[1,5]}]);
-  await btn('大物实验').click();await page.evaluate(()=>{window.answers.lab_schedule=()=>Promise.reject('restricted: 大物实验平台使用独立认证')});await activeQuery();await expect(page.getByText('实验平台需独立认证',{exact:true})).toBeVisible();
+   await btn('教务排名').click();await answer('rank',{all:null,must:null,core:null});await page.getByLabel('学期范围').selectOption('selected');await page.getByLabel('学年起始年',{exact:true}).fill('2024');await btn('加入学期').click();await page.getByLabel('学年起始年',{exact:true}).fill('2025');await activeQuery();await expect(page.getByText('本次查询没有记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1)[1].selection,[[2024,1],[2025,1]]);
+   await btn('考试与教室').click();await btn('空教室').click();await answer('empty_classrooms',[]);await page.getByLabel('学年起始年',{exact:true}).fill('2025');await page.getByLabel('教学楼').selectOption('106');await page.getByLabel('教学周').fill('8');await page.getByLabel('1–2 节',{exact:true}).check();await page.getByLabel('9–11 节',{exact:true}).check();await activeQuery();await expect(page.getByText('本次查询没有记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['empty_classrooms',{xn:2025,xq:1,building_id:'106',week:8,day:1,time:[1,5]}]);
+   await btn('大物实验').click();await page.evaluate(()=>{window.answers.lab_schedule=()=>Promise.reject('restricted: 大物实验平台使用独立认证')});await activeQuery();const labNotice=page.getByText('大物实验需单独登录，请到学校实验平台查看。',{exact:true});await expect(labNotice).toBeVisible();await expect(labNotice).toHaveCount(1);await expect(page.getByRole('link',{name:'学校教学实验中心'})).toHaveAttribute('href',/^https:\/\/spe\.hnu\.edu\.cn\//);
   await btn('实验成绩').click();await answer('lab_semesters',[{xn:2024,xq:1,id:'term-id'}]);await answer('lab_courses',[{id:'course-id',name:'实验查询测试',score:null}]);await answer('lab_grades',[{lab_name:'测试实验',score:'未出',details:[]}]);await activeQuery();await btn('查看课程').click();await page.getByRole('row').filter({has:page.getByRole('cell',{name:'实验查询测试',exact:true})}).getByRole('button',{name:'实验成绩',exact:true}).click();await expect(page.getByRole('cell',{name:'测试实验',exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['lab_grades',{semester_id:'term-id',course_id:'course-id'}]);
   // A date in the summer vacation belongs to the academic year starting in the previous calendar year.
   await page.clock.setFixedTime(new Date('2027-08-02T16:05:00Z'));
@@ -73,8 +75,9 @@ try {
   await expect(testYear).toHaveValue('2026');
   await expect(gymResult).toBeVisible();
   await expect(gymResult.getByText('通过 HTTPS 读取。',{exact:true})).toBeVisible();
-  const chart=gymResult.getByRole('region',{name:'体测加权得分构成'});
-  await expect(chart).toBeVisible();
+   const chart=gymResult.getByRole('region',{name:'体测加权得分构成'});
+   await expect(chart).toBeVisible();
+   await expect(chart.getByText(/部分分项或附加分缺失|分项合计与学校总分/)).toHaveCount(0);
   const labels=chart.locator('.sv-fit-legend button');
   await expect(labels).toHaveCount(7);
   const bmiSegment=chart.locator('.sv-fit-segment').first();
@@ -103,7 +106,7 @@ try {
   await btn('体测成绩').click();
   await expect(page.getByText('暂时无法读取学校校历，请手动填写学年起始年。',{exact:true})).toBeVisible();
   await expect(testYear).toHaveValue('');
-  const confirmGym=btn('通过 HTTP 查询本次成绩');
+   const confirmGym=btn('本次使用 HTTP 查询');
   const gymCalls=async()=> (await calls()).slice(gymStart).filter(([op])=>op==='gym_grade').map(([,args])=>args);
   const summary={score:null,grade:null,eye:null,transport:'http',
     ...Object.fromEntries(['short_run','bmi','jump','pull_and_sit','run','sit_and_reach','vc'].map(key=>[key,gymItem])),
@@ -114,7 +117,7 @@ try {
   await testYear.fill('2024');
   await activeQuery();
   await expect(confirmGym).toBeVisible();
-  await expect(page.getByText(/明文 HTTP 传输本次体测专用票据、会话、学号和成绩.*学校统一认证仍使用 HTTPS/)).toBeVisible();
+   await expect(page.getByText(/明文 HTTP 传输体测票据、会话、学号和成绩.*读取或篡改.*统一认证仍走 HTTPS.*仅授权本次/)).toBeVisible();
   await expect(page.getByText(/SYNTHETIC/)).toHaveCount(0);
   await testYear.fill('2025');
   await expect(confirmGym).toHaveCount(0);
@@ -124,8 +127,10 @@ try {
 
   await confirmGym.click();
   await expect(testYear).toHaveValue('2025');
-  await expect(gymResult.getByText('通过明文 HTTP 读取。',{exact:true})).toBeVisible();
-  await expect(gymResult.getByText('视力明细暂不可用。',{exact:true})).toBeVisible();
+   await expect(gymResult.getByText('通过明文 HTTP 读取。',{exact:true})).toBeVisible();
+   await expect(gymResult.getByText('视力明细暂不可用。',{exact:true})).toBeVisible();
+   await expect(chart.getByText(/部分分项或附加分缺失/)).toBeVisible();
+   await expect(chart.getByText(/分项合计与学校总分/)).toHaveCount(0);
   await expect(gymResult.locator('dl dd')).toHaveText(['—','—']);
   const sprint=gymResult.getByRole('row').filter({hasText:'50 米跑'});
   await expect(sprint.getByRole('cell',{name:'—',exact:true})).toHaveCount(3);
@@ -134,7 +139,7 @@ try {
 
   await activeQuery();
   await expect(confirmGym).toBeVisible();
-  await expect(page.getByText(/刷新失败，保留上次成功结果/)).toBeVisible();
+   await expect(page.getByText(/刷新失败 · 显示上次结果.*北京时间/)).toBeVisible();
   await expect(gymResult.getByText('视力明细暂不可用。',{exact:true})).toBeVisible();
   await btn('体测标准').click();
   await btn('体测成绩').click();
@@ -159,13 +164,13 @@ try {
   await expect(gymResult.getByText('视力明细暂不可用。',{exact:true})).toBeVisible();
   await answer('gym_grade',null);
   await activeQuery();
-  await expect(gymResult.getByText('暂无记录',{exact:true})).toBeVisible();
+   await expect(gymResult.getByText('该学年无成绩记录',{exact:true})).toBeVisible();
   await expect(gymResult.getByText('视力明细暂不可用。',{exact:true})).toHaveCount(0);
   // Visiting appointments requests read-only data once. Consent and results are scoped to the login.
   const appointmentOp='gym_appointments', compatibleAppointments='gym_appointments_compatible';
   const appointmentCalls=async()=> (await calls()).filter(([op])=>op===appointmentOp || op===compatibleAppointments);
   const appointmentResult=page.getByRole('region',{name:'体测预约记录查询结果',exact:true});
-  const confirmAppointments=btn('通过 HTTP 查询本次预约记录');
+   const confirmAppointments=btn('本次使用 HTTP 查询');
   const appointmentName='合成预约记录';
   const appointmentItem={name:appointmentName,date:'2026-12-08',show_date:'合成显示日期',time:'14:00',test_type:'学校项目名称',status:99};
   await page.evaluate(([op,item])=>{
@@ -217,20 +222,20 @@ try {
   await answer(appointmentOp,{transport:'https',items:[]});
   await btn('体育测试').click();
   await btn('体测预约记录').click();
-  await expect(appointmentResult.getByText('暂无记录',{exact:true})).toBeVisible();
+   await expect(appointmentResult.getByText('暂无体测预约记录',{exact:true})).toBeVisible();
   await expect(appointmentResult.getByText(appointmentName,{exact:true})).toHaveCount(0);
   assert.deepEqual((await appointmentCalls()).slice(3),[[compatibleAppointments,{}],[appointmentOp,{}]]);
 
-  await page.evaluate(()=>window.mountServices('life'));await answer('card_balance',{id:'00042',balance:7.25,source:'iportal'});await activeQuery();await expect(page.getByText('¥7.25',{exact:true})).toBeVisible();await expect(page.getByText('00042',{exact:true})).toBeVisible();await expect(page.getByText(/余额来源：学校个人门户（iPortal）/)).toBeVisible();await btn('校园卡流水').click();await answer('card_history',{source:'iportal',total:0,count:0,items:[]});await page.getByLabel('查询月份').fill('2026-03');await page.getByLabel('流水类型').selectOption('Recharge');await activeQuery();await expect(page.getByText('暂无记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['card_history',{year:2026,month:3,history_type:'Recharge',source:'iportal'}]);
-  await expect(page.getByText(/流水来源：学校个人门户/)).toBeVisible();
+   await page.evaluate(()=>window.mountServices('life'));await answer('card_balance',{id:'00042',balance:7.25,source:'iportal'});await activeQuery();await expect(page.getByText('¥7.25',{exact:true})).toBeVisible();await expect(page.getByText('00042',{exact:true})).toBeVisible();await expect(page.getByText(/余额来源：学校个人门户（iPortal）/)).toBeVisible();await btn('校园卡流水').click();await answer('card_history',{source:'iportal',total:0,count:0,items:[]});await page.getByLabel('查询月份').fill('2026-03');await page.getByLabel('流水类型').selectOption('Recharge');await activeQuery();await expect(page.getByText('本次查询没有记录',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1),['card_history',{year:2026,month:3,history_type:'Recharge',source:'iportal'}]);
+   await expect(page.getByText('学校个人门户（iPortal） · 金额单位：元 · 余额为交易时余额',{exact:true})).toBeVisible();
   await page.evaluate(()=>{window.answers.card_history=()=>Promise.reject('life:net-login:timeout')});await activeQuery();await expect(page.getByRole('alert')).toContainText('返回的诊断与本次流水查询不匹配');await expect(page.getByRole('alert')).toContainText('校园卡流水 · 学校个人门户');
-  await page.getByLabel('流水来源').selectOption('pt');await answer('card_history',{source:'pt',total:0,count:0,items:[]});await activeQuery();await expect(page.getByText(/流水来源：校园门户（PT）/)).toBeVisible();assert.deepEqual((await calls()).at(-1)[1].source,'pt');
+   await page.getByLabel('流水来源').selectOption('pt');await answer('card_history',{source:'pt',total:0,count:0,items:[]});await activeQuery();await expect(page.getByText('校园门户（PT） · 金额单位：元 · 余额为交易时余额',{exact:true})).toBeVisible();assert.deepEqual((await calls()).at(-1)[1].source,'pt');
   // Changing an input invalidates the pending query. A delayed result must neither overwrite nor flash.
-  await page.evaluate(()=>{window.answers.card_history=()=>new Promise(r=>window.finishOld=r)});await activeQuery();await expect(page.getByText('正在查询校园卡流水…',{exact:true})).toBeVisible();await page.getByLabel('查询月份').fill('2026-04');await page.evaluate(()=>window.finishOld({total:999,count:1,items:[{name:'旧记录不可见',date_time:'date',amount:999}]}));await expect(page.getByText('旧记录不可见')).toHaveCount(0);
+   await page.evaluate(()=>{window.answers.card_history=()=>new Promise(r=>window.finishOld=r)});await activeQuery();await expect(page.getByText(/刷新中 · 显示上次结果.*北京时间/)).toBeVisible();await page.getByLabel('查询月份').fill('2026-04');await page.evaluate(()=>window.finishOld({total:999,count:1,items:[{name:'旧记录不可见',date_time:'date',amount:999}]}));await expect(page.getByText('旧记录不可见')).toHaveCount(0);
   const detailsFor=name=>page.getByRole('region',{name:name+'查询结果',exact:true});
-  const httpHint=page.getByText(/请在设置中开启/);
+   const httpHint=page.getByText('此项查询需要 HTTP。可在设置中开启。',{exact:true});
   const portal=detailsFor('已用流量（门户）');
-  const portalRefresh=()=>portal.locator('..').getByRole('button',{name:'手动刷新',exact:true}).click();
+   const portalRefresh=()=>portal.locator('..').getByRole('button',{name:'刷新',exact:true}).click();
   await answer('net_portal_usage',{value:'7.25',unit:'G'});
   await answer('net_usage',{total_usage:'7GB',upload_usage:'1GB',download_usage:'6GB',base_package_surplus:13});
   const kbPerG=1024 ** 2, bytesPerG=1024 ** 3;
@@ -257,7 +262,7 @@ try {
   await expect(menu.getByRole('button')).toHaveText(['已用流量（门户）','按月用量','按日用量','网络账单','网络欠费','网络锁定状态']);
   await answer('net_portal_usage',null);
   await portalRefresh();
-  await expect(portal.getByRole('status')).toContainText('没有向当前账号提供流量数据');
+   await expect(portal.getByRole('status')).toContainText('门户未提供流量数据');
   await expect(portal.locator('dd')).toHaveCount(0);
   for(const name of ['按日用量','网络账单','网络欠费','网络锁定状态','按月用量']) {
     await btn(name).click();
@@ -323,7 +328,7 @@ try {
     ['net_orders',{year:2026}],['net_overdue',{}],['net_lock',{}],
   ]);
   const electricityBefore=await electricityCalls();
-  await btn('宿舍水电').click();
+   await btn('宿舍电量').click();
   await expect(detailsFor('宿舍剩余电量')).toContainText('8度');
   assert.equal(await electricityCalls(),electricityBefore+1);
   await btn('校园网').click();
@@ -336,7 +341,7 @@ try {
   await expect(page.getByRole('alert')).toContainText('life:net-validate:connect');
   await expect(detailsFor('网络账单').getByRole('cell',{name:'9 G',exact:true})).toBeVisible();
   await btn('查看门户已用流量').click();
-  await expect(portal.getByRole('status')).toContainText('没有向当前账号提供流量数据');
+   await expect(portal.getByRole('status')).toContainText('门户未提供流量数据');
   await expect(detailsFor('本月套餐')).toContainText('13 GB');
   await answer('net_portal_usage',{value:'8.50',unit:'GB'});
   await portalRefresh();
@@ -352,24 +357,22 @@ try {
   await answer('email_portal_unread',0);await activeQuery();
   await expect(mail.getByText('0 封',{exact:true})).toBeVisible();
   await answer('email_portal_unread',null);await activeQuery();
-  await expect(mail.getByRole('status')).toContainText('未向当前账号提供');
+   await expect(mail.getByRole('status')).toContainText('门户未提供未读数');
   await expect(mail.locator('dd')).toHaveCount(0);
   const rejectMail=raw=>page.evaluate(raw=>{window.answers.email_portal_unread=()=>Promise.reject(new Error(raw))},raw);
   const alert=page.getByRole('alert');
-  for(const [cause,reason] of [['timeout','超时'],['http-403','拒绝访问'],['http-503','HTTP 503'],['format','数据格式'],['rejected','明确拒绝']]) {
+   for(const [cause,reason] of [['timeout','超时'],['http-403','拒绝访问'],['http-503','HTTP 503'],['format','数据格式'],['rejected','学校拒绝本次查询']]) {
     const code=`life:summary-mail:${cause}`;await rejectMail(code);await activeQuery();
     await expect(alert).toContainText(reason);await expect(alert).toContainText('失败步骤：从个人门户读取未读邮件数量');
-    await expect(alert.locator('code')).toHaveText(code);await expect(mail.getByRole('status')).toContainText('未向当前账号提供');
+     await expect(alert.locator('code')).toHaveText(code);await expect(mail.getByRole('status')).toContainText('门户未提供未读数');
   }
   for(const raw of ['life:summary-mail:timeout:Cookie=PRIVATE','life:PRIVATE:http-401','life:summary-mail:http-403\nPRIVATE','unexpected PRIVATE']) {
-    await rejectMail(raw);await activeQuery();await expect(alert).toContainText('查询未完成');
+     await rejectMail(raw);await activeQuery();await expect(alert).toContainText('查询失败');
     await expect(alert.locator('code')).toHaveCount(0);assert.doesNotMatch(await page.locator('main').innerHTML(),/PRIVATE|life:|可回报代码/);
   }
   assert.ok((await calls()).slice(beforeMail).every(([op])=>op==='email_portal_unread'));
   await page.evaluate(()=>window.mountServices('life','session',false));
-  await btn('宿舍水电').click();await page.evaluate(()=>{window.answers.electricity=()=>Promise.reject(new Error('network: private diagnostics'))});await activeQuery();await expect(page.getByRole('alert')).toContainText('无法连接学校系统');await expect(page.getByText(/private diagnostics/)).toHaveCount(0);
-  await answer('electricity','仅测试的电量单位');await btn('重试本次查询').click();await expect(page.getByText('仅测试的电量单位',{exact:true})).toBeVisible();await page.evaluate(()=>window.mountServices('life','new-session'));await expect(page.getByText('仅测试的电量单位')).toHaveCount(0);await expect(page.getByRole('heading',{name:'校园卡余额'})).toBeVisible();
+   await btn('宿舍电量').click();await page.evaluate(()=>{window.answers.electricity=()=>Promise.reject(new Error('network: private diagnostics'))});await activeQuery();await expect(page.getByRole('alert')).toContainText('无法连接学校系统');await expect(page.getByText(/private diagnostics/)).toHaveCount(0);
+   await answer('electricity','仅测试的电量单位');await btn('重试').click();await expect(page.getByText('仅测试的电量单位',{exact:true})).toBeVisible();await page.evaluate(()=>window.mountServices('life','new-session'));await expect(page.getByText('仅测试的电量单位')).toHaveCount(0);await expect(page.getByRole('heading',{name:'校园卡余额'})).toBeVisible();
   assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.writes),[]);console.log('PASS: args, drilldowns, table filter, focus/Escape, read-only restriction, sources, empty/zero/error, retry, stale responses, account remount, three layouts.');
 } finally {await browser.close()}
-
-

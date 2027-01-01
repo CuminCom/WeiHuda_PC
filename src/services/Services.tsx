@@ -1,7 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {catalog, groups, isGymQuery, viewTitle, type Args, type Call, type Page, type Op, type View} from './catalog';
 import type {Result, Row} from './presentation';
-import {queryProblem} from './errors';
+import {labRestriction, queryProblem} from './errors';
 import manifest from '../../package.json' with {type:'json'};
 import {hydrate,previous,storedParams,rememberParams,timeLabel,RequestCancelledError,type Snapshot} from '../queryMemory';
 import {requestService, serviceKey} from './serviceRequest';
@@ -24,6 +24,7 @@ export type ServicesProps = {
 type Step = {op:Op;args:Args;context:string};
 type Frame = Step & {snapshot?:Snapshot<Result>} & ({state:'busy'} | {state:'done'} | {state:'error';issue:ReturnType<typeof queryProblem>});
 function pageContext(op:Op){return op==='net_usage' || groups.life.some(g=>g.views.includes(op));}
+function LabCenterLink() {return <a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>;}
 function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings}:{
   root:Op;call:Call;paramsCall?:Call;loadTerm:LoadTerm;show:(v:View)=>void;http?:HttpQueries;openSettings?:()=>void;
 }) {
@@ -51,7 +52,7 @@ function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings
       setFrames([...parents,{...step,state:'done',snapshot:fresh}]);
     } catch(e) {if(id===seq.current && !(e instanceof RequestCancelledError))setFrames([...parents,{...step,state:'error',snapshot,issue:queryProblem(step.op,step.args.source,e)}]);}
   }
-  if(!hydrated) return <article className="sv-panel"><div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2>{meta.title}</h2><p>正在读取上次查询结果…</p></div><div className="sv-state" role="status">正在读取本机快照。</div></article>;
+  if(!hydrated) return <article className="sv-panel"><div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2>{meta.title}</h2></div><div className="sv-state" role="status">正在读取上次结果…</div></article>;
   function actionFor(row:Row): Action|undefined {
     const id=(k:string)=>typeof row[k]==='string' && (row[k] as string).trim() ? row[k] as string : undefined;
     const drill=(label:string, child:Op, args:Args, context:string)=>({label,run:()=>void run({op:child,args,context},frames)});
@@ -60,24 +61,26 @@ function ServiceQuery({root,call,paramsCall=call,loadTerm,show,http,openSettings
     if(op==='lab_courses' && id('id') && current?.args.semester_id) return drill('实验成绩','lab_grades',{semester_id:current.args.semester_id,course_id:row.id},String(row.name));
   }
   function back(n:number) {seq.current++;setFrames(frames.slice(0,n+1));requestAnimationFrame(()=>titleRef.current?.focus());}
+  const labBlocked=op.startsWith('lab_') && current?.state==='error' && current.issue.title===labRestriction;
   return <article className="sv-panel">
     {depth>1 && <nav className="sv-trail" aria-label="查询路径">{frames.slice(0,-1).map((f,i)=><span key={i}><button type="button" className="sv-link" onClick={()=>back(i)}>{catalog[f.op].title}</button> › </span>)}<span>{meta.title}</span></nav>}
-    <div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2 ref={titleRef} tabIndex={-1}>{meta.title}</h2><p>{current?.context && <strong>{current.context} · </strong>}{meta.description}</p></div>
-    {op.startsWith('lab_') && <div className="sv-lab-note"><strong>实验平台使用独立认证</strong><p>本版不接收实验平台口令。若查询受限，请在学校物理实验平台人工查看，或咨询<a href="https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校教学实验中心</a>。</p><details><summary>显示学校入口地址</summary>https://spe.hnu.edu.cn/xy/jxdw/jxsyzx_x_.htm</details></div>}
+    <div className="sv-intro"><span className="sv-overline"><i/>{meta.source}</span><h2 ref={titleRef} tabIndex={-1}>{meta.title}</h2>{(current?.context || meta.description) && <p>{current?.context && <strong>{current.context}{meta.description && ' · '}</strong>}{meta.description}</p>}</div>
+    {op.startsWith('lab_') && !labBlocked && <div className="sv-lab-note"><p>{labRestriction} <LabCenterLink/></p></div>}
     <div hidden={depth>1}><QueryForm loadTerm={loadTerm} kind={catalog[root].form} busy={depth===1 && current?.state==='busy'} last={storedParams(paramsCall,root)} hasResult={!!current?.snapshot} onEnter={args=>void run({op:root,args,context:''},[])} onChange={clear} onQuery={args=>{rememberParams(paramsCall,root,args);void run({op:root,args,context:''},[]);}}/></div>
-    {current?.state==='busy' && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong><p>正在等待学校系统返回结果。</p></div>}
+    {current?.state==='busy' && !current.snapshot && <div className="sv-state" role="status"><strong>正在查询{meta.title}…</strong></div>}
     {current?.state==='error' && <div className={current.issue.kind ? 'sv-state' : 'sv-state sv-error'} role={current.issue.kind ? 'status' : 'alert'}><strong>{current.issue.title}</strong>
       {current.issue.diagnostic && <p>失败步骤：{current.issue.diagnostic.step}</p>}
-      <p>{current.issue.help}</p>
+      {current.issue.help && <p>{current.issue.help}</p>}
+      {labBlocked && <p><LabCenterLink/></p>}
       {pageContext(op) && <p>客户端 {manifest.version} · {meta.title}{op==='card_history' ? ` · ${current.args.source==='pt'?'校园门户（PT）':'学校个人门户（iPortal）'}` : ''}</p>}
-      {op==='electricity' && <p>可对照<a href="https://hqfw.hnu.edu.cn/info/1010/1129.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校后勤用电指南</a>中的官方入口，无需购电。</p>}
-      {op.startsWith('net_') && op!=='net_portal_usage' && op!=='net_usage' && <p>独立流量平台不可用时，仍可在微湖大内查询门户提供的总量。<button type="button" className="sv-link" onClick={()=>show('net_portal_usage')}>查看门户已用流量</button></p>}
+      {op==='electricity' && <p><a href="https://hqfw.hnu.edu.cn/info/1010/1129.htm" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">学校后勤用电指南</a></p>}
+      {op.startsWith('net_') && op!=='net_portal_usage' && op!=='net_usage' && <p><button type="button" className="sv-link" onClick={()=>show('net_portal_usage')}>查看门户已用流量</button></p>}
       {current.issue.diagnostic && <p>可回报代码：<code>{current.issue.diagnostic.code}</code></p>}
-      {current.issue.kind==='gym-http-required' && !http && <button type="button" className="sv-btn sv-primary" onClick={()=>void run({op,args:current.args,context:current.context},[],{allowGymHttp:true})}>{op==='gym_appointments'?'通过 HTTP 查询本次预约记录':'通过 HTTP 查询本次成绩'}</button>}
-      {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试本次查询</button>}</div>}
-    {op==='electricity' && !http && current?.state==='error' && current.issue.diagnostic?.code.startsWith('life:dorm-power:') && <p className="sv-inline">可在设置中开启「允许通过 HTTP 查询」，由程序自动尝试宿舍电量的 HTTP 接口。{openSettings && <button type="button" className="sv-link" onClick={openSettings}>前往设置</button>}</p>}
-    {current?.snapshot && <><p className="sv-inline">{current.state==='done'?'最近更新':current.state==='error'?'刷新失败，保留上次成功结果':'刷新中，显示上次成功结果'} · {timeLabel(current.snapshot.time)}（北京时间）</p><Results key={`${op}:${current.snapshot.time}`} op={op} data={current.snapshot.value} actionFor={actionFor}/></>}
-    {depth>1 && current?.state==='done' && <button className="sv-btn" onClick={()=>void run(current,frames.slice(0,-1))}>手动刷新详情</button>}
+      {current.issue.kind==='gym-http-required' && !http && <button type="button" className="sv-btn sv-primary" onClick={()=>void run({op,args:current.args,context:current.context},[],{allowGymHttp:true})}>本次使用 HTTP 查询</button>}
+      {!current.issue.kind && <button type="button" className="sv-btn" onClick={()=>void run({op,args:current.args,context:current.context},frames.slice(0,-1))}>重试</button>}</div>}
+    {op==='electricity' && !http && current?.state==='error' && current.issue.diagnostic?.code.startsWith('life:dorm-power:') && <p className="sv-inline">可在设置中允许 HTTP 重试。{openSettings && <button type="button" className="sv-link" onClick={openSettings}>前往设置</button>}</p>}
+    {current?.snapshot && <><p className="sv-inline" role="status">{current.state==='done'?'最近更新':current.state==='error'?'刷新失败 · 显示上次结果':'刷新中 · 显示上次结果'} · {timeLabel(current.snapshot.time)}（北京时间）</p><Results key={`${op}:${current.snapshot.time}`} op={op} data={current.snapshot.value} actionFor={actionFor}/></>}
+    {depth>1 && current?.state==='done' && <button className="sv-btn" onClick={()=>void run(current,frames.slice(0,-1))}>刷新详情</button>}
   </article>;
 }
 function ServicePage({page,call,http,httpPending,httpFailed,openSettings}:ServicesProps) {
@@ -99,7 +102,7 @@ function ServicePage({page,call,http,httpPending,httpFailed,openSettings}:Servic
       <ServiceQuery key={http?'electricity-compatible':'electricity'} root={view} call={http?.call ?? call} loadTerm={loadTerm} show={setView} http={http} openSettings={openSettings}/>
     ) : isGymQuery(view) ? (
       httpPending || httpFailed ? <article className="sv-panel"><div className="sv-intro"><span className="sv-overline">{catalog[view].source}</span><h2>{catalog[view].title}</h2></div>
-        <div className="sv-state" role={httpFailed?'alert':'status'}>{httpFailed?'未能应用 HTTP 查询设置，请在设置中重试。':'正在应用 HTTP 查询设置…'}{httpFailed && openSettings && <button type="button" className="sv-btn" onClick={openSettings}>前往设置</button>}</div></article> :
+        <div className="sv-state" role={httpFailed?'alert':'status'}>{httpFailed ? (openSettings?'未能应用 HTTP 查询设置。':'未能应用 HTTP 查询设置，请在设置中重试。') : '正在应用 HTTP 查询设置…'}{httpFailed && openSettings && <button type="button" className="sv-btn" onClick={openSettings}>前往设置</button>}</div></article> :
       <ServiceQuery key={http?`${view}_compatible`:view} root={view} call={http?.call ?? call} paramsCall={call} loadTerm={loadTerm} show={setView} http={http} openSettings={openSettings}/>
     ) : <ServiceQuery key={view} root={view} call={call} loadTerm={loadTerm} show={setView}/>}
   </section>;

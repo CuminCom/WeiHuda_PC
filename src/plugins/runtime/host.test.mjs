@@ -50,3 +50,29 @@ test('draft and enrollment state calls do not release a pending plan confirmatio
  await plan;
  assert.deepEqual(busy,[true,false]);
 });
+
+test('malformed plugin views report a display failure without exposing the message',async()=>{
+ const bridge=new PluginHostBridge('fixture',new Set([render]),{});
+ await assert.rejects(bridge.handle({protocol:1,type:'plugin.view',view:{...view,nodes:[{type:'raw-html'}]}},()=>{},()=>{
+  assert.fail('invalid view was published');
+ }),{message:'当前客户端无法显示此插件。',kind:'view'});
+ await assert.rejects(bridge.handle({protocol:1,type:'plugin.error',code:'WASM_EVENT_FAILED',message:'fixture-only error data'},()=>{},()=>{}),
+  {message:'插件运行失败。',kind:'worker'});
+});
+
+test('terminal write stops and plugin capability responses retain separate paths',async()=>{
+ const results=[];
+ const adapter={async invokePluginCapability(){throw new Error('evaluation-write-stopped: 已停止后续提交。请刷新课程列表核对。');}};
+ const bridge=new PluginHostBridge('fixture',new Set([write]),adapter);
+ const call=(target,payloadOverride=payload)=>target.handle({protocol:1,type:'plugin.capability.request',requestId:'id',capability:write,operation:'submitEvaluationTask',payload:payloadOverride},message=>results.push(message),()=>{});
+ await call(new PluginHostBridge('fixture',new Set(),adapter));
+ await call(bridge,{});
+ assert.deepEqual(results.map(result=>result.error),[
+  {code:'CAPABILITY_DENIED',message:'该插件未获准执行此操作。'},
+  {code:'CAPABILITY_DENIED',message:'请求超出本批次已选课程范围。'},
+ ]);
+ await assert.rejects(call(bridge),{message:'已停止后续提交。请刷新课程列表核对。'});
+ assert.equal(results.length,2);
+ await call(new PluginHostBridge('fixture',new Set([write]),{async invokePluginCapability(){throw 'evaluation-confirm-cancelled: 已取消本轮评教暂存。';}}));
+ assert.deepEqual(results.at(-1).error,{code:'USER_CANCELLED',message:'已取消本轮评教暂存。'});
+});

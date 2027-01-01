@@ -1,5 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { LocalPreviewPluginCenterAdapter } from './center/adapter';
+import { evaluationReadError, evaluationWriteError } from './evaluationCopy';
+import { PluginRuntimeFailure } from './runtime/host';
 import { diagnostics } from '../ui/diagnostics';
 import type {
   InstalledPlugin,
@@ -11,23 +13,6 @@ import type {
   PluginPermission,
   PluginRuntimeContext,
 } from './center/types';
-
-type EvalSubmitReason = 'staging-record' | 'course-not-pending' | 'answers-incomplete' | 'saved-answers-mismatch' | 'saved-score-mismatch' | 'saved-result-id' | 'saved-answer-shape';
-const evalSubmitMessages: Record<EvalSubmitReason, string> = {
-  'staging-record': '客户端找不到本批次的暂存记录，已停止后续提交。请返回评教页重新读取学校状态。',
-  'course-not-pending': '学校不再标记该课程为待评，已停止后续提交。请刷新课程列表核对。',
-  'answers-incomplete': '评价答案尚未填写完整，已停止后续提交。请检查所有选择题和必填项。',
-  'saved-answers-mismatch': '学校返回的已存答案与本批次不一致，已停止后续提交。请先到学校平台核对，不要重复暂存。',
-  'saved-score-mismatch': '学校返回的已存分数与本批次不一致，已停止后续提交。请先到学校平台核对。',
-  'saved-result-id': '学校回读缺少可核对的保存记录标识，已停止后续提交。请先到学校平台核对。',
-  'saved-answer-shape': '学校返回的已存答案格式无法识别，已停止后续提交。请导出脱敏诊断日志。',
-};
-function friendlySubmitError(error: unknown): unknown {
-  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : undefined;
-  if (typeof message !== 'string') return error;
-  const match = /^eval-submit:(staging-record|course-not-pending|answers-incomplete|saved-answers-mismatch|saved-score-mismatch|saved-result-id|saved-answer-shape)$/.exec(message);
-  return match && match[0] === message ? new Error(`evaluation-write-stopped: ${evalSubmitMessages[match[1] as EvalSubmitReason]}`) : error;
-}
 
 type RustPermissionId = 'ui' | 'evaluation_read' | 'evaluation_stage' | 'evaluation_submit' | 'enrollment_read' | 'enrollment_submit' | 'storage_local';
 type NativePluginPermission = RustPermissionId | PluginCenterCapability;
@@ -120,7 +105,7 @@ function decodeBase64(value: string): Uint8Array {
     for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
     return bytes;
   } catch {
-    throw new Error('原生插件服务返回了无效的 Wasm Base64 数据。');
+    throw new PluginRuntimeFailure('无法读取插件文件。', 'file');
   }
 }
 
@@ -250,6 +235,13 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
     const nativeCapability = capabilityForOperation(capability, operation);
     if (!isTauri()) throw new Error(tauriUnavailableMessage);
     if (capability !== 'campus.evaluation.write' || !isRecord(payload) || typeof payload.taskId !== 'string' || typeof payload.batchId !== 'string' || !Array.isArray(payload.courseIds) || !payload.courseIds.every(id => typeof id === 'string')) {
+      if (capability === 'campus.evaluation.read') {
+        try {
+          return await invoke<unknown>('plugin_capability', { pluginId, capability: nativeCapability, operation, payload, sessionGeneration });
+        } catch (error) {
+          throw evaluationReadError(error, operation);
+        }
+      }
       return invoke<unknown>('plugin_capability', { pluginId, capability: nativeCapability, operation, payload, sessionGeneration });
     }
     if (operation === 'stageCourseEvaluation' && isRecord(payload.evaluation) && isRecord(payload.evaluation.dimensions) &&
@@ -269,22 +261,16 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
       if (typeof token !== 'string' || token.length < 20) throw new Error('原生服务没有返回有效的批次确认凭据。');
       this.evaluationTokens.set(key, token);
     }
-    const result = operation === 'stageCourseEvaluation'
-      ? await diagnostics.run('eval_stage_course', () =>
-        invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} }),
-      )
-      : operation === 'submitEvaluationTask'
-      ? await (async () => {
-        try {
-          return await diagnostics.run('eval_submit_task', () =>
-            invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} }),
-          );
-        } catch (error) {
-          // diagnostics.run records the original wire error before this user-facing translation.
-          throw friendlySubmitError(error);
-        }
-      })()
-      : await invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} });
+    let result:unknown;
+    const send = () => invoke<unknown>('plugin_capability', { pluginId, capability:nativeCapability, operation, payload:{...payload,nativeConfirmationToken:token} });
+    try {
+      result = operation === 'stageCourseEvaluation' ? await diagnostics.run('eval_stage_course', send)
+        : operation === 'submitEvaluationTask' ? await diagnostics.run('eval_submit_task', send)
+        : await send();
+    } catch (error) {
+      // Record the original wire error before this display-only translation.
+      throw evaluationWriteError(error);
+    }
     if (operation === 'submitEvaluationTask' && isRecord(result) && result.status === 'submitted') this.evaluationTokens.delete(key);
     return result;
   }

@@ -48,6 +48,15 @@ test('operation names use whole-token membership; unknown ops still execute exac
   assertNoBait();
 });
 
+test('plugin runtime display failures record only fixed allowlisted operations', () => {
+  const known = ['plugin_runtime_file', 'plugin_runtime_view', 'plugin_runtime_worker'];
+  for (const op of known) d.resultFormat(op);
+  d.resultFormat(`plugin_runtime_file:${bait[5]}`);
+  assert.deepEqual(rows().map(([, op, , status, code, stage]) => [op, status, code, stage]),
+    known.map(op => [op, '失败', 'format', 'display']));
+  assertNoBait();
+});
+
 test('native error envelopes: exact diagnostics only, no getters, stacks or nested data', async () => {
   const raw = new Error(bait.join('|'));
   await fail('login', raw);
@@ -303,16 +312,17 @@ test('offline panel copies and saves exactly the preview, only on click; cancel 
   const text = await preview.inputValue();
   assert.ok(!text.includes(bait[0]));
   assert.deepEqual(await page.evaluate(() => [window.copies, window.saves]), [[], []]);
-  await button('复制全文').click(); await expect(status).toHaveText('已复制预览全文。');
-  await button('另存为 .txt').click(); await expect(status).toHaveText('已保存诊断文本。');
+  await button('复制全文').click(); await expect(status).toHaveText('日志已复制。');
+  await button('另存为 .txt').click(); await expect(status).toHaveText('日志已保存。');
   await page.evaluate(() => {window.choice = 'cancel';});
   await button('另存为 .txt').click(); await expect(status).toHaveText('已取消保存。');
   await page.evaluate(() => {window.choice = 'fail';});
-  await button('另存为 .txt').click(); await expect(status).toHaveText('保存失败。请检查所选位置是否可写，再试一次。');
-  await button('复制全文').click(); await expect(status).toHaveText(/^复制失败。.*Ctrl\+C 复制。$/);
+  await button('另存为 .txt').click(); await expect(status).toHaveText('保存失败，请重试或另选保存位置。');
+  await button('复制全文').click(); await expect(status).toHaveText('复制失败，请选中日志后按 Ctrl+C。');
   assert.deepEqual(await page.evaluate(() => [window.copies, window.saves]), [[text, text], [text, text, text]]);
   await button('清空日志').click(); await expect(preview).not.toHaveValue(/grades/);
   const toggle = page.getByRole('switch'); await toggle.uncheck(); await expect(toggle).not.toBeChecked();
-  await page.evaluate(() => window.mount(false)); await expect(button('另存为 .txt')).toBeDisabled();
+  await page.evaluate(() => window.mount(false)); await expect(button('另存为 .txt')).toHaveCount(0);
+  await expect(page.getByText('当前仅支持复制日志。')).toBeVisible();
   assert.deepEqual(requests, []);
 });

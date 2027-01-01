@@ -75,7 +75,7 @@ fn bootstrap_request(client: &Client) -> RequestBuilder {
     client.get(BOOTSTRAP)
 }
 
-// Expose only a fixed label and the numeric status, never the raw Location.
+// Expose only fixed wording; never include the raw Location.
 fn bootstrap_status_error(status: StatusCode, location: Option<&str>) -> String {
     let category = if status.is_redirection() {
         match location.filter(|value| !value.is_empty() && value.len() <= MAX_LOCATION_BYTES) {
@@ -96,10 +96,14 @@ fn bootstrap_status_error(status: StatusCode, location: Option<&str>) -> String 
     } else {
         "评教首页返回非预期状态"
     };
-    if category == "学校访问网关" {
-        return format!("学校评教会话初始化未成功（HTTP {}：{category}）；已停止。请在校园网或通过学校提供的接入方式连接后重试。", status.as_u16());
-    }
-    format!("学校评教会话初始化未成功（HTTP {}：{category}）；已停止。", status.as_u16())
+    let message = match category {
+        "学校访问网关" => "连接受学校访问网关限制。请通过校园网或学校 VPN 接入后重试。",
+        "学校统一认证" => "评教首页返回学校统一认证跳转，未继续访问。",
+        "评教首页拒绝访问" => "学校拒绝访问评教首页。",
+        _ if status.is_redirection() => "学校返回异常登录跳转，未继续访问。",
+        _ => "无法打开学校评教首页。",
+    };
+    message.into()
 }
 
 fn validate_bootstrap_response(status: StatusCode, final_url: &Url, content_type: Option<&str>) -> Result<(), &'static str> {
@@ -263,15 +267,21 @@ pub(super) async fn acquire(client: &Client, cas: &CasToken) -> Result<HeaderVal
     let status = response.status();
     if matches!(status, StatusCode::FOUND | StatusCode::SEE_OTHER) {
         let location = response.headers().get(LOCATION).and_then(|header| header.to_str().ok());
-        return read_verification_redirect(location).map_err(|category| {
-            format!("学校评教登录跳转未完成（HTTP {}：{category}）。已停止，没有跟随跳转。", status.as_u16())
+        return read_verification_redirect(location).map_err(|category| match category {
+            "学校访问网关要求交互验证" => "学校访问网关要求验证。请通过校园网或学校 VPN 接入后重试。".into(),
+            "平台要求返回统一认证" => "学校要求返回统一认证，未继续访问。请退出微湖大后重新登录。".into(),
+            _ => "学校返回异常登录跳转，未继续访问。".into(),
         });
     }
     if status == StatusCode::FORBIDDEN {
         let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
         let location = response.headers().get(LOCATION).and_then(|value| value.to_str().ok());
         let category = forbidden_diagnostic(content_type, location);
-        return Err(format!("学校评教登录被拒绝（HTTP 403：{category}）。"));
+        return Err(if category == "学校访问网关要求交互验证" {
+            "学校访问网关要求验证。请通过校园网或学校 VPN 接入后重试。".into()
+        } else {
+            "学校拒绝本次评教登录。".into()
+        });
     }
     if !status.is_success() {
         return Err(format!("学校评教登录未接受票据（HTTP {}）。", status.as_u16()));
@@ -302,11 +312,12 @@ mod tests {
     #[test]
     fn bootstrap_diagnostic_reports_status_and_never_echoes_location() {
         let gateway = bootstrap_status_error(StatusCode::FOUND, Some("https://webvpn2.hnu.edu.cn/controller/v1/public/verify?ticket=synthetic-secret"));
-        assert!(gateway.contains("HTTP 302：学校访问网关"));
+        assert!(gateway.contains("学校访问网关"));
+        assert!(gateway.contains("学校 VPN"));
         assert!(!gateway.contains("synthetic-secret"));
         assert!(!gateway.contains("webvpn2.hnu.edu.cn"));
-        assert!(bootstrap_status_error(StatusCode::TEMPORARY_REDIRECT, Some("/pjxt/login?token=fixture")).contains("HTTP 307：评教平台站内跳转"));
-        assert!(bootstrap_status_error(StatusCode::FORBIDDEN, None).contains("HTTP 403：评教首页拒绝访问"));
+        assert_eq!(bootstrap_status_error(StatusCode::TEMPORARY_REDIRECT, Some("/pjxt/login?token=fixture")), "学校返回异常登录跳转，未继续访问。");
+        assert_eq!(bootstrap_status_error(StatusCode::FORBIDDEN, None), "学校拒绝访问评教首页。");
     }
 
     #[test]

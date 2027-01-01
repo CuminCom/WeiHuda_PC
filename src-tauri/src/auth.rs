@@ -15,12 +15,12 @@ fn is_false(value: &bool) -> bool { !*value }
 
 const CODE_LIFETIME: Duration = Duration::from_secs(300);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
-const CANNOT_VALIDATE: &str = "未能验证已保存的会话。连接校园网后重新打开应用，或手动登录。";
-const WRONG_ACCOUNT: &str = "保存的自动登录账号与当前会话不一致，请手动登录。";
-const RECENT_RECOVERY: &str = "刚恢复的学校会话再次失效，请手动登录。";
-const RECOVERY_UNAVAILABLE: &str = "暂时无法自动重新登录。你可以手动登录，或在设置中关闭自动重新登录。";
-const UNSAVED_CREDENTIAL: &str = "未能删除保存的自动登录密码，请在设置中重试。";
-const CONSENT_REQUIRED: &str = "隐私说明已更新或自动登录期限已到期，请重新确认自动登录设置。";
+const CANNOT_VALIDATE: &str = "无法验证保存的会话。请连接校园网或学校 VPN 后重开应用或手动登录。";
+const WRONG_ACCOUNT: &str = "自动登录账号不一致，请手动登录。";
+const RECENT_RECOVERY: &str = "学校会话再次失效，请手动登录。";
+const RECOVERY_UNAVAILABLE: &str = "自动登录失败，请手动登录。";
+const UNSAVED_CREDENTIAL: &str = "自动登录密码未删除，请在设置中重试。";
+const CONSENT_REQUIRED: &str = "请在设置中重新确认自动登录。";
 const AUTO_RELOGIN_EXPIRED: &str = "自动登录期限已到，请重新登录并重新确认。";
 
 #[derive(Serialize)]
@@ -81,22 +81,23 @@ enum LoginStart {
 struct LoginFailure {
     message: &'static str,
     rejected: bool,
+    password_rejected: bool,
 }
 
 impl LoginFailure {
-    fn temporary(message: &'static str) -> Self { Self { message, rejected: false } }
+    fn temporary(message: &'static str) -> Self { Self { message, rejected: false, password_rejected: false } }
 
     fn school(error: hnu_query::Error<AccountIssue>) -> Self {
         use hnu_query::Error::{Network, Other};
         let message = match error {
             Network(_) => return Self::temporary(NET),
-            Other(AccountIssue::PasswordError) => "学号或密码不正确。请使用当前密码登录。",
-            Other(AccountIssue::PasswordShouldChange) => "学校要求修改密码，请先前往学校个人门户修改。",
-            Other(AccountIssue::AccountLocked) => "学校账号已锁定，请到个人门户处理。",
-            Other(AccountIssue::PhoneNotBound) => "学校账号尚未绑定手机号，请先在个人门户绑定。",
-            _ => return Self::temporary("学校认证服务暂不可用或页面格式已改变。"),
+            Other(AccountIssue::PasswordError) => return Self { message: "学号或密码不正确。", rejected: true, password_rejected: true },
+            Other(AccountIssue::PasswordShouldChange) => "学校要求修改密码，请到个人门户修改。",
+            Other(AccountIssue::AccountLocked) => "账号已锁定，请到学校个人门户处理。",
+            Other(AccountIssue::PhoneNotBound) => "请先在学校个人门户绑定手机号。",
+            _ => return Self::temporary("学校认证暂不可用，请稍后重试。"),
         };
-        Self { message, rejected: true }
+        Self { message, rejected: true, password_rejected: false }
     }
 }
 
@@ -123,8 +124,8 @@ async fn school_login(account: &str, password: Zeroizing<String>) -> Result<Logi
             let sent = timeout(Duration::from_secs(12), token.send_sms())
                 .await.map_err(|_| LoginFailure::temporary(NET))?.map_err(LoginFailure::school)?;
             let message = match sent {
-                SMSResult::Success => "验证码已发送至学校绑定手机。",
-                SMSResult::Valid => "请使用绑定手机上仍有效的验证码。",
+                SMSResult::Success => "验证码已发到绑定手机。",
+                SMSResult::Valid => "请使用之前收到且仍有效的验证码。",
                 SMSResult::Other(_) => return Err(LoginFailure::temporary("学校未能发送验证码，请稍后重试。")),
             };
             Ok(LoginStart::NeedsCode(school_verification(token), message))
@@ -135,7 +136,7 @@ async fn school_login(account: &str, password: Zeroizing<String>) -> Result<Logi
 
 async fn activate(st: &AppState, session: &mut Session, token: CasToken, account: &str, remember: bool, persist: bool) -> Result<Auth, String> {
     if token.stu_id() != account || token.cookie().trim().is_empty() {
-        return Err("学校未返回当前账号的有效会话。".into());
+        return Err("未能建立当前账号的登录会话。".into());
     }
     let auth = Auth::new(st, "authenticated", account, None);
     if persist && (remember || auth.auto_relogin) {
@@ -212,7 +213,9 @@ async fn recover(
             Err(_) => guest(st, session, Some(RECOVERY_UNAVAILABLE)),
         },
         Err(error) => {
-            let message = if error.rejected && st.credentials.clear().is_err() { UNSAVED_CREDENTIAL } else { error.message };
+            let message = if error.rejected && st.credentials.clear().is_err() { UNSAVED_CREDENTIAL }
+                else if error.password_rejected { "保存的密码已失效，请手动登录。" }
+                else { error.message };
             guest(st, session, Some(message))
         }
     }
