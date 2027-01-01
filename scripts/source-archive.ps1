@@ -29,6 +29,8 @@ function TestSourceArchiveExcluded([string]$relativePath){
  if($excludedRelativeRoots | Where-Object {$path -eq $_.TrimEnd('/') -or $path.StartsWith($_.TrimEnd('/')+'/',[StringComparison]::OrdinalIgnoreCase)}){return $true}
  $segments=$path.Split('/')
  if($segments | Where-Object {($excludedDirectoryNames -contains $_) -and !($_ -eq 'bin' -and $path -match '(?i)(^|/)src-tauri/src/bin(/|$)')}){return $true}
+ # This exact, tracked Rust module is the implementation, not stored credentials.
+ if($path -ceq 'src-tauri/src/credentials.rs'){return $false}
  return $path -match $excludedFilePattern
 }
 function AddSource([string]$file){$rel=[IO.Path]::GetRelativePath($root,$file).Replace('\','/');if(TestSourceArchiveExcluded $rel){throw "Refusing to archive excluded sensitive path: $rel"};[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file,$rel,[IO.Compression.CompressionLevel]::Optimal)|Out-Null}
@@ -58,7 +60,7 @@ try {
  }
  if ($IncludeEvaluationStagePreviewAssets) {
   # Include only the stage preview's signed, freshly generated package and catalog.
-  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.3.whpkg') {
+  foreach($name in 'plugin-catalog.json','hnu-course-evaluation-1.0.4.whpkg') {
    AddSource "$root/src-tauri/plugin-evaluation-stage-preview/$name"
   }
  }

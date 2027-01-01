@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $settings = switch ($Plugin) {
- 'evaluation' { @{Source='evaluation'; Module='weihuda_evaluation_plugin'; Package='hnu-course-evaluation-1.0.3.whpkg'; SignArgs=@()} }
+ 'evaluation' { @{Source='evaluation'; Module='weihuda_evaluation_plugin'; Package='hnu-course-evaluation-1.0.4.whpkg'; SignArgs=@()} }
  'enrollment' { @{Source='enrollment-plugin'; Module='weihuda_enrollment_plugin'} }
 }
 if (-not $PluginSource) { $PluginSource=Join-Path (Split-Path -Parent $root) "WeiHuda_PC_Plugins/$($settings.Source)" }

@@ -24,7 +24,7 @@ impl PluginKind {
             Self::Evaluation => (
                 "hnu-course-evaluation",
                 "期终教学评价",
-                "1.0.3",
+                "1.0.4",
                 vec![CatalogCapability::Ui, CatalogCapability::EvaluationRead, CatalogCapability::EvaluationStage, CatalogCapability::EvaluationSubmit],
             ),
             Self::Enrollment => (
