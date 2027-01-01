@@ -33,6 +33,15 @@ const pageTitles = {
   plugins: '插件中心',
   plugin: '插件',
 } as const;
+const pageEyebrows: Record<Page, string> = {
+  today: 'DAILY OVERVIEW',
+  week: 'WEEKLY PLANNER',
+  academic: 'ACADEMIC DESK',
+  life: 'CAMPUS LIFE',
+  settings: 'PREFERENCES',
+  plugins: 'PLUGIN DIRECTORY',
+  plugin: 'PLUGIN WORKSPACE',
+};
 const workPages: CorePage[] = ['today', 'week', 'academic', 'life'];
 const shortcuts = [
   {page: 'week', icon: 'week', detail: '课程、本机日程', tone: 'green'},
@@ -251,8 +260,8 @@ export default function App() {
     heading.current?.focus({preventScroll: true});
   }, [page, signed]);
   return <div className="wh-shell"><a className="wh-skip" href="#wh-page-heading">跳到主要内容</a><Sidebar page={page} navigate={setPage} s={s} installedPlugins={installedPlugins} selectedPluginId={selectedPluginId} onSelectPlugin={selectPlugin}/>
-    <main className="wh-main" ref={main}><header className="wh-topbar"><ClockDate/></header>
-      <div className="wh-canvas"><div className="wh-page-head"><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pageTitle}</h1>{page === 'today' && <p>从这里开始，安排你的校园一天。</p>}</div>
+    <main className="wh-main" ref={main}><header className="wh-topbar"><div className="wh-crumb"><Icon name="gate" size={16}/><span>校园工作台</span><i aria-hidden="true">/</i><b>{pageTitle}</b></div><ClockDate/></header>
+      <div className="wh-canvas"><div className="wh-page-head"><div className="wh-eyebrow" lang="en"><i aria-hidden="true"/>{pageEyebrows[page]}</div><h1 ref={heading} tabIndex={-1} id="wh-page-heading">{pageTitle}</h1>{page === 'today' && <p>从这里开始，安排你的校园一天。</p>}</div>
         {s.notice && <div className="wh-notice" role="status"><Icon name="info" size={17}/><span>{s.notice}</span>{s.retryExit ? <button className="wh-text-btn" onClick={() => void s.end()}>重试退出</button> : <button className="wh-icon-btn" aria-label="关闭提示" onClick={() => s.setNotice('')}><Icon name="close" size={15}/></button>}</div>}
         {page === 'plugins' ? <PluginCenter adapter={pluginAdapter} onOpenPlugin={selectPlugin} onInstalledChange={onInstalledChange}/> : page === 'plugin' ? <PluginEntry plugin={selectedPlugin} pluginId={selectedPluginId} adapter={pluginAdapter} s={s} onManage={() => setPage('plugins')} key={s.version + selectedPluginId}/> : <Workspace key={s.version} page={page} s={s} navigate={setPage} updates={updates}/>}
       </div>

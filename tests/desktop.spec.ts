@@ -283,11 +283,20 @@ async function capture(p:Page, info:TestInfo, name:string) {
 const nextClass = (p:Page) => p.getByRole('region',{name:'下一节课',exact:true});
 const panel = (p:Page, heading:string) => p.locator('section').filter({has:p.getByRole('heading',{name:heading,exact:true})});
 
+async function expectPageHeader(p: Page, title: string, eyebrow: string) {
+  const label = p.locator('.wh-page-head .wh-eyebrow');
+  await expect(label).toBeVisible();
+  await expect(label).toHaveText(eyebrow);
+  await expect(p.locator('.wh-topbar .wh-crumb')).toHaveText(new RegExp(`^校园工作台\\s*/\\s*${title}$`));
+  await expect(p.getByRole('heading',{name:title,level:1})).toBeVisible();
+}
+
 test('guest navigation, shortcuts and keyboard', async ({page:p,desktop:d}, info) => {
   await d.open();
   const {viewport,deviceScaleFactor} = info.project.use;
   expect(await p.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio])).toEqual([viewport!.width,viewport!.height,deviceScaleFactor]);
   await expect(p.getByRole('heading',{name:'你好，湖大人。'})).toBeInViewport();
+  await expectPageHeader(p,'今日总览','DAILY OVERVIEW');
   await expect(p.getByText('从这里开始，安排你的校园一天。',{exact:true})).toBeVisible();
   await expect(p.getByText('仅本人可见',{exact:true})).toHaveCount(0);
   await capture(p,info,'guest');
@@ -299,10 +308,11 @@ test('guest navigation, shortcuts and keyboard', async ({page:p,desktop:d}, info
   const dialog = p.getByRole('dialog'); await expect(dialog.getByLabel('学校账号（学号）',{exact:true})).toBeFocused();
   await p.keyboard.press('Tab'); await expect(dialog.getByLabel('统一认证密码',{exact:true})).toBeFocused();
   await p.keyboard.press('Escape'); await expect(dialog).toHaveCount(0); await expect(trigger).toBeFocused();
-  for (const [pageName, locked] of [['周课表','个人课表'],['学业中心','学业记录'],['校园生活','生活服务']]) {
+  for (const [pageName, locked, eyebrow] of [['周课表','个人课表','WEEKLY PLANNER'],['学业中心','学业记录','ACADEMIC DESK'],['校园生活','生活服务','CAMPUS LIFE']]) {
     await p.getByRole('main').getByRole('button',{name:new RegExp(pageName)}).click();
     await expect(nav(p,pageName)).toHaveAttribute('aria-current','page');
     await expect(p.getByRole('heading',{name:`登录后查看${locked}`})).toBeVisible();
+    await expectPageHeader(p,pageName,eyebrow);
     await go(p,'今日总览');
   }
   await expect(p.locator('.wh-account')).toHaveAttribute('aria-label','设置');
@@ -311,10 +321,13 @@ test('guest navigation, shortcuts and keyboard', async ({page:p,desktop:d}, info
   }
   const catalogReads=d.seen.filter(x=>x.cmd==='plugin_catalog').length;
   await go(p,'插件中心');
+  await expectPageHeader(p,'插件中心','PLUGIN DIRECTORY');
   await expect(p.getByText('暂无可安装插件',{exact:true})).toBeVisible();
   await expect(p.getByText('按需安装校园工具，查看每个插件需要的权限。',{exact:true})).toHaveCount(0);
   expect(d.seen.filter(x=>x.cmd==='plugin_catalog'), 'opening the plugin center reads the catalog').toHaveLength(catalogReads+1);
   expect(d.seen.filter(x=>x.cmd==='query'), 'guest startup must not query campus services').toHaveLength(0);
+  await openSettings(p);
+  await expectPageHeader(p,'设置','PREFERENCES');
 });
 
 test('installed evaluation plugin entry requires read permission and auto-opens after grant', async ({page:p,desktop:d}) => {
@@ -325,6 +338,7 @@ test('installed evaluation plugin entry requires read permission and auto-opens 
 
   await expect(p.getByRole('button',{name:'离线教学评价插件'})).toBeVisible();
   await p.getByRole('button',{name:'离线教学评价插件'}).click();
+  await expectPageHeader(p,'离线教学评价插件','PLUGIN WORKSPACE');
   await expect(p.getByText('缺少评教读取权限',{exact:true})).toBeVisible();
   await expect(p.getByText(/尚未启动插件，也没有发起查询/)).toHaveCount(0);
   await expect(p.getByRole('button',{name:'前往插件中心授权'})).toBeVisible();
