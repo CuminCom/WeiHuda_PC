@@ -237,6 +237,7 @@ async fn clear_query_snapshots(expected_account:Option<String>,st:State<'_,AppSt
         let read = netflow_data::request(op, args).map_err(|_| TRAFFIC_ARGS)?;
         let (cas, permission) = st.session_at(epoch).await?.traffic_access()?;
         let result = permission.read(&cas, read).await;
+        let result = permission.run(auth::confirm_traffic_expiry(&cas, result)).await;
         (result, Some(permission))
     } else if matches!(op, "gym_grade_compatible" | "gym_appointments_compatible") {
         let (cas, permission) = st.session_at(epoch).await?.traffic_access()?;
@@ -431,7 +432,7 @@ const PLUGIN_EVAL_UNAVAILABLE: &str = "capability-unavailable: 此教学评价�
 struct PluginWriteConfirmation { confirmed: bool }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct InstalledPluginDto { id: String, name: String, version: String, enabled: bool, granted_permissions: BTreeSet<plugin_store::Capability>, installed_at: String }
+struct InstalledPluginDto { id: String, name: String, version: String, enabled: bool, granted_permissions: BTreeSet<plugin_store::Capability>, declared_permissions: BTreeSet<plugin_store::Capability>, installed_at: String }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginRuntimeDto {
@@ -457,7 +458,12 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 fn plugin_id_ok(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') }
 fn plugin_confirm(value: PluginWriteConfirmation) -> Result<(), String> { if value.confirmed { Ok(()) } else { Err(PLUGIN_CONFIRM.into()) } }
-fn installed_dto(manifest: plugin_store::Manifest, state: plugin_store::PluginState) -> InstalledPluginDto { InstalledPluginDto { id: manifest.id, name: manifest.name, version: manifest.version, enabled: state.enabled, granted_permissions: state.granted_permissions, installed_at: String::new() } }
+fn installed_dto(manifest: plugin_store::Manifest, state: plugin_store::PluginState) -> InstalledPluginDto {
+    let declared_permissions = manifest.permissions.into_iter()
+        .filter(|capability| evaluation_capability_access(capability, PLUGIN_OFFLINE_PREVIEW).is_ok())
+        .collect();
+    InstalledPluginDto { id: manifest.id, name: manifest.name, version: manifest.version, enabled: state.enabled, granted_permissions: state.granted_permissions, declared_permissions, installed_at: String::new() }
+}
 const PLUGIN_OFFLINE_PREVIEW: bool = cfg!(feature = "plugin-offline-preview");
 const PREVIEW_READ_ONLY: &str = "只读预览禁止向学校暂存或提交评价。";
 const STAGE_ONLY_SUBMIT_BLOCKED: &str = "评教暂存测试模式禁止最终提交评价。";

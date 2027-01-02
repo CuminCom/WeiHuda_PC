@@ -1,22 +1,43 @@
-import {useEffect, useId, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useId, useRef, useState, type CSSProperties, type ReactNode} from 'react';
+import {timeLabel} from '../queryMemory';
 import {kindName, order, readCalendar, validateEvent, type Call, type Entry, type LocalEvent} from './model';
-import {useQuery, type Result} from './query';
+import {cachedResultTime, useQuery, type Result} from './query';
+
+const entryLocation = (item:Entry, timetable:boolean) => timetable && item.localId
+  ? ['本机', item.place].filter(Boolean).join(' · ')
+  : item.place || (item.kind === 'todo' ? '本机待办' : '地点未公布');
+const timetableTime = (item:Entry) => [item.periodLabel,item.timeText].filter(Boolean).join(' · ');
+
 export function EntryButton({item, onSelect, marked, showDate=false, timetable=false}: {
   item: Entry; onSelect: (e: Entry) => void; marked?: boolean; showDate?: boolean; timetable?: boolean;
 }) {
-  const location = timetable && item.localId
-    ? ['本机', item.place].filter(Boolean).join(' · ')
-    : item.place || (item.kind === 'todo' ? '本机待办' : '地点未公布');
   return <button className={`pl-entry pl-${item.kind}`} type="button" onClick={() => onSelect(item)}>
     {!timetable && <span className="pl-etime">{showDate && <span>{item.date || '日期待定'} · </span>}{item.timeText}</span>}
     <span className="pl-ename">{item.title}{!timetable && item.periodLabel && <small className="pl-period">{item.periodLabel}</small>}</span>
-    <span className="pl-eloc">{location}</span>
-    {timetable && <span className="pl-timetable-meta">{item.localId ? item.timeText : `${item.periodLabel} · ${item.timeText}`}</span>}
+    <span className="pl-eloc">{entryLocation(item,timetable)}</span>
+    {timetable && <span className="pl-timetable-meta">{timetableTime(item)}</span>}
     {(!timetable || marked) && <span className="pl-tags">
       {!timetable && <span>{item.localId ? '自定' : ''}{kindName[item.kind]}</span>}
       {marked && <b>时间冲突</b>}
     </span>}
   </button>;
+}
+export function TimetableCard({item, onSelect, marked, singlePeriod, style}: {
+  item:Entry; onSelect:(e:Entry)=>void; marked:boolean; singlePeriod:boolean; style:CSSProperties;
+}) {
+  const peek=useRef<HTMLSpanElement>(null);
+  const reveal=()=>{if(peek.current?.showPopover && !peek.current.matches(':popover-open'))peek.current.showPopover();};
+  const dismiss=()=>peek.current?.hidePopover?.();
+  return <div className="pl-timetable-card" data-single-period={singlePeriod || undefined} style={style} onPointerEnter={reveal}
+    onPointerLeave={e=>{if(!e.currentTarget.querySelector(':focus-visible'))dismiss();}}
+    onFocus={e=>{if(e.target.matches(':focus-visible'))reveal();}}
+    onBlur={e=>{if(!e.currentTarget.matches(':hover'))dismiss();}} onClick={dismiss}>
+    <EntryButton item={item} marked={marked} onSelect={onSelect} timetable/>
+    {/* The button already has the full accessible text; the preview is visual only. */}
+    <span ref={peek} className="pl-entry-peek" aria-hidden="true" popover="auto">
+      <strong>{item.title}</strong><span>{entryLocation(item,true)}</span><span>{timetableTime(item)}</span>
+    </span>
+  </div>;
 }
 export function Entries({items, marked, onSelect, empty, showDate=false, compact=false}: {
   items: Entry[]; marked?: Set<string>; onSelect: (e: Entry) => void; empty?: string; showDate?: boolean; compact?: boolean;
@@ -59,35 +80,48 @@ function QueryTools({label, sources, meta, actions, refreshPrefix = ''}: {
   </div>;
 }
 
-function QueryNotes({sources}: {sources: QuerySource[]}) {
+export function CacheTime({time}: {time:number}) {
+  return <>显示上次结果 · 上次成功时间（北京时间）：<time dateTime={new Date(time).toISOString()}>{timeLabel(time)}</time></>;
+}
+
+function QueryNotes({sources, showCacheTime=false}: {sources: QuerySource[];showCacheTime?:boolean}) {
   const pending = sources.filter(({result}) => result.state === 'loading' && result.value === undefined);
   const errors = sources.filter(({result}) => result.state === 'error');
+  const refreshing = showCacheTime ? sources.flatMap(({name,result}) => {
+    const time = cachedResultTime(result);
+    return result.state === 'loading' && time !== undefined ? [{name,time}] : [];
+  }) : [];
   const waiting = new Set(sources.flatMap(source => source.result.state === 'idle' && source.waiting ? [source.waiting] : []));
-  if (pending.length === 0 && errors.length === 0 && waiting.size === 0) return null;
+  if (pending.length === 0 && errors.length === 0 && refreshing.length === 0 && waiting.size === 0) return null;
 
   return <div className="pl-query-notes" role="status">
     {pending.length > 0 && <p>正在读取{pending.map(({name}) => name).join('、')}…</p>}
-    {errors.map(({name, result}) => <p key={name} className="pl-query-warning">
-      {name} · {result.error}{result.value !== undefined && ' 显示上次结果。'}
-    </p>)}
+    {refreshing.map(({name,time}) => <p key={name}>{name} · 刷新中 · <CacheTime time={time}/></p>)}
+    {errors.map(({name,result}) => {
+      const time = showCacheTime ? cachedResultTime(result) : undefined;
+      return <p key={name} className="pl-query-warning">{name} · {result.error}{time !== undefined
+        ? <> <CacheTime time={time}/></> : result.value !== undefined && ' 显示上次结果。'}</p>;
+    })}
     {[...waiting].map(note => <p key={note}>{note}</p>)}
   </div>;
 }
 
-export function SchedulePanel({title, kicker, meta, sources, actions, refreshPrefix, children}: {
+export function SchedulePanel({title, kicker, meta, sources, actions, refreshPrefix, cacheNotesByHeading=false, children}: {
   title: string;
   kicker: string;
   meta?: string;
   sources: QuerySource[];
   actions?: ReactNode;
   refreshPrefix?: string;
+  cacheNotesByHeading?: boolean;
   children: ReactNode;
 }) {
   return <Panel title={title} kicker={kicker} tools={
     <QueryTools label={`${title}刷新选项`} sources={sources} meta={meta} actions={actions} refreshPrefix={refreshPrefix}/>
   }>
+    {cacheNotesByHeading && <QueryNotes sources={sources} showCacheTime/>}
     {children}
-    <QueryNotes sources={sources}/>
+    {!cacheNotesByHeading && <QueryNotes sources={sources}/>}
   </Panel>;
 }
 

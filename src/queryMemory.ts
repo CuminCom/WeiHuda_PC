@@ -49,9 +49,11 @@ export function hydrate(scope:Scope):Promise<void>{
  }).finally(()=>{if(scopes.get(scope)===b)b.hydration=undefined;});
  b.hydration=p;return p;
 }
-function persist(scope:Scope,key:string,s:Snapshot<unknown>){
- if(typeof window==='undefined' || !('__TAURI_INTERNALS__' in window) || !scopes.has(scope))return;
- void import('./bridge.ts').then(({writeQuerySnapshot})=>writeQuerySnapshot(key,s.time,s.value)).catch(()=>{});
+function persist(scope:Scope,owner:Bucket,key:string,s:Snapshot<unknown>){
+  if(typeof window==='undefined' || !('__TAURI_INTERNALS__' in window))return;
+  void import('./bridge.ts').then(({writeQuerySnapshot})=>{
+    if(scopes.get(scope)===owner)return writeQuerySnapshot(key,s.time,s.value);
+  }).catch(()=>{});
 }
 export function fetchOnce<T>(scope:Scope,key:string,load:()=>Promise<T>):Promise<Snapshot<T>>{
  const b=bucket(scope);const pending=b.requests.get(key);if(pending)return pending as Promise<Snapshot<T>>;
@@ -61,7 +63,7 @@ export function fetchOnce<T>(scope:Scope,key:string,load:()=>Promise<T>):Promise
    return Promise.resolve().then(load);
  }).then(value=>{
    if(scopes.get(scope)!==b||b.generation!==generation)throw new RequestCancelledError();
-   const s={value,time:Date.now()};b.entries.delete(key);b.entries.set(key,s);if(b.entries.size>64)b.entries.delete(b.entries.keys().next().value!);persist(scope,key,s);return s;
+    const s={value,time:Date.now()};b.entries.delete(key);b.entries.set(key,s);if(b.entries.size>64)b.entries.delete(b.entries.keys().next().value!);persist(scope,b,key,s);return s;
  }).finally(()=>{if(b.requests.get(key)===p)b.requests.delete(key);});
  b.requests.set(key,p);return p;
 }

@@ -10,7 +10,7 @@ export interface PluginCatalogEntry {
   permissions: PluginPermission[]; signature: string; packageUrl?: string; wasmBytes?: Uint8Array;
   minHostVersion?: string; incompatibility?: string; unsupportedPermissions?: string[];
 }
-export interface InstalledPlugin { id: string; name: string; version: string; enabled: boolean; grantedCapabilities: PluginCenterCapability[]; installedAt: string; lastError?: string }
+export interface InstalledPlugin { id: string; name: string; version: string; enabled: boolean; grantedCapabilities: PluginCenterCapability[]; declaredCapabilities?: PluginCenterCapability[]; installedAt: string; lastError?: string }
 export interface PluginCenterSnapshot { catalog: PluginCatalogEntry[]; installed: InstalledPlugin[]; loading: boolean; error?: string; installedError?: string }
 export type PluginViewNode =
   | {type:'text'; text:string}

@@ -28,6 +28,18 @@
 .update-toast__copy strong { display: block; color: #245c45; font-size: 14px; line-height: 1.4; }
 .update-toast__copy p { margin: 4px 0 0; color: #59695f; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
 
+.update-toast__open {
+  margin-top: 9px;
+  padding: 5px 9px;
+  color: #245c45;
+  background: none;
+  border: 1px solid #a9bcae;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+
 .update-toast__close {
   position: absolute;
   z-index: 2;
@@ -48,8 +60,8 @@
   line-height: 1;
 }
 
-.update-toast__close:hover { color: #203d32; background: #e9eee2; }
-.update-toast__close:focus-visible { outline: 2px solid #aa752e; outline-offset: 2px; }
+.update-toast__close:hover, .update-toast__open:hover { color: #203d32; background: #e9eee2; }
+.update-toast__close:focus-visible, .update-toast__open:focus-visible { outline: 2px solid #aa752e; outline-offset: 2px; }
 .update-toast__progress { position: absolute; z-index: 2; right: 0; bottom: 0; left: 0; height: 3px; background: #245c45; transform: scaleX(0); transform-origin: left center; animation: update-toast-progress 5s linear forwards; }
 
 .update-toast--stack { min-height: 62px; padding-top: 19px; overflow: visible; isolation: isolate; }

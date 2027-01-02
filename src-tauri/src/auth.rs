@@ -235,6 +235,21 @@ async fn check_ticket(token: &CasToken) -> TicketState {
     }
 }
 
+pub(super) async fn confirm_traffic_expiry<T>(token: &CasToken, result: Result<T, String>) -> Result<T, String> {
+    confirm_traffic_expiry_with(result, async || check_ticket(token).await).await
+}
+
+async fn confirm_traffic_expiry_with<T>(result: Result<T, String>, check: impl AsyncFnOnce() -> TicketState) -> Result<T, String> {
+    // The flow platform's own session and its CAS OAuth request are distinct.
+    // Do not invalidate the school session on the OAuth response alone.
+    if result.as_ref().is_err_and(|error| error == "life:net-sso:interactive")
+        && matches!(check().await, TicketState::Expired)
+    {
+        return Err(EXPIRED.into());
+    }
+    result
+}
+
 fn classify_ticket_location(location: &str) -> TicketState {
     let Ok(url) = tauri::Url::parse(location) else {
         return TicketState::Unverified;

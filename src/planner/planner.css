@@ -55,7 +55,7 @@
 .pl-day h3 small{font-size:.65rem;background:#dce7cf;color:#355036;padding:1px 4px;border-radius:3px}
 .pl-day-date,.pl-day .pl-empty{font-size:.71rem;color:var(--pl-muted)}
 .pl-day-empty{grid-row:2;grid-column:1;text-align:center;margin:0;padding:11px 4px;align-self:start}
-.pl-timetable-card{grid-column:1;min-width:0;min-height:0;z-index:1;padding:3px}
+.pl-timetable-card{grid-column:1;min-width:0;min-height:0;z-index:1;padding:3px;anchor-name:--pl-card;anchor-scope:--pl-card}
 .pl-root .pl-timetable-card .pl-entry{
   display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:1px;height:100%;min-height:0;
   position:relative;overflow:hidden;padding:4px 5px;background:#eaf2e7;border-color:#d9e7d5;border-left-color:#578468;
@@ -67,10 +67,22 @@
 .pl-timetable-card .pl-ename,.pl-timetable-card .pl-eloc{
   display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;line-height:1.21;
 }
-.pl-timetable-card .pl-ename{font-size:.81rem;-webkit-line-clamp:2}
-.pl-timetable-card .pl-eloc{font-size:.71rem;-webkit-line-clamp:1}
+.pl-timetable-card .pl-ename{font-size:.81rem;min-height:0;-webkit-line-clamp:2}
+.pl-timetable-card[data-single-period] .pl-ename{-webkit-line-clamp:1}
+.pl-timetable-card .pl-eloc{order:-1;flex:none;font-size:.75rem;font-weight:650;-webkit-line-clamp:2}
+.pl-timetable-card .pl-tags{flex:none}
 .pl-timetable-card .pl-tags b{font-size:.65rem;padding:0 3px;line-height:1.2;white-space:nowrap}
 .pl-timetable-meta{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.pl-entry-peek{
+  display:none;position:fixed;inset:auto 12px 12px auto;margin:0;padding:8px 11px;
+  width:max-content;max-width:min(20rem,calc(100vw - 24px));
+  border:1px solid #becdc0;border-radius:7px;box-shadow:0 5px 15px #16362433;background:#fff;color:var(--pl-ink);
+  font-size:.82rem;line-height:1.4;overflow-wrap:anywhere;
+}
+.pl-entry-peek:popover-open{display:grid;gap:3px}
+@supports (position-area: bottom span-right) and (anchor-scope: --pl-card){
+  .pl-entry-peek{inset:auto;position-anchor:--pl-card;position-area:bottom span-right;justify-self:start;align-self:start;position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline}
+}
 .pl-timetable-unplaced{grid-column:1;grid-row:-2;padding:0 5px 5px}
 .pl-root .pl-compact .pl-entry,.pl-summaries .pl-entry{grid-template-columns:minmax(0,1fr);gap:3px}
 .pl-root .pl-compact .pl-entry{padding:6px 5px}

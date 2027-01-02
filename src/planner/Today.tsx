@@ -1,7 +1,7 @@
 import {useMemo} from 'react';
 import {addDays,conflicts,courseSlots,datedCourses,dayNames,examEntry,inTerm,labEntry,order,readCourses,readExams,readLabs,readTerm,semester,termLabel,termText,weekDay,type Call,type Entry} from './model';
-import {Entries,SchedulePanel,Sources,type QuerySource} from './parts';
-import {ops,useQuery} from './query';
+import {CacheTime,Entries,SchedulePanel,Sources,type QuerySource} from './parts';
+import {cachedResultTime,ops,useQuery} from './query';
 
 export function Today({call,date,time,prefs,locals,select}: {call:Call;date:string;time:string;prefs:{tomorrow:boolean;exams:boolean;labs:boolean};locals:Entry[];select:(e:Entry)=>void}) {
   const tomorrow=addDays(date,1), last=addDays(date,6);
@@ -28,6 +28,9 @@ export function Today({call,date,time,prefs,locals,select}: {call:Call;date:stri
   const todayItems=all.filter(e=>e.date===date), tomorrowItems=[...tomorrowCourses,...(tomorrowExams.value?.map(examEntry)||[]),...fullLabs,...locals].filter(e=>e.date===tomorrow);
   const nextScope=[...fullCourses,...(separate ? tomorrowCourses : []),...fullLabs,...locals].filter(e=>(e.kind==='course'||e.kind==='lab') && e.date && e.start && (e.date>date || (e.date===date && e.start>=time))).sort(order);
   const next=nextScope[0];
+  const nextSources = !next || next.localId ? [] : next.kind==='lab' ? [{name:'实验',result:labs}]
+    : separate && tomorrowCourses.includes(next) ? [{name:'校历',result:tomorrowTerm},{name:'课表',result:tomorrowClasses}]
+    : [{name:'校历',result:term},{name:'课表',result:classes}];
   const todayUnknown=term.state!=='ready' || (!!sem && classes.state!=='ready') || (prefs.labs && labs.state!=='ready');
   const tomorrowSemester=semester(tomorrowTerm.value);
   const tomorrowUnknown=tomorrowTerm.state!=='ready' || (!!tomorrowSemester && tomorrowClasses.state!=='ready') || (prefs.labs && labs.state!=='ready');
@@ -51,6 +54,10 @@ export function Today({call,date,time,prefs,locals,select}: {call:Call;date:stri
     <section className="pl-focus" aria-label="下一节课"><div className="pl-focus-top"><span className="pl-kicker">下一节课</span><span>{date} · {dayNames[weekDay(date)]} · 北京时间</span></div>
       {next ? <><h2>{next.title}</h2><p className="pl-focus-meta">{next.date===date?'今天':next.date===tomorrow?'明天':next.date}　{next.timeText}　·　{next.place || '地点未公布'}</p><button className="pl-focus-link" onClick={()=>select(next)}>查看{next.localId?'本机日程':'安排'}详情 →</button></> : <><h2>{nextUnknown?'下一节待确认':'暂无已知后续课程'}</h2><p>仅列日期和开始时间已确定的安排。</p></>}
       {next && nextUnknown && <p className="pl-focus-note">部分来源待确认；这是已知安排中最早的一项。</p>}
+      {nextSources.map(({name,result})=>{
+        const time=cachedResultTime(result);
+        return time === undefined ? null : <p key={name} className="pl-focus-note" role="status">{name} · <CacheTime time={time}/></p>;
+      })}
       <div className="pl-focus-foot">{t ? `${termLabel(t)}${sem ? ` · 第 ${t.week} 周` : ' · 非教学周'}` : '校历尚未确认'}</div>
     </section>
     <SchedulePanel title="今日安排" kicker="DAY LIST" meta={`已知 ${todayItems.length} 项`} sources={todaySources}>

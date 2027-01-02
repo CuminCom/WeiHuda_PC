@@ -277,3 +277,16 @@ fn ticket_probe_distinguishes_portal_ticket_login_redirect_and_other_replies() {
         assert!(matches!(classify_ticket_location(location), TicketState::Unverified));
     }
 }
+
+#[tokio::test]
+async fn traffic_login_requires_independent_cas_expiry_confirmation() {
+    const INTERACTIVE: &str = "life:net-sso:interactive";
+    for (state, expected) in [(TicketState::Valid, INTERACTIVE), (TicketState::Unverified, INTERACTIVE), (TicketState::Expired, EXPIRED)] {
+        let result = confirm_traffic_expiry_with::<()>(Err(INTERACTIVE.into()), async || state).await;
+        assert_eq!(result, Err(expected.into()));
+    }
+    for result in [Ok(()), Err("life:net-orders:flow-expired".into()), Err("life:net-validate:interactive".into()), Err("life:net-sso:http-503".into())] {
+        let unchanged = confirm_traffic_expiry_with(result.clone(), async || panic!("must not probe the school session")).await;
+        assert_eq!(unchanged, result);
+    }
+}

@@ -22,6 +22,7 @@ button:disabled, input:disabled {cursor: not-allowed}
 .wh-nav-btn:hover, .wh-account:hover {background: #234a3e}
 .wh-nav-btn.is-active {background: #315746; color: #f3f5de; border-color: #b7c8a327}
 .wh-nav-btn.is-active::before {content: ""; position: absolute; left: 0; top: 13px; bottom: 13px; width: 3px; border-radius: 3px; background: #d5dbb2}
+.wh-nav-update {flex: none; margin-left: auto; padding: 1px 5px; border: 1px solid currentColor; border-radius: 5px; color: #e0dfb9; font-size: 10px; white-space: nowrap}
 .wh-nav-second {margin-top: 28px}
 .wh-side-bottom {margin-top: auto; padding-top: 32px}
 .wh-account {width: 100%; border: 0; border-radius: 8px; background: transparent; color: #eaf0e7; display: flex; align-items: center; gap: 10px; padding: 8px 5px; text-align: left}
@@ -86,6 +87,8 @@ button:disabled, input:disabled {cursor: not-allowed}
 .wh-locked .wh-btn {margin-top: 20px}
 .wh-plugin-entry-state {display: grid; justify-items: center; gap: 12px}
 .wh-settings {display: grid; gap: 16px}
+.wh-settings-jump {justify-self: start}
+#wh-net-query-title, #wh-update-title {scroll-margin-top: 16px}
 .wh-panel {border: 1px solid var(--wh-line); border-radius: 12px; background: #fff; padding: 20px 24px 6px; min-width: 0}
 .wh-panel-title {display: flex; align-items: center; gap: 10px; margin-bottom: 4px; color: #355a44}
 .wh-panel-title h2 {font-size: 18px}

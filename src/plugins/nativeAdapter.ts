@@ -17,10 +17,11 @@ import type {
 type RustPermissionId = 'ui' | 'evaluation_read' | 'evaluation_stage' | 'evaluation_submit' | 'enrollment_read' | 'enrollment_submit' | 'storage_local';
 type NativePluginPermission = RustPermissionId | PluginCenterCapability;
 
-type NativeInstalledPlugin = Omit<InstalledPlugin, 'grantedCapabilities' | 'name'> & {
+type NativeInstalledPlugin = Omit<InstalledPlugin, 'grantedCapabilities' | 'declaredCapabilities' | 'name'> & {
   name?: string;
   grantedCapabilities?: NativePluginPermission[];
   grantedPermissions?: RustPermissionId[];
+  declaredPermissions?: RustPermissionId[];
 };
 
 type NativeCatalogEntry = Omit<PluginCatalogEntry, 'permissions'> & {
@@ -87,7 +88,8 @@ function grantsFor(value: Pick<NativeInstalledPlugin,'grantedCapabilities'|'gran
 }
 
 function mapInstalled(value: NativeInstalledPlugin, mode: PluginEvaluationPreviewMode): InstalledPlugin {
-  return { ...value, name: value.name ?? value.id, grantedCapabilities: grantsFor(value, mode) };
+  return { ...value, name: value.name ?? value.id, grantedCapabilities: grantsFor(value, mode),
+    declaredCapabilities: value.declaredPermissions && grantsFor({grantedPermissions:value.declaredPermissions}, mode) };
 }
 
 function mapCatalogEntry(value: NativeCatalogEntry, mode: PluginEvaluationPreviewMode): PluginCatalogEntry {
@@ -128,7 +130,7 @@ export class NativePluginCenterAdapter implements PluginCenterAdapter {
   private readonly preview = new LocalPreviewPluginCenterAdapter();
 
   async listCatalog(): Promise<PluginCatalogEntry[]> {
-    if (!isTauri()) return this.preview.listCatalog();
+    if (!isTauri()) return []; // The browser has no verified directory.
     const mode = await this.getEvaluationPreviewMode();
     const entries = await invoke<NativeCatalogEntry[]>('plugin_catalog');
     return entries.map(entry => mapCatalogEntry(entry, mode));

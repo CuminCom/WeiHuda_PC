@@ -1,6 +1,6 @@
 import type {CSSProperties} from 'react';
 import {conflicts, dayNames, localPeriodRange, order, teachingPeriods, type ClassSlot, type Entry, type PeriodRange} from './model';
-import {Entries, EntryButton} from './parts';
+import {Entries, TimetableCard} from './parts';
 
 type TimetableEntry = Entry & {periodRange?: PeriodRange};
 
@@ -45,7 +45,7 @@ export function Timetable({courses, locals, dates, today, datedWeek, empty, sele
     }
     items.sort(order);
     const cards = placeCards(items);
-    const minWidth = cards.reduce((width, {lanes}) => Math.max(width, 70 * lanes.length), 102);
+    const minWidth = cards.reduce((width, {lanes}) => Math.max(width, 102 * lanes.length), 102);
     return {day, date, items, cards, minWidth};
   });
   const gridStyle: CSSProperties & {'--pl-period-count': number} = {
@@ -71,13 +71,12 @@ export function Timetable({courses, locals, dates, today, datedWeek, empty, sele
             <div className="pl-day-date">{date ? date.slice(5) : datedWeek ? '校历范围外' : '日期未核实'}</div>
           </div>
           {!items.length && (!datedWeek || date) && <p className="pl-empty pl-day-empty">{empty}</p>}
-          {cards.map(({item, first, last, lane, lanes}) => <div className="pl-timetable-card" key={item.id} style={{
-            gridRow: `${first + 1} / ${last + 2}`,
-            width: `${100 / lanes.length}%`,
-            marginInlineStart: `${100 * lane / lanes.length}%`,
-          }}>
-            <EntryButton item={item} marked={marked.has(item.id)} onSelect={select} timetable/>
-          </div>)}
+          {cards.map(({item, first, last, lane, lanes}) => <TimetableCard key={item.id} item={item} marked={marked.has(item.id)} onSelect={select}
+            singlePeriod={first === last} style={{
+              gridRow: `${first + 1} / ${last + 2}`,
+              width: `${100 / lanes.length}%`,
+              marginInlineStart: `${100 * lane / lanes.length}%`,
+            }}/>)}
           {unplaced.length > 0 && <div className="pl-timetable-unplaced">
             <Entries compact items={unplaced} marked={marked} onSelect={select}/>
           </div>}

@@ -24,7 +24,7 @@ export function Week({call,today,locals,select}: {call:Call;today:string;locals:
   const label=sem ? `${sem.xn}–${sem.xn+1} · ${sem.xq===1?'秋':'春'}季学期` : holiday ? termLabel(t!) : '学期待确认';
   const reset=()=>{setManual(undefined);setChosen(undefined);setPicked(undefined);};
   return <>
-    <SchedulePanel title={label} kicker="学期与周次" sources={[{name: '校历', result: term}]}
+    <SchedulePanel title={label} kicker="学期与周次" sources={[{name: '校历', result: term}]} cacheNotesByHeading={match || holiday}
       actions={<button type="button" onClick={reset}>回到本周</button>}>
       <div className="pl-tools"><label>按校园日期定位<input type="date" value={anchor} onChange={e=>{if(validDate(e.target.value)){setPicked(e.target.value);setManual(undefined);setChosen(undefined);}}}/></label>
         {sem && <div className="pl-week-steps"><button aria-label="上一教学周" disabled={week<=low} onClick={()=>setChosen(week-1)}>上一周</button><label>教学周<input aria-label="教学周" type="number" min={low} max={high} value={week} onChange={e=>{const n=e.target.valueAsNumber;if(Number.isInteger(n) && n>=low && n<=high)setChosen(n);}}/></label><button aria-label="下一教学周" disabled={week>=high} onClick={()=>setChosen(week+1)}>下一周</button></div>}
@@ -34,7 +34,7 @@ export function Week({call,today,locals,select}: {call:Call;today:string;locals:
       {manual && !match && <p className="pl-status">该学期校历待确认。暂按教学周显示课程，不含本机日程；可改用日期定位。</p>}
     </SchedulePanel>
     <SchedulePanel title={sem ? `第 ${week} 周` : holiday ? '假期日程' : '七天课表'}
-      kicker="WEEK AT A GLANCE" meta="周日 → 周六" sources={[{name: '本科课表', result: classes, waiting: wait}]}>
+      kicker="WEEK AT A GLANCE" meta="周日 → 周六" sources={[{name: '本科课表', result: classes, waiting: wait}]} cacheNotesByHeading>
       <Timetable courses={slots.filter(slot => slot.week === week)} locals={locals} dates={dates} today={today}
         datedWeek={match || holiday} empty={classes.state === 'ready' ? '无已排课程' : holiday ? '无本机安排' : '课表未确认'} select={select}/>
     </SchedulePanel>

@@ -3,6 +3,7 @@ import {diagnostics} from './diagnostics';
 import {clearQueryMemory} from '../queryMemory';
 import * as bridge from '../bridge';
 import {privacyPolicyVersion, type AutoReloginRetention} from '../privacyPolicy';
+import {matchesServiceQuery, type InitialServiceQuery, type ServiceQueryContext} from '../services/queryContext';
 
 type Auth = Awaited<ReturnType<typeof bridge.status>>;
 const guest: Auth = {state: 'guest', account: ''};
@@ -51,7 +52,7 @@ function checked(a: Auth) {
 }
 
 export function useSession() {
-  const [session, setSession] = useState({auth: guest, version: 0});
+  const [session, setSession] = useState<{auth:Auth;version:number;restoredQuery?:InitialServiceQuery}>({auth: guest, version: 0});
   const current = useRef(session);
   const scope=useRef<((op:string,args?:Record<string,unknown>)=>Promise<unknown>)|null>(null);
   const [busy, setBusy] = useState(true);
@@ -63,9 +64,15 @@ export function useSession() {
   const [autoReloginError, setAutoReloginError] = useState('');
   const credentialWrite = useRef<Promise<boolean> | null>(null);
   const recoveredOps = useRef(new Set<string>());
+  const activeQuery = useRef<{context:ServiceQueryContext;replayed:boolean} | undefined>(undefined);
+  const pendingQuery = useRef<{account:string;query:InitialServiceQuery} | undefined>(undefined);
   const replace = useCallback((auth: Auth) => {
     if(scope.current)clearQueryMemory(scope.current);
-    current.current = {auth, version: current.current.version + 1};
+    const pending = pendingQuery.current;
+    const restoredQuery = auth.state === 'authenticated' && auth.account === pending?.account ? pending.query : undefined;
+    if (auth.state === 'authenticated' || (auth.state === 'sms' && auth.account !== pending?.account)) pendingQuery.current = undefined;
+    activeQuery.current = undefined;
+    current.current = {auth, version: current.current.version + 1, restoredQuery};
     setSession(current.current);
   }, []);
   const working = useCallback((next: boolean) => {lock.current = next; setBusy(next);}, []);
@@ -85,6 +92,7 @@ export function useSession() {
   }, [replace, working]);
   const end = useCallback(async (reason: 'logout' | 'cancel' | 'expired' = 'logout') => {
     if (lock.current) return;
+    if (reason !== 'expired') pendingQuery.current = undefined;
     working(true);
     // Invalidate all callbacks before awaiting the native logout, including pending queries.
     diagnostics.clear(); replace(guest); setLoginOpen(false); setAuthError(''); setRetryExit(false); setAutoReloginError('');
@@ -130,6 +138,7 @@ export function useSession() {
     try {
       const auth = checked(await bridge.resumeLogin());
       if (auth.state !== 'guest' && auth.account !== previous.account) {
+        pendingQuery.current = undefined;
         replace(checked(await bridge.clearSession()));
         setNotice('自动登录账号不一致，请手动登录。');
         return;
@@ -182,6 +191,9 @@ export function useSession() {
   }
   const {version} = session;
   const active = useCallback(() => current.current.version === version && current.current.auth.state === 'authenticated', [version]);
+  const rememberQueryContext = useCallback((context?:ServiceQueryContext,replayed=false) => {
+    if (active()) activeQuery.current = context && {context,replayed};
+  },[active]);
   const call = useCallback(async (op: string, args?: Record<string, unknown>): Promise<unknown> => {
     if (!active()) throw new Error('未登录或账号已切换。');
     try {
@@ -200,6 +212,11 @@ export function useSession() {
       if (casExpired(e) || expired(e)) {
         if (credentialWrite.current) await credentialWrite.current;
         if (active()) {
+          const query = activeQuery.current;
+          pendingQuery.current = query && {
+            account: current.current.auth.account,
+            query: {...query.context, recovered:true, focus:true, replay:!query.replayed && matchesServiceQuery(query.context,op,args)},
+          };
           if (casExpired(e) && current.current.auth.autoRelogin === true) void resume(op);
           else void end('expired');
         }
@@ -210,9 +227,13 @@ export function useSession() {
   scope.current=call;
   return {
     ...session, active, call, end, busy, notice, setNotice, retryExit, loginOpen, authError, autoReloginError,
+    rememberQueryContext,
     open: () => {if (!lock.current && !retryExit) {setAuthError(''); setLoginOpen(true);}},
     close: () => {if (!lock.current) {if (current.current.auth.state === 'sms') void end('cancel'); else {setLoginOpen(false); setAuthError('');}}},
-    login: (account: string, password: string, remember: boolean) => authenticate(() => {recoveredOps.current.clear();diagnostics.clear();return diagnostics.run('login',()=>bridge.login(account,password,remember));}),
+    login: (account: string, password: string, remember: boolean) => authenticate(() => {
+      if (pendingQuery.current?.account !== account.trim()) pendingQuery.current = undefined;
+      recoveredOps.current.clear();diagnostics.clear();return diagnostics.run('login',()=>bridge.login(account,password,remember));
+    }),
     verify: (code: string) => authenticate(() => diagnostics.run('verify',()=>bridge.verify(code))),
     changeAutoRelogin,
     changeAutoReloginRetention,

@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {build} from 'esbuild';
 const here=fileURLToPath(new URL('.',import.meta.url));
-const scratch=resolve(here,'.browser-tmp');mkdirSync(scratch,{recursive:true});
+const scratch=resolve(here,'../../../artifacts/tmp/planner-edge');mkdirSync(scratch,{recursive:true});
 for(const k of ['TMPDIR','TMP','TEMP']) process.env[k]=scratch;
 const {chromium,expect}=await import('@playwright/test');
 const edge='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
@@ -16,15 +16,15 @@ before(async()=>{
   const output=await build({entryPoints:[resolve(here,'host.jsx')],bundle:true,format:'iife',jsx:'automatic',write:false,outdir:'unused',define:{'process.env.NODE_ENV':'"production"'}});
   bundle=output.outputFiles.find(f=>f.path.endsWith('.js')).text;
   css=output.outputFiles.find(f=>f.path.endsWith('.css')).text;
-  browser=await chromium.launch({executablePath,headless:true,args:['--disable-background-networking','--disable-component-update','--no-first-run'],env:{...process.env}});
+  browser=await chromium.launch({executablePath,headless:true,args:['--disable-background-networking','--disable-component-update','--no-first-run','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND'],env:{...process.env}});
 });
 after(async()=>{await browser?.close();});
 const prefs={tomorrow:true,exams:true,labs:true}, current={page:'today',account:'A',prefs};
 const c={course_id:'TEST1',course_name:'组件测试课程',course_type:'必修',class_name:'测试班',teacher:null,extra:null,credit:2.5,people:30,area:'测试校区',schedule:[{week:14,day:1,time:[4,3],place:'测试楼 101'}]};
 const t={term:'Autumn',year:'2026-2027',week:14,start_date:'2026-09-06T00:00:00',end_date:'2027-01-09T00:00:00'};
 const replies={get_term_info:t,get_class_table:[c],get_class_table_extra:[],get_exam_schedule:[],get_lab_schedule:[],calendar_source:{title:'教学周历',version:'2026-2027',publisher:'湖南大学教务处',url:'https://jwc.hnu.edu.cn/info/1172/14651.htm',scope:'仅限该学年'}};
-async function open(ctx,props=current,overrides={},size={width:1366,height:768}) {
-  const page=await browser.newPage({viewport:size,timezoneId:'America/New_York'});ctx.after(()=>page.close());
+async function open(ctx,props=current,overrides={},size={width:1366,height:768},deviceScaleFactor=1) {
+  const page=await browser.newPage({viewport:size,deviceScaleFactor,timezoneId:'America/New_York'});ctx.after(()=>page.close());
   page.on('pageerror',err=>assert.fail(err.message));
   await page.clock.setFixedTime(new Date('2026-12-07T01:10:00Z'));
   await page.route('**/*',route=>route.request().url()==='https://planner.invalid/' ? route.fulfill({contentType:'text/html',body:'<!doctype html><meta charset="utf-8"><div id="root"></div>'}) : route.abort());
@@ -105,6 +105,103 @@ test('周课表七列、可键盘查看冲突、手选历史学期不推算公�
   const button=grid.getByRole('button',{name:/组件测试课程/});await button.focus();await page.keyboard.press('Enter');await expect(page.getByRole('dialog')).toContainText('测试楼 101');await page.keyboard.press('Escape');await expect(button).toBeFocused();
   await page.getByRole('button',{name:'下一教学周'}).click();await expect(page.getByRole('heading',{name:'第 15 周'})).toBeVisible();await expect(grid.getByText('无已排课程')).toHaveCount(7);
   await page.getByText('手动选择学期',{exact:true}).click();await page.getByLabel('学年起始年').fill('2023');await page.getByRole('button',{name:'查看学期'}).click();await expect(grid.getByText('日期未核实')).toHaveCount(7);await expect(page.getByText(/该学期校历待确认.*不含本机日程/)).toBeVisible();
+});
+
+const scaledViewport={width:Math.round(1366/1.25),height:Math.round(768/1.25)};
+
+test('1366×768 125%：冲突小卡教室优先，鼠标和键盘可查完整课程、地点与时段',async ctx=>{
+  const title='合成课程：计算机通信网络与跨学科工程实践专题研讨', place='测试校区实验楼北区302';
+  const longTitle='合成课程：并行分布式系统及应用数据处理专题研讨', longPlace='测试校区计算机信息学院工程实训实验楼北区多功能实验教室A区301';
+  const make=(key,course_name,room)=>({...c,course_id:key,course_name,schedule:[{week:14,day:1,time:[3],place:room}]});
+  const page=await open(ctx,{...current,page:'week'},{get_class_table:[make('a',title,place),make('b',longTitle,longPlace)]},scaledViewport,1.25);
+  assert.equal(await page.evaluate(()=>window.devicePixelRatio),1.25);
+  const grid=weeklyGrid(page);
+  await expect(grid.getByRole('heading',{level:3})).toHaveCount(7);
+  await expect(grid.getByText('时间冲突',{exact:true})).toHaveCount(2);
+  const first=grid.getByRole('button',{name:new RegExp(title)});
+  const second=grid.getByRole('button',{name:new RegExp(longTitle)});
+  await expect(first).toHaveAccessibleName(new RegExp(`${place}.*10:00–10:45`));
+  const firstRoom=first.getByText(place,{exact:true});
+  assert.ok(await firstRoom.evaluate(e=>e.scrollHeight<=e.clientHeight+1),'两栏卡片中的完整常见长教室应可直接阅读');
+  assert.ok((await firstRoom.boundingBox()).y < (await first.getByText(title,{exact:true}).boundingBox()).y,'教室应排列在课程名前');
+  assert.ok(await second.getByText(longPlace,{exact:true}).evaluate(e=>e.scrollHeight>e.clientHeight),'极长地点应通过提示展开');
+  const tip=page.locator('.pl-entry-peek:popover-open');
+  await second.hover();
+  await expect(tip).toBeVisible();
+  for(const text of [longTitle,longPlace,'10:00–10:45']) await expect(tip).toContainText(text);
+  assert.ok(await tip.evaluate(e=>{const r=e.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight;}));
+  await tip.hover();
+  await expect(tip).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(tip).toHaveCount(0);
+  await grid.focus();
+  await page.keyboard.press('Tab');
+  const focused=grid.locator('button:focus');
+  await expect(focused).toHaveCount(1);
+  const accessibleName=await focused.innerText();
+  const focusedText=accessibleName.includes(title)?[title,place]:[longTitle,longPlace];
+  for(const text of [...focusedText,'10:00–10:45']) await expect(tip).toContainText(text);
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog')).toHaveAccessibleName(focusedText[0]);
+  await page.keyboard.press('Escape');
+  await expect(grid.getByRole('button',{name:new RegExp(focusedText[0])})).toBeFocused();
+});
+
+const firstSuccess='2026-12-07T01:10:00.000Z';
+const stale='显示上次结果 · 上次成功时间（北京时间）';
+const cacheNote=section=>section.getByText(stale,{exact:false});
+const weekPanel=page=>page.locator('section.pl-panel').filter({has:page.getByRole('heading',{name:'第 14 周',exact:true})});
+
+async function assertCacheNote(section) {
+  const note=cacheNote(section);
+  await expect(note).toBeVisible();
+  await expect(note.locator('time')).toHaveAttribute('datetime',firstSuccess);
+  await expect(note.locator('time')).toContainText('09:10:00');
+}
+
+test('1366×768 125%：首页和周课表的慢响应、失败与成功使用真实缓存时间',async ctx=>{
+  for(const view of ['today','week']) {
+    const page=await open(ctx,{...current,page:view,prefs:{tomorrow:false,exams:false,labs:false}}, {},scaledViewport,1.25);
+    const summary=view==='week' ? weekPanel(page) : page.getByRole('region',{name:'下一节课'});
+    const refresh=page.getByRole('button',{name:view==='week'?'刷新本科课表':'刷新课表',exact:true});
+    const retry=page.getByRole('button',{name:view==='week'?'重试本科课表':'重试课表',exact:true});
+    await expect(summary).toContainText(c.course_name);
+    await expect(cacheNote(summary)).toHaveCount(0);
+    await page.clock.setFixedTime(new Date('2026-12-07T01:11:12Z'));
+    await page.evaluate(()=>{window.holdOp='get_class_table';});
+    await refresh.press('Enter');
+    await expect(refresh).toBeDisabled();
+    await assertCacheNote(summary);
+    await expect(summary).toContainText(c.course_name);
+    await page.waitForFunction(()=>Boolean(window.release));
+    await page.evaluate(()=>{window.replies.get_class_table={failure:'network: 超时'};window.release();});
+    await expect(retry).toBeEnabled();
+    await assertCacheNote(summary);
+    await expect(summary).toContainText(c.course_name);
+    await page.evaluate(course=>{window.holdOp=null;window.replies.get_class_table=[{...course,course_name:'刷新成功课程'}];},c);
+    await retry.press('Enter');
+    await expect(summary).toContainText('刷新成功课程');
+    await expect(cacheNote(summary)).toHaveCount(0);
+  }
+});
+
+test('无课表缓存的失败不冒充空课表，下一节课不把其他来源的缓存贴给当前卡片',async ctx=>{
+  const failed=await open(ctx,{...current,page:'week'},{get_class_table:{failure:'network: 超时'}});
+  const week=weekPanel(failed);
+  await expect(week.getByRole('status')).toContainText('学校系统响应超时');
+  await expect(week).not.toContainText('无已排课程');
+  await expect(cacheNote(week)).toHaveCount(0);
+  const lab={seat:'1',name:'先到的独立实验',course:'实验课',teacher:'教师',week:14,day:1,date_time:'2026-12-07T09:30:00',place:'实验室',phone:null,email:null};
+  const page=await open(ctx,{...current,prefs:{tomorrow:false,exams:false,labs:true}},{get_lab_schedule:[lab]});
+  const summary=page.getByRole('region',{name:'下一节课'});
+  await expect(summary).toContainText(lab.name);
+  const refresh=page.getByRole('button',{name:'刷新课表',exact:true});
+  await expect(refresh).toBeEnabled();
+  await page.evaluate(()=>{window.holdOp='get_class_table';});
+  await refresh.press('Enter');
+  await expect(refresh).toBeDisabled();
+  await expect(cacheNote(summary)).toHaveCount(0);
+  await expect(summary).toContainText(lab.name);
 });
 
 test('周课表范围外的列不重复提示，假期不查询教务课表',async ctx=>{

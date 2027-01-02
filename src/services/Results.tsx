@@ -1,4 +1,4 @@
-import {useEffect, useId, useMemo, useRef, useState} from 'react';
+import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {catalog, isGymQuery, type Op} from './catalog';
 import {FitnessProgress} from './FitnessProgress';
 import {filterRows, isRow, isTrafficSortKey, label, sortTrafficRows, text, type Result, type Row, type SortDirection, type TrafficSortKey} from './presentation';
@@ -35,8 +35,9 @@ function Drawer({op,row,close,action}:{op:Op;row:Row;close:()=>void;action?:Acti
     {action && <button className="sv-btn sv-primary" onClick={()=>{close();action.run();}}>{action.label}</button>}
   </dialog>;
 }
-export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionForRow}) {
-  const [needle,setNeedle]=useState(''), [page,setPage]=useState(0), [selected,select]=useState<Row | null>(null);
+type RowFocus = {button: HTMLButtonElement; index: number};
+export function Results({op,data,actionFor,active=true}:{op:Op;data:Result;actionFor:ActionForRow;active?:boolean}) {
+  const [needle,setNeedle]=useState(''), [page,setPage]=useState(0), [selected,select]=useState<{row:Row; opener:RowFocus} | null>(null);
   const [sorting, setSorting] = useState<{key: TrafficSortKey; direction: SortDirection} | null>(null);
   const rows = useMemo(() => {
     const matched = filterRows(op, data.rows, needle);
@@ -44,9 +45,33 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
   }, [op, data.rows, needle, sorting]);
   const sortableTraffic = op === 'net_month_detail' || op === 'net_day_detail';
   const pageSize=25, pages=Math.ceil(rows.length/pageSize);
+  const pageIndex=Math.min(page,Math.max(0,pages-1));
+  if(pageIndex!==page) setPage(pageIndex);
+  const table=useRef<HTMLTableElement>(null), filter=useRef<HTMLInputElement>(null), heading=useRef<HTMLHeadingElement>(null);
+  const focusedRow=useRef<RowFocus>(null), detailOpener=useRef<RowFocus>(null), wasActive=useRef(active);
+  useLayoutEffect(()=>{
+    const returned=active && !wasActive.current;
+    wasActive.current=active;
+    if(!active || op!=='grades') return;
+    const focused=focusedRow.current;
+    const opener=returned ? detailOpener.current : focused && !focused.button.isConnected && document.activeElement===document.body ? focused : null;
+    if(!opener) return;
+    detailOpener.current=null;
+    if(opener.button.isConnected) opener.button.focus();
+    else {
+      const visible=table.current?.tBodies[0]?.rows;
+      const nearby=visible?.item(Math.min(opener.index,visible.length-1))?.querySelector('button');
+      (nearby ?? filter.current ?? heading.current)?.focus();
+    }
+  },[active,data.rows,op]);
+  function runAction(action:Action, opener:RowFocus) {
+    if(op==='grades') detailOpener.current=opener;
+    action.run();
+  }
+  const selectedAction=selected && actionFor(selected.row);
   const cols = catalog[op].columns;
   const empty = data.empty ?? (op==='gym_grade'?'该学年无成绩记录':op==='gym_appointments'?'暂无体测预约记录':'本次查询没有记录');
-  return <section className="sv-results" aria-label={`${catalog[op].title}查询结果`}>
+  return <section className="sv-results" hidden={!active} aria-label={`${catalog[op].title}查询结果`}>
     {data.historySource && <p>{data.historySource} · 金额单位：元 · 余额为交易时余额</p>}
     {(op==='net_portal_usage'||op==='email_portal_unread') && data.empty && <div className="sv-state" role="status"><strong>{data.empty}</strong></div>}
     {op==='net_portal_usage' && data.summary && <p>门户未注明统计周期；套餐与账单来自校园网流量平台。</p>}
@@ -56,12 +81,12 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
     {data.balanceSource && <p>余额来源：{data.balanceSource} · 单位：元</p>}
     {data.summary && (op==='net_usage' ? <PackageMetrics summary={data.summary}/> : <Metrics op={op} entries={Object.entries(data.summary)}/>)}
     {op==='gym_grade' && data.fitnessProgress && <FitnessProgress data={data.fitnessProgress}/>}
-    {!data.summaryOnly && <><div className="sv-result-head"><h3>查询结果</h3><span role="status">{needle?`${rows.length} 条匹配 / 共 ${data.rows.length} 条`:`${data.rows.length} 条记录`}</span>
-      {data.rows.length>0 && <label className="sv-filter"><span>筛选</span><input type="search" value={needle} onChange={e=>{setNeedle(e.target.value);setPage(0);}} placeholder="输入关键词" autoComplete="off"/></label>}</div>
+    {!data.summaryOnly && <><div className="sv-result-head"><h3 ref={heading} tabIndex={-1}>查询结果</h3><span role="status">{needle?`${rows.length} 条匹配 / 共 ${data.rows.length} 条`:`${data.rows.length} 条记录`}</span>
+      {data.rows.length>0 && <label className="sv-filter"><span>筛选</span><input ref={filter} type="search" value={needle} onChange={e=>{setNeedle(e.target.value);setPage(0);}} placeholder="输入关键词" autoComplete="off"/></label>}</div>
        {!rows.length ? <div className="sv-state" role="status"><strong>{data.rows.length?'没有匹配的记录':empty}</strong>{data.rows.length>0 && <button className="sv-btn" onClick={()=>{setNeedle('');setPage(0);}}>清除筛选</button>}</div>
       : <>
         <div className="sv-tablewrap" role="region" aria-label={`${catalog[op].title}表格，可水平滚动`} tabIndex={0}>
-          <table>
+          <table ref={table}>
             <caption className="sv-sr">{catalog[op].title}</caption>
             <thead><tr>{cols.map(column => {
               const heading = label(op, column);
@@ -79,25 +104,29 @@ export function Results({op,data,actionFor}:{op:Op;data:Result;actionFor:ActionF
                 </button>
               </th>;
             })}<th scope="col">操作</th></tr></thead>
-            <tbody>{rows.slice(page * pageSize, (page + 1) * pageSize).map((row, index) => {
+            <tbody>{rows.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize).map((row, index) => {
               const action = actionFor(row);
-              return <tr key={index}>
+              const focusProps = op==='grades' ? {
+                onFocus: (e:React.FocusEvent<HTMLButtonElement>)=>{focusedRow.current={button:e.currentTarget,index};},
+                onBlur: ()=>{focusedRow.current=null;},
+              } : {};
+              return <tr key={op==='grades' ? (typeof row.jx0404id==='string' && row.jx0404id.trim() ? row.jx0404id : JSON.stringify([row.course_id,row.course_name,index])) : index}>
                 {cols.map(column => <td key={column}>{text(op, column, row[column])}</td>)}
                 <td><div className="sv-actions">
-                  <button className="sv-link" type="button" onClick={() => select(row)} aria-label={`详情：${text(op, cols[0], row[cols[0]])}`}>详情</button>
-                  {action && <button className="sv-link" type="button" onClick={action.run}>{action.label}</button>}
+                  <button {...focusProps} className="sv-link" type="button" onClick={e=>select({row,opener:{button:e.currentTarget,index}})} aria-label={`详情：${text(op, cols[0], row[cols[0]])}`}>详情</button>
+                  {action && <button {...focusProps} className="sv-link" type="button" onClick={e=>runAction(action,{button:e.currentTarget,index})}>{action.label}</button>}
                 </div></td>
               </tr>;
             })}</tbody>
           </table>
         </div>
         {pages > 1 && <div className="sv-pages">
-          <button type="button" className="sv-btn" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
-          <span>第 {page + 1} / {pages} 页</span>
-          <button type="button" className="sv-btn" disabled={page + 1 === pages} onClick={() => setPage(page + 1)}>下一页</button>
+          <button type="button" className="sv-btn" disabled={pageIndex === 0} onClick={() => setPage(pageIndex - 1)}>上一页</button>
+          <span>第 {pageIndex + 1} / {pages} 页</span>
+          <button type="button" className="sv-btn" disabled={pageIndex + 1 === pages} onClick={() => setPage(pageIndex + 1)}>下一页</button>
         </div>}
       </>}
     </>}
-    {selected && <Drawer op={op} row={selected} action={actionFor(selected)} close={()=>select(null)}/>}
+    {selected && <Drawer op={op} row={selected.row} action={selectedAction ? {label:selectedAction.label,run:()=>runAction(selectedAction,selected.opener)} : undefined} close={()=>select(null)}/>}
   </section>;
 }

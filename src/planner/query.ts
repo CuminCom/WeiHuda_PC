@@ -5,6 +5,8 @@ import {labRestriction, problem} from '../services/errors';
 import {cacheKey, hydrate, previous, fetchOnce, requestDisposition} from '../queryMemory.ts';
 export const ops = {term:'get_term_info',courses:'get_class_table',extra:'get_class_table_extra',exams:'get_exam_schedule',labs:'get_lab_schedule'} as const;
 export type Result<T> = {state:'idle'|'loading'|'error'|'ready'; value?:T; time?:number; error?:string; retry?:()=>void};
+export const cachedResultTime = (result:Result<unknown>) =>
+  result.value !== undefined && (result.state === 'loading' || result.state === 'error') ? result.time : undefined;
 function errorCode(error: unknown) {
   const o = error && typeof error === 'object' ? error as Record<string,unknown> : {};
   const text = [typeof error === 'string' ? error : '',o.code,o.kind,o.message].filter(x=>typeof x==='string').join(' ');

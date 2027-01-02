@@ -14,9 +14,10 @@ export function catalogUnavailable(error:unknown):boolean {
 
 export function centerError(error:unknown,context?:Context):string {
   const text=errorText(error);
-  if(text==='plugin-store-unavailable'||text==='plugin store I/O failed'||text==='无法访问本机插件存储')return context==='catalog'?'无法读取插件目录':'无法访问本机插件存储';
+  if(text==='plugin-store-unavailable'||text==='plugin store I/O failed'||/^无法访问本机插件存储。?$/.test(text))return context==='catalog'?'无法读取插件目录':'无法访问本机插件存储';
   if(text.startsWith('invalid plugin package:')||text==='插件包损坏或不兼容')return '插件包损坏或不兼容';
   if(text==='plugin signature is invalid'||text==='插件签名验证失败')return '插件签名验证失败';
+  if(context==='catalog'&&/^插件目录(签名验证失败|损坏或不兼容)。?$/.test(text))return text.replace(/。$/,'');
   if(text==='plugin is not installed'||text==='插件未安装')return '插件未安装';
   if(text==='plugin capability is not authorized'||text==='插件未获此权限')return '插件未获此权限';
   if(text==='plugin download failed')return context==='catalog'?'无法读取插件目录':'无法下载插件';
@@ -41,7 +42,7 @@ export function directorySignature(signature:string):string {
   return signature==='已通过官方 Ed25519 签名验证'?'目录已通过官方签名验证':signature;
 }
 
-export function permissionDescription(permission:PluginPermission):string|undefined {
+export function permissionDescription(permission:Pick<PluginPermission,'capability'|'description'>):string|undefined {
   switch(permission.capability){
     case 'ui.render':return '必需权限，不能关闭。';
     case 'campus.evaluation.read':return '含课程和评价指标。';
